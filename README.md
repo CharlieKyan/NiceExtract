@@ -12,10 +12,10 @@ NiceExtract is a Python framework that uses language models to extract observati
 
 ## Quick start
 
-Activate a fresh Python 3.11 or newer virtual environment. In the folder where you want to save the result, install the NiceExtract 0.1.0a1 wheel from GitHub and run the two bundled examples. The demo runs offline without an API key or a local checkout.
+Activate a fresh Python 3.11+ virtual environment. Install NiceExtract from [PyPI](https://pypi.org/project/niceextract/) and run the two bundled examples. The demo runs offline and requires no API key.
 
 ```sh
-python -m pip install "https://github.com/CharlieKyan/NiceExtract/releases/download/v0.1.0a1/niceextract-0.1.0a1-py3-none-any.whl"
+pip install niceextract
 niceextract demo --output result.json
 ```
 

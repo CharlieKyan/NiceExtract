@@ -12,10 +12,10 @@ NiceExtract 是一个用语言模型从论文正文和表格中提取观测记�
 
 ## 快速开始
 
-先激活一个使用 Python 3.11 或更高版本的新虚拟环境。在想保存结果的文件夹里运行下面两条命令，直接从 GitHub 安装 NiceExtract 0.1.0a1 的 wheel，再运行两个随包示例。演示可以离线运行，无需克隆仓库或配置 API 密钥。
+激活一个使用 Python 3.11 或更高版本的新虚拟环境。在想保存结果的文件夹中运行下面两条命令，从 [PyPI](https://pypi.org/project/niceextract/) 安装 NiceExtract 并运行两个内置示例。示例可离线运行，无需 API 密钥。
 
 ```sh
-python -m pip install "https://github.com/CharlieKyan/NiceExtract/releases/download/v0.1.0a1/niceextract-0.1.0a1-py3-none-any.whl"
+pip install niceextract
 niceextract demo --output result.json
 ```
 
