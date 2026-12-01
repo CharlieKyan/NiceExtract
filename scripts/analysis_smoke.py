@@ -125,7 +125,7 @@ class Service:
                 {"object_id": "east", "name": "R", "kind": "instance", "scope": "East",
                  "is_table_subject": True, "mentions": [cite(EAST)]},
                 {"object_id": "west", "name": "R", "kind": "instance", "scope": "West",
-                 "is_table_subject": True, "mentions": [cite(WEST)]},
+                 "is_table_subject": True, "mentions": [cite(WEST), cite("West reactor R")]},
                 {"object_id": "sample", "name": "S1", "kind": "sample", "scope": "West sample",
                  "is_table_subject": False, "mentions": [cite(SAMPLE)]},
         ]
