@@ -78,7 +78,7 @@ def write_batch(root, sources, jobs):
 
 
 def load_source(path, destination, *, prior=None, offline=False, executable=None,
-                backend="auto", language="ch", method="auto"):
+                backend="pipeline", language="ch", method="auto"):
     if path.suffix.lower() != ".pdf":
         if path.suffix.lower() not in {".md", ".txt"}:
             raise ConfigurationError(f"Expected a UTF-8 .md/.txt file or PDF: {path}")

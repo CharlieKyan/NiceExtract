@@ -270,7 +270,7 @@ class ExtractionJobResult:
 def parallel_inputs(extract_one):
     @wraps(extract_one)
     def extract(text=None, task=None, *, input_path=None, recursive=False, max_concurrency=None,
-                mineru_executable=None, pdf_backend="auto", ocr_language="ch", pdf_method="auto", **options):
+                mineru_executable=None, pdf_backend="pipeline", ocr_language="ch", pdf_method="auto", **options):
         from .backends import ReplayBackend
         from .input_paths import default_path_output, discover_inputs, load_source, write_batch
         sources = None
@@ -283,7 +283,7 @@ def parallel_inputs(extract_one):
                 text = sources.paths
             else:
                 text = sources.paths[0]
-        elif text is None or recursive or mineru_executable or (pdf_backend, ocr_language, pdf_method) != ("auto", "ch", "auto"):
+        elif text is None or recursive or mineru_executable or pdf_backend not in ("auto", "pipeline") or (ocr_language, pdf_method) != ("ch", "auto"):
             raise ConfigurationError("Supply text or use input_path for file options.")
         multi = isinstance(text, (list, tuple)) or isinstance(task, (list, tuple))
         positional_replay = isinstance(options.get("backend"), ReplayBackend)

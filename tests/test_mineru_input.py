@@ -24,7 +24,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf"))
     monkeypatch.delenv("MINERU_MODEL_SOURCE", raising=False)
     monkeypatch.setattr(adapter, "_runtime_python", lambda exe: Path(sys.executable))
-    monkeypatch.setattr(adapter, "_runtime_backend", lambda py, req, *rest: "pipeline" if req == "auto" else req)
+    monkeypatch.setattr(adapter, "_check_runtime", lambda *args: None)
     models = tmp_path / "models/models/OpenDataLab/PDF-Extract-Kit-1___0"
     state = {"calls": [], "markdown": "Sample A\r\nMass = 12 mg.\r\n", "page_count": 2}
 
@@ -32,6 +32,8 @@ def runtime(tmp_path, monkeypatch):
         assert cmd[:4] == [sys.executable, "-I", adapter.__file__, "parse"]
         _, _, _, _, path, folder, backend, method, lang, offline = cmd
         env = kwargs["env"]
+        if backend == "pipeline":
+            assert env["MINERU_DEVICE_MODE"] == "cpu"
         work = Path(folder)
         child_config_path = Path(env["MINERU_TOOLS_CONFIG_JSON"])
         cfg = json.loads(child_config_path.read_text(encoding="utf-8"))
@@ -52,7 +54,8 @@ def runtime(tmp_path, monkeypatch):
         (raw / "source_content_list.json").write_text(json.dumps([
             {"type": "text", "text": "Sample A", "page_idx": 0},
             {"type": "text", "text": "Mass = 12 mg.", "page_idx": 1}]))
-        middle = {"_version_name": "3.4.4", "_backend": "pipeline", "pdf_info": [{"page_idx": 0}, {"page_idx": 1}]}
+        middle = {"_version_name": "3.4.4", "_backend": "pipeline" if backend == "pipeline" else "hybrid",
+                  "pdf_info": [{"page_idx": 0}, {"page_idx": 1}]}
         (raw / "source_middle.json").write_text(json.dumps(middle))
         summary = {"pdf_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(), "page_count": state["page_count"]}
         (work / "source.json").write_text(json.dumps(summary))
@@ -60,6 +63,24 @@ def runtime(tmp_path, monkeypatch):
 
     monkeypatch.setattr(adapter.subprocess, "run", local_parse)
     return pdf, models, state
+
+
+@pytest.mark.parametrize(("flags", "backend", "effort"), [
+    ([], "pipeline", None),
+    (["--pdf-backend", "auto"], "pipeline", None),
+    (["--pdf-backend", "hybrid-engine"], "hybrid-engine", "high"),
+])
+def test_cli_gpu_is_opt_in(runtime, tmp_path, monkeypatch, flags, backend, effort):
+    from attestextract import cli
+
+    pdf, _, state = runtime
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    args = cli._parser().parse_args(["extract", "--input", str(pdf), "--task", "task.json", *flags])
+    target = tmp_path / "prepared"
+    adapter.prepare_pdf(pdf, target, **cli._pdf_options(args))
+    options = adapter._json(target / "manifest.json")["options"]
+    assert state["calls"] == [(backend, "auto", "ch")]
+    assert (options["backend"], options["effort"]) == (backend, effort)
 
 
 def test_fresh_download_discovered_and_reused_offline(runtime, tmp_path):

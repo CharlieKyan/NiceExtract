@@ -128,7 +128,8 @@ def _parser() -> argparse.ArgumentParser:
     live.add_argument("--input", type=Path, action="append", required=True, help="PDF, UTF-8 .txt/.md, or a directory; repeat for several inputs")
     live.add_argument("--recursive", action="store_true", help="Include source files in subdirectories")
     live.add_argument("--mineru-executable", type=Path, help="MinerU 3.4.4 executable in the PDF environment")
-    live.add_argument("--pdf-backend", choices=("auto", "pipeline", "hybrid-engine"), default="auto")
+    live.add_argument("--pdf-backend", choices=("pipeline", "hybrid-engine", "auto"), default="pipeline",
+                      help="Use the CPU pipeline by default; select hybrid-engine for GPU parsing")
     live.add_argument("--ocr-language", default="ch", help="MinerU OCR language")
     live.add_argument("--pdf-method", choices=("auto", "ocr", "txt"), default="auto")
     live.add_argument("--task", type=Path, action="append", required=True,

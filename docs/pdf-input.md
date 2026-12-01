@@ -6,7 +6,7 @@
 python -m pip install "attestextract[pdf] @ git+https://github.com/CharlieKyan/AttestExtract.git@v0.1.0.dev64"
 ```
 
-已有 MinerU 3.4.4 环境时，可通过 `mineru_executable` 或 `--mineru-executable` 指向那个环境中的 `mineru` 可执行文件。纯 CPU 使用 `pipeline`。自动选择在兼容 CUDA 设备达到 8 GiB 显存时使用 `hybrid-engine` 和高精度配置。普通解析可以下载模型。离线机器应预先用所选环境的 `mineru-models-download -m all` 准备模型并配置本地模型目录。`--check` 只使用本地模型，缺少依赖或权重时会说明原因。
+已有 MinerU 3.4.4 环境时，可通过 `mineru_executable` 或 `--mineru-executable` 指向那个环境中的 `mineru` 可执行文件。默认使用 CPU `pipeline`，即使机器带有兼容 GPU。用代表性论文比较质量和耗时后，可用 `pdf_backend="hybrid-engine"` 或 `--pdf-backend hybrid-engine` 显式启用 GPU 高精度解析。普通解析可以下载模型。离线机器应预先用所选环境的 `mineru-models-download -m all` 准备模型并配置本地模型目录。`--check` 只使用本地模型，缺少依赖或权重时会说明原因。
 
 ```python
 from attestextract import extract
@@ -21,7 +21,7 @@ attestextract extract --input papers/ --task task.json --output-dir runs/experim
 
 - 支持 PDF、UTF-8 TXT 和 Markdown。单文件单任务返回一个结果。文件夹即使只有一篇也返回任务列表，按输入文件相对路径和任务顺序排列。已有的模型选择、字段定义和调用预算参数继续适用。自定义后端使用持久化执行时需提供 `backend_identity`。
 - 默认扫描当前层。`recursive=True` 和 `--recursive` 显式纳入子目录。同目录、同主文件名的 PDF 优先于 Markdown，直接指定 Markdown 即可使用人工校订稿。批次输出的 `batch-inputs.json` 列出入选、跳过的文件和各项结果。未给文件夹指定输出目录时，程序在其父目录的 `outputs` 下新建运行目录。
-- `pdf_backend` / `--pdf-backend` 支持 `auto`、`pipeline`、`hybrid-engine`。`ocr_language` / `--ocr-language` 默认 `ch`，可按论文语言调整。`pdf_method` / `--pdf-method` 默认 `auto`，遇到损坏的文字层可显式选 `ocr`。图像描述关闭。
+- `pdf_backend` / `--pdf-backend` 默认 `pipeline`；兼容值 `auto` 也使用 CPU。`ocr_language` / `--ocr-language` 默认 `ch`，可按论文语言调整。`pdf_method` / `--pdf-method` 默认 `auto`，遇到损坏的文字层可显式选 `ocr`。图像描述关闭。
 - 每个批次一次只解析一篇 PDF，解析下一篇时可以同时抽取已准备好的论文。`max_concurrency` 控制抽取模型请求。解析错误会记录在相应文件上，其他论文继续。恢复已有抽取检查点时，使用原 PDF 和单个任务指定 `--resume`，新结果写入新的输出目录。
 - 每篇 PDF 的 `source/` 保存原始 Markdown、`content_list.json`、`middle.json` 和校验清单。批次内的多个任务共用此目录。证据字符位置指向精确解码的 Markdown。报告在能定位时显示从 1 起算的 PDF 文件页码。Python 可用 `result.pdf_source.page_for(start, end)` 按已定位的引文区间查页，返回 `None` 表示证据不足。
 

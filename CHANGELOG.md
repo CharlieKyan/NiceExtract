@@ -2,6 +2,8 @@
 
 ## 0.1.0.dev64
 
+- PDF folders use CPU parsing by default, including on CUDA machines. To opt into GPU parsing after comparing representative papers, pass `--pdf-backend hybrid-engine` or `pdf_backend="hybrid-engine"`.
+
 - Read UTF-8 files and folders from Python and the CLI. Local MinerU 3.4.4 prepares PDF Markdown and page structures for extraction. Directory runs share each conversion across tasks, store a batch manifest, and overlap document preparation with extraction. [PDF inputs](docs/pdf-input.md)
 
 ## 0.1.0.dev63

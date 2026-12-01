@@ -49,6 +49,7 @@ def test_preparation_overlaps_extraction_and_one_pdf_serves_two_tasks(tmp_path, 
     calls = []
 
     def convert(path, destination, **kwargs):
+        assert kwargs["backend"] == "pipeline"
         calls.append(path.name)
         if path.name == "B.pdf":
             converting.set()

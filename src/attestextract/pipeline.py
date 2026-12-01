@@ -955,7 +955,7 @@ def extract(
     input_path: str | Path | None = None,
     recursive: bool = False,
     mineru_executable: str | Path | None = None,
-    pdf_backend: str = "auto",
+    pdf_backend: str = "pipeline",
     ocr_language: str = "ch",
     pdf_method: str = "auto",
     max_concurrency: int | None = None,

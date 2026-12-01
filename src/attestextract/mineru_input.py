@@ -106,17 +106,13 @@ def _runtime_python(executable):
 
 
 @lru_cache(maxsize=16)
-def _runtime_backend(python, requested, device, visible_devices, modified):
+def _check_runtime(python, modified):
     from .errors import ConfigurationError
 
-    command = [str(python), "-I", __file__, "probe", requested]
+    command = [str(python), "-I", __file__, "probe"]
     result = subprocess.run(command, capture_output=True, check=False)
     if result.returncode:
         raise ConfigurationError("The selected Python environment requires MinerU 3.4.4 with PDF dependencies.")
-    backend = result.stdout.strip().decode("ascii")
-    if backend not in {"pipeline", "hybrid-engine"}:
-        raise ConfigurationError("Unable to identify the local MinerU backend.")
-    return backend
 
 
 def _settings(python, backend, language, method):
@@ -126,8 +122,9 @@ def _settings(python, backend, language, method):
         raise ConfigurationError("MinerU backend must be auto/pipeline/hybrid-engine and method auto/txt/ocr.")
     if not isinstance(language, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,39}", language):
         raise ConfigurationError("Select a valid MinerU OCR language code.")
-    backend = _runtime_backend(python, backend, os.getenv("MINERU_DEVICE_MODE"),
-                               os.getenv("CUDA_VISIBLE_DEVICES"), python.stat().st_mtime_ns)
+    _check_runtime(python, python.stat().st_mtime_ns)
+    if backend == "auto":
+        backend = "pipeline"
     path = Path.home() / os.getenv("MINERU_TOOLS_CONFIG_JSON", "mineru.json")
     try:
         original = _json(path) if path.is_file() else {}
@@ -241,7 +238,7 @@ def _receipt(old, digest, options):
     return None
 
 
-def prepare_pdf(path: Path, destination: Path, *, executable=None, backend="auto", language="ch",
+def prepare_pdf(path: Path, destination: Path, *, executable=None, backend="pipeline", language="ch",
                 method="auto", offline=False, reuse_from: Path | None = None) -> Document:
     """Atomically publish a complete local representation to a fresh directory."""
     from .errors import ConfigurationError
@@ -291,13 +288,6 @@ def _worker():
     if version("mineru") != _VERSION:
         raise RuntimeError("Unsupported MinerU version")
     if sys.argv[1] == "probe":
-        requested = sys.argv[2]
-        if requested == "auto":
-            import torch
-
-            cuda = torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory >= 8 * 1024**3
-            requested = ("hybrid-engine" if cuda and os.getenv("MINERU_DEVICE_MODE") != "cpu" else "pipeline")
-        print(requested)
         return
     _, _, filename, work_dir, backend, method, lang, offline = sys.argv
     if offline == "1":
