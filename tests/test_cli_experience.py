@@ -80,6 +80,47 @@ def test_minimal_cli_creates_unique_results_report_logs_and_progress(tmp_path, m
     assert "field_checked" not in stderr
 
 
+def test_cli_partial_prose_marks_reports_and_csv_then_recovers_once(tmp_path, monkeypatch, capsys):
+    args = arguments(tmp_path)
+    (tmp_path / "task.json").write_text(json.dumps({
+        "prompt_description": "Read lamp power.", "field_list": {"power": "Power"},
+        "field_types": {"power": {"kind": "numeric"}},
+    }), encoding="utf-8")
+    options = tmp_path / "dataset.json"
+    options.write_text("{}", encoding="utf-8")
+    args += ["--observation-protocol", "source-v2", "--format-retries", "1",
+             "--dataset-config", str(options)]
+    calls = []
+    def generate(request):
+        calls.append(request.url.path)
+        return response(INVALID if len(calls) < 3 else '{"records":[]}')
+    intercept(monkeypatch, generate)
+
+    partial, repaired = tmp_path / "partial", tmp_path / "repaired"
+    assert cli.main(args + ["--max-model-calls", "2", "--output-dir", str(partial)]) == 4
+    assert "budget exhausted (2/2)" in capsys.readouterr().err
+    payload = json.loads((partial / "result.json").read_bytes())
+    gap, = payload["prose_gaps"]
+    assert gap["body_segments"] == [{"start": 0, "end": len("Lamp A uses 8 W.")}]
+    assert gap["retry_status"] == "available"
+    assert payload["format_status"] == "format_error"
+    coverage = json.loads((partial / "diagnostics/coverage.json").read_bytes())
+    assert coverage["processed_body_characters"] == 0
+    assert coverage["covered_characters"] == len("Lamp A uses 8 W.")
+    assert "部分完成" in (partial / "report.md").read_text(encoding="utf-8")
+    assert (partial / "dataset/main.partial.csv").is_file()
+    assert not (partial / "dataset/main.csv").exists()
+    dataset = json.loads((partial / "dataset/dataset.json").read_bytes())
+    assert any(item.get("kind") == "unextracted_prose" for item in dataset["coverage_gaps"])
+    assert json.loads((partial / "diagnostics/manifest.json").read_bytes())["prose_gaps"] == [gap]
+    assert len(calls) == 2
+
+    assert cli.main(args + ["--max-model-calls", "3", "--resume", str(partial), "--output-dir", str(repaired)]) == 0
+    assert len(calls) == 3
+    assert (repaired / "dataset/main.csv").is_file()
+    assert "prose_gaps" not in json.loads((repaired / "result.json").read_bytes())
+
+
 def test_check_is_network_free_and_marks_checked_not_extracted(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: pytest.fail("--check made a network call"))
     assert cli.main(arguments(tmp_path) + ["--check"]) == 0
@@ -264,12 +305,23 @@ def test_console_heartbeat_stops_and_does_not_echo_payload():
         console({"stage": "transport", "event": "tls_selected", "effective_tls_mode": "1.2", "fallback": True, "probe_requests": 2})
         console({"stage": "http", "event": "started", "read_timeout": 180})
         assert ready.wait(2)
+        console({"stage": "model_response", "event": "completed"})
+        ready.clear()
+        console({"stage": "analysis", "event": "call_reserved", "job_id": "verify-0003", "step": 1})
+        console({"stage": "http", "event": "started", "read_timeout": 180})
+        assert ready.wait(2)
+        console({"stage": "analysis", "event": "finished", "status": "partial", "review_only": True,
+                 "as_extracted": 18, "used": 5, "limit": 48, "total_reserved": 22})
     finally:
         console.close()
     assert not console._thread.is_alive()
     assert "private-example" not in stream.getvalue()
     assert "read timeout 180s" in stream.getvalue()
     assert "compatibility fallback" in stream.getvalue()
+    assert "[1/1] waiting for model" in stream.getvalue()
+    assert "Analysis verify-0003: waiting for model" in stream.getvalue()
+    assert "all verification groups processed" in stream.getvalue()
+    assert "First-pass ownership retained for 18 observations" in stream.getvalue()
 
 
 @pytest.mark.parametrize("mode", ["normal", "verbose", "quiet"])

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -119,7 +120,15 @@ class RunTrace:
                     stream.write(text)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(temporary, target)
+                # A sync client or scanner can briefly hold the previous checkpoint on Windows.
+                for delay in (0.02, 0.05, 0.1, 0.2, None):
+                    try:
+                        os.replace(temporary, target)
+                        break
+                    except PermissionError as exc:
+                        if delay is None or getattr(exc, "winerror", None) not in {5, 32, 33}:
+                            raise
+                        time.sleep(delay)
             finally:
                 temporary.unlink(missing_ok=True)
         else:
@@ -155,12 +164,15 @@ class RunTrace:
                 from .analysis import is_review_only_partial
                 if format_status == "complete" and is_review_only_partial(analysis):
                     status = "analysis_review_required"
+        gaps = result_payload.get("prose_gaps", [])
+        if gaps:
+            self._manifest["prose_gaps"] = gaps
         self._manifest.update(
             status=status, finished_at=_now(),
             package_version=result_payload.get("package_version"), run=result_payload.get("run"),
         )
         tables = result_payload.get("table_results", [])
-        self.event("complete", status, run=result_payload.get("run", {}),
+        self.event("complete", status, run=result_payload.get("run", {}), prose_gap_count=len(gaps),
                    prose_candidates=len(result_payload.get("candidates", [])),
                    table_candidates=sum(len(table.get("candidates", [])) for table in tables),
                    quarantined_records=sum(len(table.get("rejections", [])) for table in tables))

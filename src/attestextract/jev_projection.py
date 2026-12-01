@@ -3,7 +3,9 @@
 from collections import Counter, defaultdict
 from copy import deepcopy
 
-from .dataset import _project
+from .dataset import _confirmed_corroborations, _project
+from .dataset_annotations import finalize_annotations
+from .dataset_statistics import set_statistic_columns
 from .execution import digest
 
 
@@ -12,12 +14,25 @@ def _assert_supported_option(obs, packet, endpoint):
             or not endpoint.get("evidence") or obs["fit"]["status"] == "contradicted"
             or obs.get("target_match") == "unsupported"):
         raise ValueError("Jev selection violates a frozen evidence constraint.")
+    local_id = endpoint.get("local_subject_id")
+    if local_id and not (obs["direct"]["status"] == "supported" and obs["target"]["status"] != "supported"
+                         and obs["direct"].get("basis") == "extraction_assignment"
+                         and obs["direct"]["id"] == local_id == "mention-" + obs["observation_id"]
+                         and obs["direct"]["label"] == endpoint["label"]):
+        raise ValueError("Jev selection changes the local source subject.")
     for axis in ("direct", "target"):
         if obs[axis]["status"] == "supported" and obs[axis]["id"] != endpoint["id"]:
+            if axis == "direct" and local_id:
+                continue
             raise ValueError("Jev selection changes a supported subject or transfers its property.")
 
 
 def _accept(obs, endpoint):
+    if endpoint.get("local_subject_id"):
+        direct = obs["direct"]
+        obs["direct"] = {**direct, "id": endpoint["id"], "original_subject_id": direct["id"],
+                         "basis": "jev_choice", "reason": "source_mention_identified",
+                         "evidence": direct["evidence"] + deepcopy(endpoint["evidence"])}
     for axis in ("direct", "target"):
         if obs[axis]["status"] != "supported":
             obs[axis] = {**deepcopy(endpoint), "status": "supported", "basis": "jev_choice",
@@ -53,7 +68,7 @@ def _group_key(proof, by_id, identities):
     readings = [by_id[oid] for field, ids in proof["cells"].items() if field not in identities for oid in ids]
     if not readings or not all(obs.get("record_group") for obs in readings):
         return None
-    keys = {digest([proof["subject_id"], obs["record_group"], obs["conditions"], obs.get("statistic"),
+    keys = {digest([proof["subject_id"], obs["direct"]["id"], obs["record_group"], obs["conditions"], obs.get("statistic"),
                     obs.get("purpose")]) for obs in readings}
     return keys.pop() if len(keys) == 1 else None
 
@@ -82,6 +97,25 @@ def _share_confirmed_names(by_id, selected):
             owner["jev_alias_sources"] = added
 
 
+def _filing_opinion(obs, packet, decision):
+    """Keep the reader-visible original claim and attach the independent opinion to it."""
+    review = obs["jev_review"] = {"state": "not_scored", "prior_delivery": obs["delivery"],
+                                  "guard_reasons": list(packet["guard_reasons"])}
+    if decision is None:
+        return
+    choice = decision["choice"]
+    review.update(choice=choice, confidence=decision["confidence"], job_id=decision.get("job_id"))
+    if choice in {"review", "reject"}:
+        review["state"] = "review" if choice == "review" else "disagreed"
+        return
+    target = packet["options"].get(choice)
+    if (packet["guard_reasons"] or not target or target.get("role") != "filing_subject"
+            or not target.get("id") or not target.get("label") or not target.get("evidence")):
+        raise ValueError("Jev filing choice needs an offered, cited filing subject.")
+    obs["reviewed_filing_subject"] = deepcopy(target)
+    review.update(state="filing_suggested", endpoint_id=target["id"], evidence=deepcopy(target["evidence"]))
+
+
 def final_dataset(dataset, packets, decisions):
     """Preserve base rows, replace adjudicated provisional facts and attach per-cell provenance."""
     result = deepcopy(dataset)
@@ -89,12 +123,27 @@ def final_dataset(dataset, packets, decisions):
     by_id = {obs["observation_id"]: obs for obs in result["observations"]}
     original = {obs["observation_id"]: obs for obs in dataset["observations"]}
     selected, removed, duplicate = set(), set(), {}
+    already_published = _confirmed_corroborations(dataset["observations"])
     for packet in packets:
         oid = packet["observation_id"]
         obs = by_id[oid]
+        if (oid, obs.get("corroborates")) in already_published:
+            continue
+        decision = decisions.get(oid)
+        if packet.get("review_axis") == "field_type":
+            # An opinion about the column cannot change an owner or create a normalized number.
+            verdict = decision["choice"] if decision else None
+            if verdict and verdict not in packet["request"]["questions"]["disposition"]["criteria"]:
+                raise ValueError("Field opinion was not offered for this observation.")
+            obs["jev_review"] = {"state": "field_opinion" if decision else "not_scored",
+                                 "field_verdict": verdict, "guard_reasons": packet["guard_reasons"],
+                                 "job_id": decision.get("job_id") if decision else None}
+            continue
+        if "annotation_columns" in dataset and obs["row_ids"]:
+            _filing_opinion(obs, packet, decision)
+            continue
         if obs["delivery"] == "confirmed":
             raise ValueError("Jev cannot replace a frozen confirmed observation.")
-        decision = decisions.get(oid)
         review = obs["jev_review"] = {"state": "not_scored", "prior_delivery": obs["delivery"],
                                       "guard_reasons": list(packet["guard_reasons"])}
         if decision is None:
@@ -216,9 +265,15 @@ def final_dataset(dataset, packets, decisions):
         for oid in proof["observations"]:
             obs = by_id[oid]
             obs["row_ids"].append(proof["row_id"])
-            if proof["delivery"] == "confirmed" or obs["field"] in identities:
+            if "annotation_columns" in dataset and original[oid]["row_ids"]:
+                obs["delivery"] = original[oid]["delivery"]
+            elif proof["delivery"] == "confirmed" or obs["field"] in identities:
                 obs["delivery"] = "confirmed"
             else:
                 obs["delivery"] = "provisional"
     _share_confirmed_names(by_id, selected)
+    if "statistic_columns" in result:
+        set_statistic_columns(result)
+    if "annotation_columns" in result:
+        finalize_annotations(result)
     return result

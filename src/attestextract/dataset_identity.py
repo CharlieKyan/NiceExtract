@@ -3,6 +3,14 @@
 from collections import defaultdict
 import re
 
+from .value_location import locate_value
+
+def literal_name(name):
+    """Match a source name without splitting a Latin identifier or modifying Unicode."""
+    left = r"(?<![a-zA-Z0-9_])" if re.match(r"[a-zA-Z0-9_]", name) else ""
+    right = r"(?![a-zA-Z0-9_])" if re.search(r"[a-zA-Z0-9_]$", name) else ""
+    return left + re.escape(name) + right
+
 
 def _contains(outer, inner):
     return outer["start"] <= inner["start"] and inner["end"] <= outer["end"]
@@ -11,6 +19,123 @@ def _contains(outer, inner):
 def _span(source, left, right):
     return {"start": left, "end": right, "quote": source[left:right]}
 
+
+class RegisteredDesignations:
+    """Join source-supported mentions to an identity field's checked name/code definition."""
+
+    def __init__(self, source, snapshot, label_field):
+        self.source = source
+        self.by_id = {}
+        self.by_name = defaultdict(set)
+        objects = {o["object_id"]: o for o in snapshot["objects"]}
+        evidence = {e["evidence_id"]: e for e in snapshot["evidence"]}
+        for item in snapshot["observations"]:
+            obj = objects.get(item.get("subject_id"))
+            if (not obj or not label_field or item.get("record_type") != label_field
+                    or not obj["is_table_subject"] or item.get("binding_status") != "supported"
+                    or item.get("target_match") != "supported" or item.get("blockers")):
+                continue
+            label, code = item.get("entity"), item.get("value")
+            if not isinstance(label, str) or not isinstance(code, str) or not label or not code or code == label:
+                continue
+            # A parenthesis alone is not an alias. The checked identity observation
+            # must supply the code and cite the actual registered designation.
+            pattern = re.escape(label) + r"\s*(?:\(" + re.escape(code) + r"\)|（" + re.escape(code) + r"）)"
+            if not re.fullmatch(pattern, obj["name"]):
+                continue
+            bound = set(obj["mention_evidence_ids"]) & set(item.get("binding_evidence_ids", []))
+            for entry in item["source_evidence"]:
+                span = entry.get("span")
+                if not span or not {"entity", "value"}.issubset(entry["fields"]):
+                    continue
+                text = source[span["start"]:span["end"]]
+                hits = list(re.finditer(literal_name(obj["name"]), text))
+                if len(hits) != 1:
+                    continue
+                start = span["start"] + hits[0].start()
+                proof = _span(source, start, start + len(hits[0][0]))
+                if not any(_contains(evidence[e], proof) for e in bound):
+                    continue
+                key = obj["object_id"]
+                self.by_id[key] = (label, code, obj, proof)
+                self.by_name[label].add(key)
+                self.by_name[code].add(key)
+        # A second registry identity with the same local spelling must stay in
+        # contention even if it has no successful code assignment of its own.
+        for key, obj in objects.items():
+            short = re.split(r"\s*[（(]", obj["name"], maxsplit=1)[0].strip()
+            if short in self.by_name:
+                self.by_name[short].add(key)
+            if not short or not self.by_id:
+                continue
+            # A code explicitly attached to a different named object in the source
+            # defeats uniqueness even when that object has no accepted identity fact.
+            declaration = literal_name(short) + r"[ \t]*(?:\(([^()（）\n]+)\)|（([^()（）\n]+)）)"
+            for ref in obj["mention_evidence_ids"]:
+                cite = evidence[ref]
+                for match in re.finditer(declaration, source[cite["start"]:cite["end"]]):
+                    code = (match[1] or match[2]).strip()
+                    if code in self.by_name:
+                        self.by_name[code].add(key)
+
+    def _identity_evidence(self, end, obs, record, identity_mentions):
+        label, code, obj, anchor = record
+        for ref in end["evidence"]:
+            start, stop = ref["start"], ref["end"]
+            if _contains(ref, anchor):
+                return [anchor]
+            # Within the defining paragraph a subsequent unqualified use of the
+            # registered name can continue that definition.
+            if anchor["end"] <= start and re.match(literal_name(end["label"]), self.source[start:stop]):
+                continuation = self.source[anchor["end"]:stop]
+                definitions = re.findall(literal_name(label) + r"\s*[（(]([^()（）\n]+)[)）]", continuation)
+                if "\n" not in continuation and all(value == code for value in definitions):
+                    return [anchor]
+            # A remote observation can independently spell the same scope: require
+            # its own identity mention and a contiguous qualified designation in
+            # both the citation and the checked registry's scope.
+            value = str(obs["value"]).strip()
+            if (end["label"] != label or not any(c.isalpha() for c in value) or obs.get("unit") or not any(
+                    _contains(cite, ref) or _contains(ref, cite) for cite in identity_mentions.get(label, []))):
+                continue
+            scope = obj.get("scope") or ""
+            # The scope supplied by the verifier is a proposal. Require a second
+            # source occurrence of this qualifier beside the identity definition.
+            paragraphs = list(re.finditer(r"\r?\n\s*\r?\n", self.source[:anchor["start"]]))
+            nearby_start = paragraphs[-2].end() if len(paragraphs) >= 2 else 0
+            near = self.source[nearby_start:anchor["start"]]
+            for joint in (value + label, value + " " + label, label + " " + value):
+                if joint in scope and joint in self.source[start:stop]:
+                    for match in re.finditer(literal_name(value), near):
+                        left, right = nearby_start + match.start(), nearby_start + match.end()
+                        if left >= stop or right <= start:
+                            return [anchor, _span(self.source, left, right)]
+        return []
+
+    def apply(self, obs, identity_mentions):
+        for end in (obs["direct"], obs["target"]):
+            key = end.get("id")
+            if end["status"] != "supported" or not key:
+                continue
+            if key in self.by_id:
+                proof = [self.by_id[key][3]]
+            else:
+                match = self.match(end, obs, identity_mentions) if key.startswith("mention-") else None
+                if not match:
+                    continue
+                key, proof = match
+            label, code, obj, anchor = self.by_id[key]
+            end.update(id=key, scope=obj.get("scope"), identity_evidence=proof,
+                       designation_span={"start": anchor["start"], "end": anchor["end"]})
+            end["alias_names"] = sorted({*end.get("alias_names", []), label, code, obj["name"]})
+
+    def match(self, endpoint, obs, identity_mentions):
+        possible = self.by_name.get(endpoint["label"], ())
+        if len(possible) == 1:
+            key = next(iter(possible))
+            if key in self.by_id and (proof := self._identity_evidence(endpoint, obs, self.by_id[key], identity_mentions)):
+                return key, proof
+        return None
 
 def _continuous_members(source, definition, members, values):
     ordered = sorted(members, key=lambda m: m["start"])
@@ -27,7 +152,7 @@ def _continuous_members(source, definition, members, values):
             start = previous["end"] + clause.start() + clause[0].index(quote)
             end = start + len(quote)
             if not any(left <= start and end <= right and (
-                    quote in value or (start == left and end == right))
+                    quote in value or (start == left and end == right) or locate_value(source, value, start, end))
                     for left, right, value in values[previous["quote"]]):
                 return False
         if re.search(r"(?:另[一个一]?|其他|不同)(?:批|组|对象)|(?:转向|转至|切换|改用|另指)|"
@@ -71,8 +196,98 @@ def _division(doc, label, definition, values):
         named = [_span(doc.source, definition["end"] + p[0].start(1), definition["end"] + p[0].end(1))
                  for p in positions]
         if _continuous_members(doc.source, definition, named, values):
-            return parent + member, [definition, *named], parent
+            return {n: parent + role for n, role in zip(names, members)}, [definition, *named], parent
     return None
+
+
+def partition_lookups(doc, spans):
+    """Additional lookup labels for the exact original members of a reported partition."""
+    identities, cited = defaultdict(list), defaultdict(list)
+    values = defaultdict(list)
+    for obs in doc.observations:
+        name = obs.get("entity")
+        if not isinstance(name, str) or not name or obs.get("name_handling") != "as_reported":
+            continue
+        owners = spans(doc.source, obs, "entity")
+        mentions = []
+        for owner in owners:
+            matches = list(re.finditer(literal_name(name), owner["quote"]))
+            if len(matches) == 1:
+                mentions.append((owner["start"] + matches[0].start(), name))
+        if not mentions:
+            continue
+        evidence = spans(doc.source, obs)
+        if obs["record_type"] in doc.identity_fields:
+            if obs["value"] == name and obs.get("binding_status") == "as_extracted" and not obs.get("blockers"):
+                for pos, label in mentions:
+                    identities[(pos, label)].extend(s for s in evidence if s["start"] <= pos < s["end"])
+            continue
+        cites = [(s["start"], s["end"], str(obs["value"])) for s in evidence]
+        if not cites:
+            # Archived extractors could miss a Markdown escape in an intervening clause.
+            # Match the entire quoted clause inside the sentence of its attested owner.
+            # This verifies continuity only; it never changes that measurement's checks.
+            for owner in owners:
+                sentence = doc.sentence(owner["start"], owner["end"])
+                if not sentence:
+                    continue
+                for ref in obs.get("source_evidence", []):
+                    if ref.get("location_status") == "unmatched" and "value" in ref.get("fields", []):
+                        located = locate_value(doc.source, ref.get("quote"), sentence["start"], sentence["end"])
+                        if located:
+                            cites.append((located["start"], located["end"], str(obs["value"])))
+        values[name].extend(cites)
+        if obs.get("binding_status") == "as_extracted" and not obs.get("blockers"):
+            for key in mentions:
+                member = _span(doc.source, key[0], key[0] + len(name))
+                for s in evidence:
+                    # Only the assignment tied to this specific occurrence gains a lookup name.
+                    if not any(_contains(o, member) and (_contains(o, s) or _contains(s, member)) for o in owners):
+                        continue
+                    value = locate_value(doc.source, obs["value"], s["start"], s["end"])
+                    if value:
+                        cited[key].append((obs["observation_id"], value))
+    definitions = set()
+    for (pos, name), sources in identities.items():
+        for source in sources:
+            for clause in re.finditer(r"[^，,。；;\n]+", source["quote"][:pos - source["start"]]):
+                definitions.add((name, source["start"] + clause.start(), source["start"] + clause.end()))
+    # Verification may have quoted the partition even when the extractor did
+    # not emit a separate name field for its members. The citation can identify
+    # the local partition; the model's proposed direction does not prove it.
+    for edge in doc.analysis.get("relations", []):
+        if edge["predicate"] not in {"part_of", "member_of"}:
+            continue
+        for span in doc.entries(edge, "evidence_ids"):
+            sentence = doc.sentence(span["start"], span["end"])
+            if sentence:
+                definitions.update((name, span["start"], span["end"]) for pos, name in cited
+                                   if span["end"] <= pos < sentence["end"])
+    findings = defaultdict(dict)
+    for name, start, end in sorted(definitions):
+        group = _division(doc, name, _span(doc.source, start, end), values)
+        if not group:
+            continue
+        labels, proof, parent = group
+        if re.search(r"[和与及、]", parent):
+            continue
+        member_keys = [(s["start"], s["quote"]) for s in proof[1:]]
+        if not all(identities.get(k) or cited.get(k) for k in member_keys):
+            continue
+        positions = sorted(k[0] for k in member_keys)
+        for key in member_keys:
+            statement = doc.sentence(key[0], key[0] + len(key[1]))
+            if not statement:
+                continue
+            end = min([statement["end"], *(p for p in positions if p > key[0])])
+            for oid, value in cited[key]:
+                if key[0] + len(key[1]) <= value["start"] and value["end"] <= end:
+                    # Preserve the rest of the original clause, including qualifiers after the value.
+                    tail = re.match(r"[^，,；;。！？\n]*", doc.source[value["end"]:end])
+                    claim = _span(doc.source, key[0], value["end"] + tail.end())
+                    findings[oid][labels[key[1]]] = {"mention": key[1], "label": labels[key[1]],
+                                                     "evidence": proof, "claim": claim}
+    return {oid: next(iter(options.values())) for oid, options in findings.items() if len(options) == 1}
 
 
 def record_names(doc, value_spans):
@@ -106,7 +321,8 @@ def record_names(doc, value_spans):
                     break
                 division = None
             if division:
-                display, identity_proof, parent = division
+                labels, identity_proof, parent = division
+                display = labels[name]
             elif obj["name"].endswith(name) and any(obj["name"] in e["quote"] for e in entries):
                 # Use the short name for this bound observation. A substring of
                 # a model label alone cannot establish a generally valid alias.

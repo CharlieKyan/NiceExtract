@@ -5,11 +5,15 @@ from collections import defaultdict
 import re
 
 from .chunking import _protected_positions, _sentence_ends
-from .dataset_field_fit import checked_field_fit
-from .dataset_identity import competing_targets, record_names, source_bound_name
-from .dataset_resolution_table import TablePaths
+from .dataset_field_fit import checked_field_fit, reference_only_setting
+from .dataset_identity import competing_targets, literal_name as _literal, partition_lookups, record_names, source_bound_name
+from .dataset_measurement_use import table_measurement_uses
+from .dataset_resolution_table import TablePaths, incompatible_owner_axis, reconcile_table_unit
+from .dataset_source_roles import apply_source_roles
+from .dataset_statistics import value_contexts, value_statistic
 from .execution import digest
 from .normalization import normalized_view
+from .scoped_names import ScopedNames
 from .structure import build_structure
 
 
@@ -20,7 +24,6 @@ _PURPOSES = (
     ("classification_threshold", re.compile(r"\b(?:classification thresholds?|cutoffs?|class limits?)\b|分类阈值|分类界限|分类标准", re.I)),
     ("model_input", re.compile(r"\b(?:model input|assumed value|input parameter)\b|模型输入|设定值|公式取值", re.I)),
     ("aggregate", re.compile(r"\b(?:grand total|subtotal|pooled mean)\b|小计|合计|总体均值", re.I)),
-    ("reported_mean", re.compile(r"\b(?:average|mean)\b|平均|均值", re.I)),
 )
 
 
@@ -33,10 +36,10 @@ def _unique(entries):
     return list({(e["start"], e["end"]): e for e in entries}.values())
 
 
-def _spans(source, observation):
+def _spans(source, observation, field="value"):
     values = []
     for entry in observation.get("source_evidence", []):
-        if "value" not in entry.get("fields", []) or not isinstance(entry.get("span"), dict):
+        if field not in entry.get("fields", []) or not isinstance(entry.get("span"), dict):
             continue
         if len(entry.get("matches", [])) > 1 or len(entry.get("source_matches", [])) > 1:
             continue
@@ -50,18 +53,12 @@ def _spans(source, observation):
     return _unique(values)
 
 
-def _literal(name):
-    # Latin identifiers must be whole tokens. Keep Chinese adjacency and scientific notation literal.
-    left = r"(?<![a-zA-Z0-9_])" if re.match(r"[a-zA-Z0-9_]", name) else ""
-    right = r"(?![a-zA-Z0-9_])" if re.search(r"[a-zA-Z0-9_]$", name) else ""
-    return left + re.escape(name) + right
-
-
 class _Document:
     def __init__(self, source, result, analysis, identity_fields):
         self.source = source
         self.analysis = analysis
         structure = build_structure(source)
+        self.cell_uses = table_measurement_uses(source, structure)
         self.source_hash = structure.text_sha256
         self.headings = [h.span.start for h in structure.headings]
         protected, blocked = _protected_positions(source)
@@ -96,8 +93,12 @@ class _Document:
             if edge["predicate"] in {"part_of", "member_of", "sample_of"} and _qualified_relation(self, edge):
                 self.conflicts.add(frozenset((edge["source_id"], edge["target_id"])))
         self.canonical, self.disputed = self._equivalence()
-        self.name_records = record_names(self, _spans)
+        # Reproduce the previous name-expansion rules only for their frozen protocol.
+        self.legacy_names = analysis.get("name_resolution_protocol") != "scoped-name-v1" and (
+            analysis.get("revision") != "bounded-source-verification-v6")
+        self.name_records = record_names(self, _spans) if self.legacy_names else {}
         self._table_paths(result, TablePaths(source, structure))
+        self.scoped_names = ScopedNames(self, _spans, structure, _UNCERTAIN)
 
     def scope(self, position):
         index = bisect_right(self.headings, position)
@@ -143,7 +144,7 @@ class _Document:
             if pointer not in pointers:
                 continue
             raw, table_id = pointers[pointer]
-            path = tables.path(o, raw, table_id)
+            path = tables.path(o, raw, table_id, definition=self.analysis["task"]["fields"].get(o["record_type"], ""))
             paths[o["observation_id"]] = path
             if (path.get("axis") == "identity" and o["record_type"] in self.identity_fields
                     and str(o["value"]).strip() == path["owner"]["quote"].strip()
@@ -160,9 +161,11 @@ class _Document:
             path = paths.get(o["observation_id"])
             if path is None:
                 continue
-            if path.get("gap") == "owner_cell_unresolved" and not o.get("entity"):
-                raw, table_id = pointers[o["source_record"]]
-                path = tables.path(o, raw, table_id, identity_cells[table_id])
+            raw, table_id = pointers[o["source_record"]]
+            if ((path.get("gap") == "owner_cell_unresolved" and not o.get("entity")) or
+                    (path.get("gap") == "local_owner_path_unconfirmed" and raw.get("scope") == "group")):
+                path = tables.path(o, raw, table_id, identity_cells[table_id],
+                                   self.entries(o, "binding_evidence_ids"))
                 paths[o["observation_id"]] = path
             obj = self.objects.get(o.get("subject_id"))
             if "owner" in path and obj and o.get("binding_status") == "supported" and not o.get("blockers"):
@@ -293,12 +296,13 @@ def _subjects(doc, item, spans, path):
         key = owner["ref"]
         ids = doc.anchor_owners[key]
         return _decision("supported", key=next(iter(ids)) if len(ids) == 1 else doc.local_id("cell", key),
-                         label=owner["quote"].strip(), scope=key, basis="table_anchor",
+                         label=(path.get("combined_parameter") or {}).get("subject", owner["quote"].strip()),
+                         scope=key, basis="table_anchor",
                          evidence=_unique([owner, path["value"]]), reason="verified_local_cell_path")
     sentences = [doc.sentence(e["start"], e["end"]) for e in spans]
     if any(s and _UNCERTAIN.search(s["quote"]) for s in sentences):
         return _decision(reason="qualified_or_competing_statement", evidence=spans)
-    if name := source_bound_name(doc, item, spans, obj, bindings, _UNCERTAIN):
+    if doc.legacy_names and (name := source_bound_name(doc, item, spans, obj, bindings, _UNCERTAIN)):
         return name
     local = [(name, sent) for sent in sentences if (name := _local_assertion(doc, item, sent))]
     scope = doc.scope(spans[0]["start"])
@@ -458,6 +462,26 @@ def _target(doc, direct, path, same_task, parents):
     return _decision(reason="multiple_related_targets" if parents else "target_membership_unresolved")
 
 
+def _selection_evidence(doc, item, spans, path):
+    """Cite the extracted field assignment separately from name/binding evidence."""
+    if path:
+        return _unique(spans + path.get("headers", [])) if path.get("headers") else []
+    for span in spans:
+        # A bare number identifies an occurrence. Include its original local
+        # statement so a field assignment has a reviewable semantic context.
+        sentence = doc.sentence(span["start"], span["end"])
+        for claim in (span, sentence):
+            if not claim:
+                continue
+            remaining = claim["quote"]
+            for part in (item.get("entity"), item.get("value"), item.get("unit")):
+                if part is not None and str(part).strip():
+                    remaining = remaining.replace(str(part).strip(), "")
+            if any(c.isalpha() for c in remaining):
+                return [claim]
+    return []
+
+
 def _fit(doc, item, direct, spans, path, purpose, same_task):
     field = item["record_type"]
     definition = doc.analysis.get("task", {}).get("fields", {}).get(field)
@@ -470,6 +494,8 @@ def _fit(doc, item, direct, spans, path, purpose, same_task):
         return _decision("contradicted", reason="legacy_field_mismatch", evidence=evidence, basis="legacy_model")
     if not spans or definition is None:
         return _decision(reason="source_or_field_missing")
+    if purpose == "derived_setting":
+        return _decision(reason="owner_only_in_setting_reference", evidence=evidence)
     if field in doc.identity_fields and item.get("value") != direct.get("label"):
         alias = str(item.get("value") or "")
         section = doc.scope(spans[0]["start"])
@@ -485,6 +511,15 @@ def _fit(doc, item, direct, spans, path, purpose, same_task):
         pattern = dict(_PURPOSES)[purpose]
         if not pattern.fullmatch(str(definition).strip()):
             return _decision(reason="field_use_requires_review", evidence=evidence)
+    if same_task and item.get("binding_status") == "as_extracted":
+        # This is the first-pass model's field choice and its own value citation.
+        # It has no independent verification of field semantics. Old snapshots
+        # set target_match=supported as a side effect of accepting the name.
+        claim = _selection_evidence(doc, item, spans, path)
+        if claim:
+            return _decision("supported", key=field, label=field, reason="cited_extracted_field",
+                             basis="extraction_field_selection", evidence=claim)
+        return _decision(reason="field_assignment_without_context", evidence=spans)
     if status == "supported" and same_task:
         return _decision("supported", key=field, label=field, reason="source_linked_field_proposal",
                          basis="legacy_model", evidence=_unique(evidence + doc.entries(item, "binding_evidence_ids")))
@@ -504,24 +539,46 @@ def resolve_observations(source: str, result: dict, analysis: dict, *, identity_
                          row_subject: str) -> dict[str, dict]:
     """Return separate inspectable ownership, association and field decisions for each input ID."""
     doc = _Document(source, result, analysis, identity_fields)
+    identity_definitions = [analysis["task"]["fields"].get(field, "") for field in identity_fields]
     same_task = (row_subject or "").strip() == (analysis.get("table_subject") or "").strip()
+    lookup_names = partition_lookups(doc, _spans) if same_task else {}
     resolved = {}
     for item in doc.observations:
         spans = _spans(source, item)
         path = doc.paths.get(item["observation_id"])
+        item = reconcile_table_unit(item, path)
         if item.get("source_kind") == "table" and path is None:
             path = {"gap": "table_pointer_unavailable"}
         competing = competing_targets(doc, item, spans, _UNCERTAIN) if same_task and path is None else []
         direct = (_decision(reason="competing_source_subjects", evidence=competing[0]["evidence"][:1])
                   if competing else _subjects(doc, item, spans, path))
+        reference_setting = not path and reference_only_setting(item, spans)
+        lookup = lookup_names.get(item["observation_id"])
+        if lookup and direct["reason"] == "direct_owner_unresolved":
+            prop = analysis.get("task", {}).get("fields", {}).get(item["record_type"])
+            claim = lookup["claim"]
+            if _local_assertion(doc, {**item, "property_name": prop}, claim) == lookup["mention"]:
+                direct = _decision("supported", key=doc.local_id("statement", [claim["start"], lookup["mention"]]),
+                                   label=lookup["mention"], basis="local_statement", reason="explicit_subject_assignment",
+                                   scope=doc.scope(claim["start"]), evidence=[claim])
+        scoped_related = []
+        if not competing:
+            direct, scoped_related = doc.scoped_names.resolve(doc, item, spans, path, direct)
+        if reference_setting:
+            direct = _decision(reason="owner_only_in_setting_reference", evidence=spans)
+            scoped_related = []
         same = doc.canonical.get(direct["id"])
-        if same and spans and all(doc.scope(e["start"]) == same[2] for e in spans):
+        if direct["basis"] != "scoped_name" and same and spans and all(doc.scope(e["start"]) == same[2] for e in spans):
             original = direct["id"]
             direct = {**direct, "id": same[0], "label": doc.objects[same[0]]["name"], "original_subject_id": original,
                       "alias_names": sorted({doc.objects[k]["name"] for k, value in doc.canonical.items()
                                              if k != same[0] and value[0] == same[0]}),
                       "basis": "explicit_equivalence", "evidence": _unique(direct["evidence"] + same[1])}
         related, candidates, parents = _relations(doc, direct, same_task, {doc.scope(e["start"]) for e in spans})
+        for edge in scoped_related:
+            related.append(edge)
+            if edge["reason"] == "related" and same_task and doc.objects[edge["id"]]["is_table_subject"]:
+                parents.append(edge)
         if direct.get("parent"):
             related.append(direct["parent"])
         candidates.extend(competing)
@@ -541,6 +598,31 @@ def resolve_observations(source: str, result: dict, analysis: dict, *, identity_
                         evidence=_unique(proposed["evidence"] + doc.entries(edge, "evidence_ids"))),
                         "via": legacy["object_id"], "relation_id": edge.get("relation_id")})
         target = _target(doc, direct, path, same_task, parents)
+        if direct.get("name_status") == "unresolved":
+            target = _decision(reason=direct["reason"], evidence=direct["evidence"], scope=direct["scope"])
+            candidates.extend(direct.get("name_candidates", []))
+        if direct.get("basis") == "scoped_name" and same_task:
+            owner = doc.objects.get(direct["id"])
+            if (direct["reason"] in {"local_identity", "reusable_alias"} and owner and owner["is_table_subject"]
+                    and not (path and path.get("gap"))):
+                target = {**direct, "membership_basis": "source_scoped_name"}
+            elif len(scoped_related) == 1 and scoped_related[0]["reason"] == "related":
+                edge = scoped_related[0]
+                if (direct["status"] == "supported" and direct["id"] == edge["source_id"]
+                        and doc.objects[edge["id"]]["is_table_subject"] and not owner.get("is_table_subject")):
+                    target = edge
+        axis_conflict = incompatible_owner_axis(path, row_subject, identity_definitions)
+        if (not axis_conflict and path and path.get("owner_role")
+                and target["reason"] == "target_identity_role_unconfirmed"
+                and item.get("binding_status") == "as_extracted"):
+            # Position under a column establishes a local owner. To use it as
+            # the requested identity, the cited role also needs task support.
+            role = path["owner_role"]["quote"].strip().casefold()
+            if role and not any(role in s.casefold() for s in [row_subject, *identity_definitions]):
+                axis_conflict = "owner_axis_membership_unresolved"
+        if axis_conflict and (target["status"] != "supported" or target["id"] == direct["id"]):
+            target = _decision(reason=axis_conflict, evidence=_unique([
+                path["owner"], *([path["owner_role"]] if path.get("owner_role") else [])]))
         label = item.get("entity")
         if isinstance(label, str) and label.strip():
             # Normalization is for retrieval only. Candidate evidence always contains original text.
@@ -553,12 +635,22 @@ def resolve_observations(source: str, result: dict, analysis: dict, *, identity_
                     if obj["object_id"] not in {direct["id"], target["id"]}:
                         candidates.append(_decision(key=obj["object_id"], label=name, basis="lexical_candidate",
                                           scope=obj["scope"], reason="name_overlap", evidence=doc.entries(obj, "mention_evidence_ids")))
-        context = [str(item.get("conditions") or ""), str(item.get("statistic") or "")]
-        if path:
-            context.extend(e["quote"] for e in path.get("context", []) + path.get("headers", []))
-        else:
-            context.extend(e["quote"] for e in spans)
+        context = value_contexts(source, item, path, [pattern for _, pattern in _PURPOSES])
+        kind, parts = value_statistic(source, item, path, context)
+        if path and not path.get("gap") and not path.get("qualifier_gap"):
+            context.extend(e["quote"] for e in path.get("context", []))
         purpose = next((name for name, pattern in _PURPOSES if any(pattern.search(s) for s in context)), "unspecified")
+        measurement_use = purpose
+        use_evidence = []
+        cell_ref = ((path or {}).get("value") or {}).get("ref")
+        if cell_ref in doc.cell_uses and purpose == "unspecified":
+            measurement_use, use_evidence = doc.cell_uses[cell_ref]
+            purpose = measurement_use
+        if purpose == "unspecified":
+            purpose = {"avg": "reported_mean", "range": "reported_range"}.get(kind, purpose)
+        if reference_setting:
+            purpose = "derived_setting"
+            measurement_use = purpose
         fit = _fit(doc, item, direct, spans, path, purpose, same_task)
         definition = analysis.get("task", {}).get("fields", {}).get(item["record_type"], "")
         fit_evidence = spans + (path.get("headers", []) + path.get("context", []) if path else [])
@@ -576,10 +668,17 @@ def resolve_observations(source: str, result: dict, analysis: dict, *, identity_
                             reason="explicit_task_label", basis="source_field_label", evidence=spans)
         fit = checked_field_fit(definition, item, fit, fit_evidence)
         entry = {"direct": direct, "target": target, "fit": fit, "candidates": candidates, "related": related,
-                 "purpose": purpose, "statistic": item.get("statistic")}
+                 "purpose": purpose, "statistic": item.get("statistic"), "measurement_use": measurement_use,
+                 "statistic_kind": kind, "statistic_parts": parts}
+        if use_evidence:
+            entry["measurement_use_evidence"] = use_evidence
+        if lookup:
+            entry["partition_lookup"] = lookup
         if path:
             entry["table_context"] = path
             if direct["status"] == "supported":
                 entry["record_group"] = path["record_group"]
         resolved[item["observation_id"]] = entry
+    if same_task:
+        apply_source_roles(doc, resolved, _spans, row_subject)
     return resolved

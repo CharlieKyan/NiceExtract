@@ -8,11 +8,12 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from .dataset import _confirmed_corroborations
 from .dataset_io import _read_json_object, save_dataset
 from .execution import digest
 from .jev_backend import validate_choice
 from .jev_field import field_request
-from .jev_packets import make_packets
+from .jev_packets import make_packets, needs_review
 from .jev_projection import final_dataset
 
 
@@ -71,8 +72,15 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
         raise ValueError("Expected a version 2 dataset and its byte-identical UTF-8 source.")
     if "jev_review" in data:
         raise ValueError("Use the original dataset for Jev review or resume.")
+    baseline_digest = digest(data)
+    baseline_rows = len(data["rows"])
+    layout = data.get("subject_organization")
+    if layout:
+        from .dataset_organization import unorganized_dataset
+        data = unorganized_dataset(data)
     packets = list(make_packets(data, source))
-    expected = [o["observation_id"] for o in data["observations"] if o["delivery"] != "confirmed"]
+    published = _confirmed_corroborations(data["observations"])
+    expected = [o["observation_id"] for o in data["observations"] if needs_review(data, o, published)]
     ids = [p["observation_id"] for p in packets]
     if len(set(ids)) != len(ids) or sorted(ids) != sorted(expected):
         raise ValueError("Jev queue does not account for every pending observation exactly once.")
@@ -88,8 +96,11 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
             job = digest([_PROTOCOL, model_identity, data["source_sha256"], oid, encoded, packet["options"]])
             try:
                 decision, cached = _predict(db, job, engine, packet["request"])
-                first_pass[oid] = decision
-                if decision["choice"] in packet["options"]:
+                if packet.get("review_axis") == "field_type":
+                    field_checks[oid] = {"request": packet["request"], "decision": decision}
+                else:
+                    first_pass[oid] = decision
+                if decision["choice"] in packet["options"] and packet["options"][decision["choice"]].get("role") != "filing_subject":
                     # Judge the literal value against the field independently of the selected owner.
                     question = field_request(packet)
                     field_job = digest([job, "field-check", json.dumps(question, ensure_ascii=False)])
@@ -114,6 +125,19 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
         if check:
             obs["jev_review"]["field_verdict"] = check["decision"]["choice"]
             obs["jev_review"]["field_job_id"] = check["decision"]["job_id"]
+    if layout:
+        from .dataset_organization import organize_dataset
+        # A content review can already have removed a formerly displayed observation.
+        visible = {o["observation_id"] for o in final["observations"] if o.get("row_ids")}
+        decisions_to_apply = []
+        for decision in layout["decisions"]:
+            ids = [oid for oid in decision["observation_ids"] if oid in visible]
+            if ids:
+                retained = {**decision, "observation_ids": ids}
+                if "fixed_observation_ids" in retained:
+                    retained["fixed_observation_ids"] = [oid for oid in retained["fixed_observation_ids"] if oid in visible]
+                decisions_to_apply.append(retained)
+        final = organize_dataset(final, source, decisions=decisions_to_apply, fixed_fields=layout["fixed_fields"])
     counts = Counter(obs["delivery"] for obs in final["observations"])
     outcomes = Counter(obs["jev_review"]["state"] for obs in final["observations"] if "jev_review" in obs)
     records = []
@@ -122,9 +146,9 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
         records.append({**packet, "subject_check": first_pass.get(oid), "field_check": field_checks.get(oid),
                         "decision": decisions.get(oid), "error": failures.get(oid)})
     final["jev_review"] = {"protocol": _PROTOCOL, "model": "Intern-Decision-4B", "model_identity": model_identity,
-                           "baseline_digest": digest(data), "queued": len(packets), "scored": len(decisions),
+                           "baseline_digest": baseline_digest, "queued": len(packets), "scored": len(decisions),
                            "cached": reused, "errors": len(failures), "observations_by_delivery": dict(counts),
-                           "outcomes": dict(outcomes), "baseline_rows": len(data["rows"]), "final_rows": len(final["rows"]),
+                           "outcomes": dict(outcomes), "baseline_rows": baseline_rows, "final_rows": len(final["rows"]),
                            "subject_checks": len(first_pass), "field_checks": len(field_checks),
                            "items": records}
     destination = target.with_name(target.name + ".partial-" + uuid4().hex[:8]) if failures else target

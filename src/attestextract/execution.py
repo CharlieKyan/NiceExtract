@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any, Literal
+from typing_extensions import NotRequired, TypedDict
 
 from pydantic import Field, ValidationError
 
@@ -17,7 +18,7 @@ from .diagnostics import RunTrace
 from .errors import BackendError, ConfigurationError, InvalidResponseError
 from .models import (BackendResponse, ContextOptions, ContractModel, DocumentChunk, ExecutionOptions,
                      GenerationOptions, OutputProtocol, SourceSpan, TaskSpec)
-from .planning import plan_chunks, split_chunk
+from .planning import plan_chunks, split_chunk, split_at_sentence_boundary
 from .output_protocol import output_protocol_for_backend
 # Hold the concrete built-in type, not a mutable registry/factory replacement.
 from .backends import OpenAICompatibleBackend as _CompatibleBackend
@@ -56,11 +57,16 @@ class _FormatFeedback(ContractModel):
     structure: _StructureFeedback | None = None
 
 
+class _ProseGap(ContractModel):
+    response_sha256: list[str] = Field(min_length=2, max_length=2)
+    retry_status: Literal["available", "outcome_unknown", "exhausted", "recovered"] = "available"
+
+
 class _Node(ContractModel):
     segments: list[SourceSpan]
     body_segments: list[SourceSpan] = Field(default_factory=list)
     depth: int = Field(ge=0)
-    status: Literal["pending", "in_flight", "failed", "split", "completed"] = "pending"
+    status: Literal["pending", "in_flight", "failed", "split", "completed", "quarantined"] = "pending"
     children: list[str] = Field(default_factory=list)
     calls: int = Field(default=0, ge=0)
     cache_hash: str | None = None
@@ -71,6 +77,17 @@ class _Node(ContractModel):
     table_retry_pending: bool = False
     table_retries_reserved: int = Field(default=0, ge=0, le=1)
     table_original_hash: str | None = None
+    prose_gap: _ProseGap | None = None
+
+
+class _ProseSyntaxSplit(TypedDict):
+    kind: Literal["prose-syntax-split-v1"]
+    chunk_id: str
+    source_diagnostics: str | None
+    attempt_diagnostics: NotRequired[list[str | None]]
+    split_policy: NotRequired[Literal["sentence-midpoint-v1"]]
+    response_sha256: list[str]
+    children: list[str]
 
 
 class _State(ContractModel):
@@ -80,7 +97,7 @@ class _State(ContractModel):
     package_version: str | None = None
     transport_settings: dict[str, Any] = Field(default_factory=dict)
     transport_changes: list[dict[str, Any]] = Field(default_factory=list)
-    migrations: list[dict[str, str]] = Field(default_factory=list)
+    migrations: list[dict[str, str] | _ProseSyntaxSplit] = Field(default_factory=list)
     output_protocol: OutputProtocol = "native-v1"
     roots: list[str]
     nodes: dict[str, _Node]
@@ -171,6 +188,9 @@ class ExecutionSession:
         self.table_originals: dict[str, BackendResponse] = {}
         self.chunks = {chunk.chunk_id: chunk for chunk in chunks}
         self.cached: dict[str, BackendResponse] = {}
+        self.format_recoveries: dict[str, dict] = {}
+        self.syntax_hashes: dict[tuple[str, int], str | None] = {}
+        self.resumed_prose_gaps: set[str] = set()
         self.reused = 0
         self.state = _State(fingerprint=fingerprint, output_protocol=output_protocol, roots=list(self.chunks),
                             package_version=__version__, transport_settings=transport_settings or {},
@@ -198,6 +218,8 @@ class ExecutionSession:
                 self._write_cache(chunk_id, response)
             for chunk_id, response in self.table_originals.items():
                 trace.write_json(f"execution/table-original/{chunk_id}.json", response.model_dump(mode="json"))
+            for key, bundle in self.format_recoveries.items():
+                trace.write_json(f"execution/format-recovery/{key}.json", bundle)
         self.save()
 
     def _load(self, resume_from: str | Path) -> None:
@@ -222,6 +244,10 @@ class ExecutionSession:
                 raise ConfigurationError("Resume identity mismatch: use the same source, task, engine revision, output protocol, model, endpoint and generation/planning settings. Connection settings, total call budget and format-retry allowance may change; consumed allowances are retained.")
             pending = [(self.chunks[key], 0) for key in state.roots]
             visited = set()
+            from .format_recovery import recovery_entries, read_recovery_cache
+            recovered = recovery_entries(state)
+            sentence_splits = {e["chunk_id"]: e for e in state.migrations
+                               if e.get("kind") == "prose-syntax-split-v1" and e.get("split_policy") == "sentence-midpoint-v1"}
             while pending:
                 chunk, depth = pending.pop(0)
                 key = chunk.chunk_id
@@ -231,10 +257,25 @@ class ExecutionSession:
                     raise ValueError("chunk tree")
                 if node.status in {"completed", "split", "in_flight"} and node.calls < 1:
                     raise ValueError("missing call reservation")
+                if node.prose_gap:
+                    from .document_routing import is_table_chunk
+                    retry = node.prose_gap.retry_status
+                    statuses = {"available": {"quarantined"}, "exhausted": {"quarantined"},
+                                "outcome_unknown": {"in_flight", "failed", "quarantined"}, "recovered": {"completed"}}
+                    if (not self.task or self.task.statement_protocol != "source-v2" or is_table_chunk(chunk)
+                            or getattr(self, "automatic", False) or node.status not in statuses[retry]
+                            or node.format_failures != 2 or node.format_retries_reserved != 1
+                            or node.calls != (2 if retry == "available" else 3)):
+                        raise ValueError("invalid prose gap ledger")
+                    # Never repeat a reservation when a previous process stopped before recording a result.
+                    if retry == "outcome_unknown":
+                        node.status = "quarantined"
+                elif node.status == "quarantined":
+                    raise ValueError("missing prose gap receipt")
                 if (node.format_failures > node.calls or
                         node.format_failures > 1 + node.format_retries_reserved or
                         node.format_retries_reserved and (not node.format_failures or node.calls < 2) or
-                        node.status == "completed" and node.format_failures > 1 or
+                        node.status == "completed" and node.format_failures > 1 and key not in recovered and not node.prose_gap or
                         bool(node.format_feedback) != bool(node.format_failures)):
                     raise ValueError("format retry ledger")
                 visited.add(key)
@@ -244,6 +285,13 @@ class ExecutionSession:
                     if is_table_chunk(chunk) and node.error_code != "truncated_response":
                         raise ValueError("table split requires a known truncation")
                     children = self._split_children(chunk)
+                    if key in sentence_splits:
+                        entry = sentence_splits.pop(key)
+                        if (children or is_table_chunk(chunk) or node.error_code != "invalid_response"
+                                or node.calls != 2 or node.format_failures != 2 or node.format_retries_reserved != 1
+                                or entry["children"] != node.children or len(entry["response_sha256"]) != 2):
+                            raise ValueError("invalid sentence subdivision receipt")
+                        children = split_at_sentence_boundary(self.text, chunk, self.structure)
                     if depth >= self.options.max_split_depth or not children or node.children != [c.chunk_id for c in children]:
                         raise ValueError("split tree")
                     pending[0:0] = [(child, depth + 1) for child in children]
@@ -260,6 +308,8 @@ class ExecutionSession:
                     if response.finish_reason not in (None, "stop"):
                         raise ValueError("incomplete cache")
                     self.cached[key] = response
+                    if key in recovered:
+                        self.format_recoveries[key] = read_recovery_cache(path, key, recovered[key], response)
                     reread_key = key + ".coverage"
                     if reread_key in state.nodes:
                         from .document_routing import is_table_chunk
@@ -278,7 +328,7 @@ class ExecutionSession:
                     self.table_originals[key] = read_original(path.parent, key, node, table_input=table_input, task=self.task)
                 elif node.table_retry_pending or node.table_retries_reserved:
                     raise ValueError("missing original table response")
-            if visited != set(state.nodes) or sum(n.calls for n in state.nodes.values()) != state.calls_used:
+            if sentence_splits or visited != set(state.nodes) or sum(n.calls for n in state.nodes.values()) != state.calls_used:
                 raise ValueError("call ledger")
             if state.calls_used > state.max_model_calls or any(v < 0 for v in state.usage.values()):
                 raise ValueError("budget ledger")
@@ -312,6 +362,22 @@ class ExecutionSession:
                 result.append(key)
         return result
 
+    def processing_order(self) -> list[str]:
+        """Finish ordinary leaves before spending any reservations on old prose gaps."""
+        return sorted(self.leaves(), key=self.resumed_prose_gaps.__contains__)
+
+    def can_retry_prose_gap(self, key: str) -> bool:
+        node = self.state.nodes[key]
+        return (key in self.resumed_prose_gaps and node.status == "quarantined"
+                and node.prose_gap.retry_status == "available" and self.state.calls_used < self.state.max_model_calls)
+
+    def quarantine_prose(self, key: str, hashes: list[str]) -> None:
+        node = self.state.nodes[key]
+        node.prose_gap = _ProseGap(response_sha256=hashes)
+        node.status = "quarantined"
+        self.save()
+        self.event("prose_quarantined", chunk_id=key, reason="unsplittable_json_syntax")
+
     def coverage_job(self, parent):
         """A reread has independent receipts but consumes the ordinary generation budget."""
         key = parent + ".coverage"
@@ -329,7 +395,12 @@ class ExecutionSession:
         self.save()
 
     def summary(self) -> dict[str, Any]:
-        leaves = [self.state.nodes[key] for key in self.leaves()]
+        keys = self.leaves()
+        leaves = [self.state.nodes[key] for key in keys]
+        gaps = [{"chunk_id": key, "body_segments": [s.model_dump() for s in (node.body_segments or node.segments)],
+                 "reason": "unsplittable_json_syntax", "calls_reserved": node.calls, "retry_reserved": node.calls == 3,
+                 "retry_status": node.prose_gap.retry_status}
+                for key, node in zip(keys, leaves) if node.prose_gap and node.status != "completed"]
         return {"budget_unit": "backend.generate invocations", "max_model_calls": self.state.max_model_calls,
                 "calls_reserved": self.state.calls_used, "initial_chunks": len(self.state.roots),
                 "leaf_chunks": len(self.leaves()), "completed_chunks": len(self.cached),
@@ -341,6 +412,7 @@ class ExecutionSession:
                 "first_pass_chunks": sum(n.status == "completed" and n.calls == 1 for n in leaves),
                 "format_recovered_chunks": sum(n.status == "completed" and n.format_retries_reserved == 1 for n in leaves),
                 "failed_chunks": sum(n.status == "failed" for n in leaves),
+                "prose_gaps": gaps,
                 "pending_chunks": sum(n.status in {"pending", "in_flight"} for n in leaves),
                 "policy_changes": self.state.policy_changes,
                 "transport_settings": self.state.transport_settings,
@@ -367,6 +439,8 @@ class ExecutionSession:
     def format_attempt(self, chunk_id: str) -> tuple[int, list[dict]]:
         """Resume the pending regeneration without issuing fresh allowances."""
         node = self.state.nodes[chunk_id]
+        if self.can_retry_prose_gap(chunk_id):
+            return 3, [item.model_dump(exclude_none=True) for item in node.format_feedback]
         if not node.format_failures:
             return 1, []
         if node.format_retries_reserved >= self.state.format_retries:
@@ -380,6 +454,9 @@ class ExecutionSession:
 
     def reject_format(self, chunk_id: str, feedback: list[dict]) -> None:
         node = self.state.nodes[chunk_id]
+        if node.prose_gap:
+            self._finish_rejected_gap_retry(chunk_id, "invalid_response")
+            return
         node.format_failures += 1
         node.format_feedback = [_FormatFeedback.model_validate(item) for item in feedback]
         node.status, node.error_code = "failed", "invalid_response"
@@ -387,6 +464,9 @@ class ExecutionSession:
 
     def reserve(self, chunk_id: str, *, format_attempt: int = 1) -> None:
         node = self.state.nodes[chunk_id]
+        if node.prose_gap or format_attempt == 3:
+            if format_attempt != 3 or not self.can_retry_prose_gap(chunk_id):
+                raise ConfigurationError("This prose gap has no available retry reservation.")
         if node.table_retry_pending and (not self.retry_tables or node.table_retries_reserved):
             raise ConfigurationError("Table retry requires explicit authorization and unused allowance.")
         if format_attempt == 2:
@@ -402,9 +482,13 @@ class ExecutionSession:
             node.table_retries_reserved = 1
         if format_attempt == 2:
             node.format_retries_reserved += 1
+        if format_attempt == 3:
+            node.prose_gap.retry_status = "outcome_unknown"
         node.status = "in_flight"
         self.save()  # Reserve before contacting the backend, including crashes.
         self.event("call_reserved", chunk_id=chunk_id, used=self.state.calls_used, limit=self.state.max_model_calls)
+        if format_attempt == 3:
+            self.event("prose_gap_retry_reserved", chunk_id=chunk_id)
 
     def observe(self, response: BackendResponse) -> None:
         self.state.response_count += 1
@@ -424,9 +508,25 @@ class ExecutionSession:
 
     def failed(self, chunk_id: str, exc: Exception) -> None:
         node = self.state.nodes[chunk_id]
+        if node.status == "quarantined":
+            return
+        if node.prose_gap and node.status == "in_flight" and isinstance(exc, BackendError):
+            known_response = (isinstance(exc, InvalidResponseError) and exc.response_metadata is not None
+                              and exc.code in {"refusal", "unsupported_response", "empty_response",
+                                               "response_failed", "invalid_response"})
+            if exc.code == "truncated_response" or known_response:
+                self._finish_rejected_gap_retry(chunk_id, exc.code)
+                return
         node.status = "failed"
         node.error_code = exc.code if isinstance(exc, BackendError) else "execution_error"
         self.save()
+
+    def _finish_rejected_gap_retry(self, chunk_id: str, code: str) -> None:
+        node = self.state.nodes[chunk_id]
+        node.prose_gap.retry_status = "exhausted"
+        node.status, node.error_code = "quarantined", code
+        self.save()
+        self.event("prose_gap_retry_failed", chunk_id=chunk_id, reason=code)
 
     def _write_cache(self, chunk_id: str, response: BackendResponse) -> None:
         if self.trace is not None:
@@ -438,9 +538,13 @@ class ExecutionSession:
         node = self.state.nodes[chunk_id]
         node.cache_hash = digest(response.model_dump(mode="json"))
         node.status, node.error_code = "completed", None
+        if node.prose_gap:
+            node.prose_gap.retry_status = "recovered"
         self.save()
+        if node.prose_gap:
+            self.event("prose_gap_recovered", chunk_id=chunk_id)
 
-    def subdivide(self, chunk_id: str) -> list[str]:
+    def subdivide(self, chunk_id: str, *, syntax_receipt: dict | None = None) -> list[str]:
         node = self.state.nodes[chunk_id]
         from .document_routing import is_table_chunk
         if is_table_chunk(self.chunks[chunk_id]) and (
@@ -448,6 +552,10 @@ class ExecutionSession:
             self.event("unsplittable", chunk_id=chunk_id, reason="no_known_table_truncation")
             return []
         children = [] if node.depth >= self.options.max_split_depth else self._split_children(self.chunks[chunk_id])
+        if not children and syntax_receipt and node.depth < self.options.max_split_depth:
+            children = split_at_sentence_boundary(self.text, self.chunks[chunk_id], self.structure)
+            if children:
+                syntax_receipt = {**syntax_receipt, "split_policy": "sentence-midpoint-v1"}
         if not children:
             self.event("unsplittable", chunk_id=chunk_id, depth=node.depth)
             return []
@@ -456,8 +564,11 @@ class ExecutionSession:
         for child in children:
             self.chunks[child.chunk_id] = child
             self.state.nodes[child.chunk_id] = _Node(segments=child.segments, body_segments=child.body_segments, depth=node.depth + 1)
+        if syntax_receipt:
+            self.state.migrations.append({**syntax_receipt, "children": node.children})
         self.save()
-        self.event("split", chunk_id=chunk_id, children=node.children, leaf_chunks=len(self.leaves()))
+        self.event("split", chunk_id=chunk_id, children=node.children, leaf_chunks=len(self.leaves()),
+                   reason=node.error_code)
         return node.children
 
     def _split_children(self, chunk: DocumentChunk) -> list[DocumentChunk]:
@@ -483,7 +594,15 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
                       source_name: str | None = None, backend_identity: str | None = None,
                       trace: RunTrace | None = None, resume_from: str | Path | None = None,
                       context: ContextOptions | None = None, structure=None,
-                      table_mode: str = "text", retry_tables: bool = False) -> ExecutionSession:
+                      table_mode: str = "text", retry_tables: bool = False,
+                      recover_format_from: str | Path | None = None, retry_prose_syntax: bool = False) -> ExecutionSession:
+    if retry_prose_syntax and (resume_from is None or task.statement_protocol != "source-v2"):
+        raise ConfigurationError("Retrying an exhausted prose syntax failure requires its source-v2 resume checkpoint.")
+    if recover_format_from is not None:
+        if resume_from is not None:
+            raise ConfigurationError("Choose either format recovery into a fresh run or ordinary resume.")
+        if trace is not None and trace.directory is not None:
+            check_resume_paths(recover_format_from, [trace.directory])
     from .document_routing import ROUTING_REVISION, routing_structure
     routed = routing_structure(text, table_mode, structure)
     if routed is not None:
@@ -529,14 +648,29 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
         from .table_window_migration import TableWindowMigration
         table_migration = TableWindowMigration(backend, task, generation, identity, text, structure,
                                               allow_dev30=retry_tables and type(backend) is _CompatibleBackend)
-    session = ExecutionSession(text, chunks, options, digest(identity), trace=trace, resume_from=resume_from,
+    # An unsuccessful import must never publish a fresh zero-spend checkpoint
+    # that ordinary resume could use instead of the two historical reservations.
+    session = ExecutionSession(text, chunks, options, digest(identity), trace=None if recover_format_from else trace,
+                            resume_from=resume_from,
                             format_retries=format_retries, output_protocol=output_protocol, structure=structure,
                             transport_settings=transport, legacy_compatibility=legacy_compatibility,
                             table_migration=table_migration, task=task)
+    if recover_format_from is not None:
+        from .format_recovery import recover_format
+        session.trace = trace
+        recover_format(recover_format_from, session, identity, backend, generation)
     if not retry_tables and any(node.table_retry_pending for node in session.state.nodes.values()):
         # A preview is a saved plan, not authorization to generate. Reject before
         # the processing loop can mark a still-unreserved retry as failed.
         raise ConfigurationError("This checkpoint contains planned table retries; use retry_tables=True or --retry-tables with an explicit cumulative budget to execute them.")
+    if resume_from and task.statement_protocol == "source-v2":
+        from .prose_syntax_retry import split_verified_syntax_failure, verify_saved_prose_gaps
+        verify_saved_prose_gaps(session)
+        failing = [key for key in session.leaves() if session.state.nodes[key].status == "failed"]
+        split = [key for key in failing if split_verified_syntax_failure(session, key)]
+        session.resumed_prose_gaps = {key for key in session.leaves() if session.state.nodes[key].status == "quarantined"}
+        if retry_prose_syntax and not (split or session.resumed_prose_gaps):
+            raise ConfigurationError("This recovery requires a verified double prose JSON syntax failure.")
     if retry_tables:
         from .table_retry import select_table_retries
         select_table_retries(session)

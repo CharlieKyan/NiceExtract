@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from .evidence import is_missing
+from .table_notation import header_labels
 from .table_windows import window_owned_refs
 
 
@@ -12,24 +13,26 @@ def _label(text):
 
 
 def _header_field(quote, fields):
-    # Only the label before a unit can designate a task field. Keep the original
-    # cell and all its offsets for the request and for subsequent validation.
-    label = _label(re.split(r"[/／（(\[]", quote, maxsplit=1)[0].strip())
-    if not 2 <= len(label) <= 80 or not any(ch.isalpha() for ch in label):
-        return None
-    exact = [field for field in fields if label == _label(field)]
-    if len(exact) == 1:
-        return exact[0]
-    pattern = re.escape(label)
-    if label.isascii():
-        pattern = r"(?<!\w)" + pattern + r"(?!\w)"
-    matches = []
-    for field, definition in fields.items():
-        positive = re.split(r"[;；。]|\b(?:exclude|excluding|except|not)\b|排除|不含|不把|不能",
-                            _label(definition), maxsplit=1)
-        if re.search(pattern, positive[0]):
-            matches.append(field)
-    return matches[0] if len(matches) == 1 else None
+    for heading in header_labels(quote):
+        label = _label(heading)
+        if not 2 <= len(label) <= 80 or not any(ch.isalpha() for ch in label):
+            continue
+        exact = [field for field in fields if label == _label(field)]
+        if exact:
+            return exact[0] if len(exact) == 1 else None
+        pattern = re.escape(label)
+        if label.isascii():
+            pattern = r"(?<!\w)" + pattern + r"(?!\w)"
+        matches = []
+        for field, definition in fields.items():
+            clauses = re.split(r"[;；。]", _label(definition))
+            positive = [re.split(r"\b(?:exclude[sd]?|excluding|except|not)\b|排除|不含|不把|不能",
+                                 clause, maxsplit=1)[0] for clause in clauses]
+            if any(re.search(pattern, part) for part in positive):
+                matches.append(field)
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    return None
 
 
 def _numeric(cell):
@@ -54,21 +57,26 @@ def coverage_targets(task, table, parsed):
     cells = [e for e in table["entries"] if e["kind"] == "cell"]
     owned = window_owned_refs(table)
     reported = _reported_pairs(parsed)
+    heading_fields = {e["ref"]: _header_field(e["quote"], task.input_materials.field_list) for e in cells}
     targets = {}
     for h in cells:
-        # Only read a clear leading heading band in either orientation.
+        field = heading_fields[h["ref"]]
+        if not field:
+            continue
+        # Also accept a subheading covered by a leading merged title.
         for axis, width, cross, span in (("row", "rowspan", "column", "colspan"),
                                          ("column", "colspan", "row", "rowspan")):
-            if h[axis] != 0:
-                continue
-            field = _header_field(h["quote"], task.input_materials.field_list)
-            if not field:
+            if h[axis] and not any(c[axis] == 0 and c[width] == h[axis] and c[span] > 1
+                                  and c[cross] <= h[cross] and h[cross] + h[span] <= c[cross] + c[span]
+                                  for c in cells):
                 continue
             lanes = {e[cross] for e in cells if h[cross] <= e[cross] < h[cross] + h[span]}
             for lane in sorted(lanes):
                 seen_value = False
                 for cell in sorted((e for e in cells if e[axis] >= h[axis] + h[width]
                                     and e[cross] == lane), key=lambda e: e[axis]):
+                    if heading_fields[cell["ref"]] and heading_fields[cell["ref"]] != field:
+                        break
                     if not _numeric(cell):
                         if seen_value and cell["quote"].strip() not in {"", "—", "-", "–"}:
                             break  # Later subtable/header: its labels have their own scope.

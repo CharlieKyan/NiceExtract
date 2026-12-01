@@ -91,6 +91,15 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
         "字段状态：reported＝已报告；not_reported＝未报告；not_applicable＝任务声明不适用；required_missing＝必要信息缺失。", "",
         "关联检查仅覆盖任务配置的相同比较值，尚未实现完整的不同值矛盾检测；没有关联不表示没有冲突。", "",
     ]
+    if result.prose_gaps:
+        missing = ["## 部分完成", "",
+                   "以下正文范围尚未取得合法回答。其余已处理片段的候选保存在本次结果中。", ""]
+        for gap in result.prose_gaps:
+            spans = ", ".join(f"[{s['start']}, {s['end']})" for s in gap["body_segments"])
+            status = {"available": "可在剩余预算内补抽一次", "exhausted": "补抽次数已用完",
+                      "outcome_unknown": "补抽已发起，送达情况未知"}.get(gap.get("retry_status"), "待核对")
+            missing.append(f"- {cell(gap['chunk_id'])}　原文字符 {spans}，{status}。")
+        lines[2:2] = [*missing, ""]
     if result.table_results:
         rereads = sum(table.chunk_id.endswith(".coverage") for table in result.table_results)
         windows = sum(table.chunk_id != table.table_id for table in result.table_results) - rereads

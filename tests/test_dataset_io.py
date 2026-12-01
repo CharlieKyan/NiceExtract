@@ -37,6 +37,18 @@ def test_bundle_is_atomic_and_preserves_schema_unicode_and_provenance(tmp_path):
     assert list(tmp_path.iterdir()) == [target]
 
 
+def test_frozen_status_only_view_reexports_with_its_own_column_contract(tmp_path):
+    old = {"schema": ["trial", "reading"], "subject_label_field": "trial", "status_column": "记录状态",
+           "rows": [{"trial": "E1", "reading": "8"}],
+           "lineage": {"rows": [{"status": "已确认", "context": [], "subject_label": "E1"}]},
+           "observations": []}
+    target = save_dataset(old, tmp_path / "legacy")
+    with (target / "main.csv").open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        assert reader.fieldnames == ["trial", "reading", "记录状态"]
+        assert next(reader) == {"trial": "E1", "reading": "8", "记录状态": "已确认"}
+
+
 class _StationBackend:
     name, mode, output_protocol, max_attempts = "synthetic-io", "replay", "flat-v1", 1
 

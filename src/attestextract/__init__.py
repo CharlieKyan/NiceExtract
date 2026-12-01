@@ -17,9 +17,10 @@ from .registry import BackendRegistry, default_registry
 from .providers import available_models, resolve_model_config
 from .automatic import ModelConnection
 from .dataset import assemble_dataset, query_dataset
-from .dataset_io import assemble_from_files, save_dataset
+from .dataset_io import assemble_from_files, export_observations, save_dataset
+from .dataset_organization import organize_dataset
 
-__version__ = "0.1.0.dev49"
+__version__ = "0.1.0.dev62"
 
 __all__ = [
     "__version__", "extract", "load_task", "TaskSpec", "RecordSpec", "FieldSpec",
@@ -36,5 +37,5 @@ __all__ = [
     "OutputProtocol", "RangeBinding",
     "ModelConnection",
     "TableExtractionResult",
-    "assemble_dataset", "query_dataset", "assemble_from_files", "save_dataset",
+    "assemble_dataset", "query_dataset", "assemble_from_files", "save_dataset", "export_observations", "organize_dataset",
 ]

@@ -6,6 +6,7 @@ from copy import deepcopy
 import pytest
 
 from attestextract import query_dataset, save_dataset
+from attestextract.jev_packets import make_packets
 from attestextract.jev_projection import final_dataset
 from test_dataset_admission import assemble
 
@@ -25,6 +26,21 @@ def _ambiguous():
     statement = "S2 length = 30 cm."
     source = "East: S2. West: S2. " + statement
     return assemble(source, statement, [("S2", "East"), ("S2", "West")], "S2")
+
+
+def test_corroborating_citation_cannot_be_counted_again_by_a_review_receipt():
+    source = "S2 length = 30 cm."
+    data = assemble(source, source, [("S2", "S2")], "S2")
+    primary, = data["observations"]
+    citation = dict(primary, observation_id="table-reading", row_ids=[], delivery="detail",
+                    corroborates=primary["observation_id"])
+    primary["corroborating_observations"] = [citation["observation_id"]]
+    data["observations"].append(citation)
+    assert make_packets(data, source) == []
+    reviewed = _run(data, _choice(citation), "subject_1")
+    assert len(query_dataset(reviewed)) == 1
+    assert reviewed["observations"][1]["delivery"] == "detail"
+    assert reviewed["observations"][1]["corroborates"] == primary["observation_id"]
 
 
 @pytest.mark.parametrize("choice,state,present", [(None, "not_scored", True), ("review", "review", True),

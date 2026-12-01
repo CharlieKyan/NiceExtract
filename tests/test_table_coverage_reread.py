@@ -153,7 +153,8 @@ def test_automatic_route_receipt_counts_completed_and_truncated_rereads(tmp_path
     monkeypatch.setattr(httpx, "Client", client)
     def execute(out, resume=None):
         return extract(SOURCE.split("\n\n")[0], prompt_description="Mass of samples",
-                       field_list={"mass": "Reported mass"}, model="coverage-test",
+                       field_list={"mass": "Reported mass"}, field_types={"mass": {"kind": "numeric"}},
+                       model="coverage-test",
                        base_url="https://synthetic.invalid/v1", api_key="offline-placeholder-token",
                        output_dir=out, resume_from=resume, progress="quiet",
                        execution=ExecutionOptions(max_model_calls=2))

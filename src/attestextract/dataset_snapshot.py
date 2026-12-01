@@ -3,12 +3,53 @@
 from copy import deepcopy
 from hashlib import sha256
 
-from .analysis import _input_observations
+from .analysis import _input_observations, _prepare_extraction_assignments
 from .analysis_export import _validate
 from .models import ExtractionResult
+from .value_location import locate_value
 
 
-def checked_snapshot(source: str, result: dict, analysis: dict | None) -> tuple[dict, list]:
+def reconcile_presentation_checks(source, item):
+    """Discharge only location warnings explained by a unique Markdown presentation escape."""
+    if not item.get("blockers"):
+        return item
+    resolved_fields = set()
+    for ref in item["source_evidence"]:
+        matches = ref.get("source_matches", [])
+        if len(matches) != 1 or ref.get("location_status") != "normalized":
+            continue
+        span = ref.get("span")
+        if not span or matches[0].get("span") != span:
+            continue
+        start, end = span["start"], span["end"]
+        original = source[start:end]
+        if (original != matches[0].get("source_quote") or original == ref["quote"] or
+                original.replace(r"\~", "~").replace(r"\%", "%") != ref["quote"]):
+            continue
+        for field in ref["fields"]:
+            # Two citations for the same field may represent different assignments.
+            if sum(field in other["fields"] for other in item["source_evidence"]) != 1:
+                continue
+            if field == "value":
+                if locate_value(source, item.get("value"), start, end):
+                    resolved_fields.add(field)
+            elif field in {"entity", "unit", "conditions"}:
+                literal = item.get(field)
+                if isinstance(literal, str) and literal.strip() and literal in original:
+                    resolved_fields.add(field)
+    pending, resolved = [], []
+    for issue in item["blockers"]:
+        if issue.get("field") in resolved_fields and issue.get("code") in {"evidence_normalized", "evidence_matched"}:
+            resolved.append(issue)
+        else:
+            pending.append(issue)
+    if not resolved:
+        return item
+    return {**item, "blockers": pending, "resolved_location_checks": resolved,
+            "archived_blockers": item["blockers"]}
+
+
+def checked_snapshot(source: str, result: dict, analysis: dict | None, *, label_field=None) -> tuple[dict, list]:
     parsed = ExtractionResult.model_validate(result)
     if parsed.task.input_materials is None:
         raise ValueError("Dataset assembly requires the single-observation field_list task.")
@@ -22,7 +63,10 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None) -> tuple[
     originals, rejected = _input_observations(source, parsed, entries)
     by_id = {item["observation_id"]: item for item in originals}
     if analysis is None:
-        return {"source": metadata, "task": task, "table_subject": None, "objects": [],
+        if parsed.task.row_subject or parsed.task.statement_protocol == "source-v2":
+            _prepare_extraction_assignments(originals, label_field, True, statement_protocol=parsed.task.statement_protocol,
+                                            has_row_subject=bool(parsed.task.row_subject), source=source)
+        return {"source": metadata, "task": task, "table_subject": parsed.task.row_subject, "objects": [],
                 "relations": [], "observations": originals, "evidence": list(entries.values()),
                 "quarantined": rejected, "status": "not_run", "budget": {}}, []
 
@@ -51,8 +95,10 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None) -> tuple[
         if raw is None:
             raise ValueError(f"Analysis observation {oid} has no matching result candidate.")
         for field in ("candidate_id", "source_record", "record_type", "source_kind", "entity", "value",
-                      "unit", "conditions", "source_evidence", "evidence_ids"):
-            if raw[field] != item.get(field):
+                      "unit", "conditions", "source_evidence", "evidence_ids", "name_handling", "row_relations",
+                      "statement_basis", "reported_use", "source_property", "source_property_evidence_ids",
+                      "value_role", "property_scope", "row_relation_issues"):
+            if raw.get(field) != item.get(field):
                 raise ValueError(f"Frozen candidate {raw['candidate_id']} differs in {field}.")
         if any(issue not in item["blockers"] for issue in raw["blockers"]):
             raise ValueError("Analysis omitted an original extraction blocker.")

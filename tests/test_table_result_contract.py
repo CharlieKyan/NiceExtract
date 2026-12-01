@@ -28,6 +28,24 @@ def evaluate(case, parsed=None):
     return evaluate_route("A", parsed or case["replays"]["A"], table, case["task"])
 
 
+@pytest.mark.parametrize("relations", [False, "explanation-v1"])
+@pytest.mark.parametrize("value", [None, "object"])
+def test_object_wide_table_property_is_gated_by_the_saved_task(relations, value):
+    raw = deepcopy(case_named("paired_parameters")["replays"]["A"])
+    raw["records"][0]["property_scope"] = value
+    text = json.dumps(raw)
+    legacy = dict(row_relations=relations, source_statements=True)
+    parsed = parse_route_response_partial("A", text, **legacy)
+    assert parsed["record_indices"] == [1]
+    assert parsed["rejections"][0]["errors"][0]["loc"] == ["property_scope"]
+    assert "property_scope" not in parsed["records"][0]
+    with pytest.raises(ValueError):
+        parse_route_response("A", text, **legacy)
+    modern = parse_route_response("A", text, **legacy, subject_layout="concrete-v1")
+    assert modern["records"][0].get("property_scope") == value
+    assert "property_scope" not in modern["records"][1]
+
+
 @pytest.mark.parametrize("relation", ["omitted", None])
 def test_empty_optional_binding_does_not_require_an_invented_relationship(relation):
     case = case_named("paired_parameters")

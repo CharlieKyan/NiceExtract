@@ -6,9 +6,11 @@ import json
 import re
 
 from .chunking import _protected_positions, _sentence_ends
-from .dataset import _has_value_source
+from .dataset import _confirmed_corroborations, _has_value_source
+from .dataset_annotations import filing_evidence
 from .dataset_resolution import _UNCERTAIN, _literal, _spans
 from .dataset_supplement_packs import _valid
+from .value_location import locate_value
 
 
 _INSTRUCTIONS = (
@@ -33,15 +35,12 @@ def _local_proof(source, boundaries, observation, anchors):
                  *table.get("context", []), table.get("value"), *anchors]
     else:
         spans = []
-        value = str(observation.get("value") if observation.get("value") is not None else "").strip()
         for a in anchors:
-            if not value or a["quote"].count(value) != 1:
+            value = locate_value(source, observation.get("value"), a["start"], a["end"])
+            if value is None:
                 continue
-            if not _has_value_source({"value": value, "source_evidence": [{"fields": ["value"], "span": a}]}, source):
-                continue
-            start = a["start"] + a["quote"].index(value)
-            left = boundaries[bisect_right(boundaries, start) - 1]
-            right = boundaries[bisect_right(boundaries, start + len(value) - 1)]
+            left = boundaries[bisect_right(boundaries, value["start"]) - 1]
+            right = boundaries[bisect_right(boundaries, value["end"] - 1)]
             spans.append({"start": left, "end": right, "quote": source[left:right]})
     return list({(s["start"], s["end"]): {k: s[k] for k in ("start", "end", "quote")}
                  for s in spans if _valid(source, s)}.values())
@@ -73,9 +72,13 @@ def _guards(dataset, obs, source, anchors, local):
                 or table.get("scope") != "individual" or table.get("gap") or table.get("qualifier_gap")):
             reasons.append("table_scope_unresolved")
     direct, target = obs["direct"], obs["target"]
+    if target.get("reason") in {"source_registered_outside_row", "conflicting_row_membership", "positional_object_row_unresolved",
+                               "source_type_on_named_row_axis"}:
+        reasons.append("direct_subject_outside_row_grain")
     if direct["status"] == target["status"] == "supported" and direct["id"] != target["id"]:
         reasons.append("associated_subject_only")
-    if direct.get("reason") in {"conflicting_scoped_definitions", "competing_bound_owner", "competing_source_subjects"}:
+    if direct.get("reason") in {"conflicting_scoped_definitions", "competing_bound_owner", "competing_source_subjects",
+                                "competing_name_interpretations", "name_evidence_unresolved"}:
         reasons.append("conflicting_subject_evidence")
     if (direct.get("reason") == "qualified_or_competing_statement" or
             (obs.get("source_kind") != "table" and any(_UNCERTAIN.search(s["quote"]) for s in local))):
@@ -92,6 +95,8 @@ def _options(obs, registry, citations, local, names_by_id, source):
         return {}, ["direct_subject_outside_row_grain"]
 
     fixed = direct.get("id") if direct["status"] == "supported" else None
+    local_assignment = (fixed == "mention-" + obs["observation_id"] and direct.get("basis") == "extraction_assignment"
+                        and target["status"] != "supported")
     endpoints = [target, direct, *obs.get("candidates", [])]
     unrelated = {s.get("id") for s in [*obs.get("related", []), *endpoints]
                  if s.get("reason") in {"member_of", "part_of", "sample_of", "used_in", "different_from"}}
@@ -113,7 +118,7 @@ def _options(obs, registry, citations, local, names_by_id, source):
         owner = obs["table_context"]["owner"]
         owner_context = [s for s in local if s["start"] == owner["start"] and s["end"] == owner["end"]]
     for key, (label, scope, refs) in sorted(candidates.items()):
-        if (not label or key in unrelated or (fixed and fixed != key)
+        if (not label or key in unrelated or (fixed and fixed != key and not local_assignment)
                 or (target["status"] == "supported" and key != target["id"])):
             continue
         proof = [s for s in refs if re.search(_literal(label), s["quote"])]
@@ -140,6 +145,8 @@ def _options(obs, registry, citations, local, names_by_id, source):
         # parent name that merely appears elsewhere in the same statement.
         if current and current not in names:
             continue
+        if local_assignment and label != direct["label"]:
+            continue
         local_refs = [s for s in owner_context if any(re.search(_literal(n), s["quote"]) for n in names if n)]
         if not proof or not local_refs:
             continue
@@ -147,20 +154,53 @@ def _options(obs, registry, citations, local, names_by_id, source):
         # table these references belong to distinct cells; retain all in lineage.
         evidence = {(s["start"], s["end"]): {k: s[k] for k in ("start", "end", "quote")}
                     for s in [*local, proof[0]]}
-        options[f"bind_{len(options) + 1}"] = {
+        option = {
             "id": key, "label": label, "scope": scope, "evidence": list(evidence.values())}
+        if local_assignment:
+            option["local_subject_id"] = fixed
+        options[f"bind_{len(options) + 1}"] = option
     if len(options) > _MAX_CHOICES:
         return {}, ["too_many_competing_subjects"]
     return (options, []) if options else ({}, ["no_locally_grounded_task_subject"])
 
 
+def _filing_options(obs, source, citations):
+    """Offer the model's actual filing alternatives without changing the owner of a value."""
+    options = {}
+    previous = (obs.get("filing_disagreement") or {}).get("previous_target", {})
+    relations = [r for r in obs.get("related", []) if r.get("reason") in {"part_of", "member_of", "sample_of"}]
+    for subject in [*obs.get("filing_subjects", []), obs["target"], previous, *relations]:
+        if (not subject.get("id") or not subject.get("label") or subject.get("reason") in {"different", "different_from"}
+                or any(option["id"] == subject["id"] for option in options.values())):
+            continue
+        proof = [s for s in filing_evidence(subject, citations) if _valid(source, s)]
+        if proof:
+            options[f"bind_{len(options) + 1}"] = {
+                "id": subject["id"], "label": subject["label"], "scope": subject.get("scope"),
+                "evidence": proof, "role": "filing_subject"}
+    if len(options) > _MAX_CHOICES:
+        return {}, ["too_many_competing_subjects"]
+    return (options, []) if options else ({}, ["no_cited_filing_subject"])
+
+
 def _packet(dataset, obs, source, registry, citations, boundaries, names_by_id):
     anchors = _spans(source, obs)
     local = _local_proof(source, boundaries, obs, anchors)
-    guards = _guards(dataset, obs, source, anchors, local)
     options = {}
-    if not guards:
-        options, guards = _options(obs, registry, citations, local, names_by_id, source)
+    advisory = "annotation_columns" in dataset and bool(obs["row_ids"])
+    if advisory and not _filing_needs_review(obs) and _type_affects_use(dataset, obs):
+        # The owner is settled. Ask how the original field/value is to be used, without offering owners.
+        from .jev_field import type_request
+        proof = local + [s for s in obs.get("citation_evidence", []) if _valid(source, s)]
+        request, guards = type_request(dataset, obs, proof)
+        return {"observation_id": obs["observation_id"], "review_axis": "field_type", "request": request,
+                "options": {}, "guard_reasons": guards}
+    if advisory:
+        options, guards = _filing_options(obs, source, citations)
+    else:
+        guards = _guards(dataset, obs, source, anchors, local)
+        if not guards:
+            options, guards = _options(obs, registry, citations, local, names_by_id, source)
     state = {"row_subject": dataset.get("row_subject"),
              "definition": dataset["field_definitions"][obs["field"]],
              "policy": dataset.get("field_policies", {}).get(obs["field"], {}),
@@ -168,6 +208,21 @@ def _packet(dataset, obs, source, registry, citations, boundaries, names_by_id):
                  "field", "value", "unit", "conditions", "statistic", "purpose", "entity", "property_name")},
              "source": local or [s for s in obs.get("evidence", []) if _valid(source, s)][:3],
              "subjects": options, "guard_reasons": list(dict.fromkeys(guards))}
+    if obs.get("field_type_status") == "review":
+        state["field_type_question"] = {"task": dataset.get("field_types", {}).get(obs["field"]),
+                                        "value_role": obs.get("value_role"), "shape": obs.get("numeric_shape"),
+                                        "reason": obs["field_type_reason"]}
+    if advisory:
+        state.update(direct_subject=obs["direct"].get("label") or obs.get("entity"),
+                     statement_basis=obs.get("statement_basis"), citation_status=obs.get("citation_status"),
+                     question="Which filing subject lets a reader find this reading while preserving its direct owner?")
+        state["source"] = [s for s in obs.get("citation_evidence", []) if _valid(source, s)] or state["source"]
+        if obs.get("filing_protocol") == "explanation-v1":
+            state["filing_opinions"] = [{key: target.get(key) for key in
+                                        ("label", "explanation", "field_applicability", "statement_basis")}
+                                       for target in obs.get("filing_subjects", [])]
+            state["question"] = ("Does this particular field accept the directly measured object's reading under the "
+                                 "proposed row subject? Consider whose property and statistic the definition requests.")
     encoded = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
     # Use UTF-8 bytes as a conservative prompt bound. Never clip a definition or
     # assertion and then permit a positive decision based on its shortened version.
@@ -177,10 +232,47 @@ def _packet(dataset, obs, source, registry, citations, boundaries, names_by_id):
         encoded = "Partial evidence (review or reject only):\n" + encoded.encode("utf-8")[:5000].decode("utf-8", "ignore")
     criteria = {key: f"Assign to the subject identified by {key} in subjects."
                 for key in options}
+    instructions = ("Review the filing subject of this observation. The direct owner and the original value "
+                    "remain unchanged. A cited relationship can justify filing under a different subject. "
+                    "Choose review for missing evidence or reject for contradictory evidence."
+                    if advisory else _INSTRUCTIONS)
+    if advisory and obs.get("filing_protocol") == "explanation-v1":
+        instructions = state["question"] + " Choose review for uncertainty or reject when the reading falls outside the field."
     request = {"state": encoded, "questions": {"disposition": {
-        "type": "choice", "instructions": _INSTRUCTIONS, "criteria": {**criteria, **_FALLBACKS}}}}
+        "type": "choice", "instructions": instructions, "criteria": {**criteria, **_FALLBACKS}}}}
     return {"observation_id": obs["observation_id"], "request": request, "options": options,
             "guard_reasons": list(dict.fromkeys(guards))}
+
+
+def _filing_needs_review(obs):
+    filings = obs.get("filing_subjects", [])
+    return (obs.get("citation_status") == "unverified" or len(filings) != 1
+            or any(f.get("filing_citation_status") == "unverified"
+                   or f.get("field_applicability") in {"excluded", "uncertain"} for f in filings)
+            or bool(obs.get("filing_disagreement") or obs.get("row_relation_conflict"))
+            or obs["fit"]["status"] == "contradicted" or obs.get("target_match") == "unsupported")
+
+
+def _type_affects_use(dataset, obs):
+    if obs.get("field_type_status") != "review":
+        return False
+    contract = dataset.get("field_types", {}).get(obs["field"], {})
+    # When the role and allowed shapes are already settled, a parser limitation alone
+    # does not create a semantic question that a closed-choice reading can answer.
+    return not (obs.get("value_role") == "quantity" and obs.get("numeric_shape") is None
+                and contract.get("kind") in {"numeric", "mixed"}
+                and set(contract.get("shapes", ())) == {"scalar", "range", "bound"})
+
+
+def needs_review(dataset, obs, published_corroborations):
+    if (obs.get("field_excluded") or obs.get("projection_reason") == "value_only_in_context"
+            or "allowed_value_forms" in obs.get("fit_blockers", [])):
+        return False
+    if (obs["observation_id"], obs.get("corroborates")) in published_corroborations:
+        return False
+    if "annotation_columns" in dataset and obs["row_ids"]:
+        return _filing_needs_review(obs) or _type_affects_use(dataset, obs)
+    return obs["delivery"] != "confirmed"
 
 
 def make_packets(dataset, source):
@@ -204,12 +296,13 @@ def make_packets(dataset, source):
                 s for s in _spans(source, obs) if re.search(_literal(name), s["quote"]))
     packets = []
     seen = set()
+    already_published = _confirmed_corroborations(dataset["observations"])
     for obs in dataset["observations"]:
         if not obs.get("observation_id") or obs["observation_id"] in seen:
             raise ValueError("Jev review requires unique observation IDs.")
         seen.add(obs["observation_id"])
         if obs.get("delivery") not in {"confirmed", "detail", "provisional"}:
             raise ValueError("Missing or invalid observation delivery status.")
-        if obs["delivery"] != "confirmed":
+        if needs_review(dataset, obs, already_published):
             packets.append(_packet(dataset, obs, source, registry, citations, boundaries, names_by_id))
     return packets

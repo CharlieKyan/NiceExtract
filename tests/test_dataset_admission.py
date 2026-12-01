@@ -70,7 +70,8 @@ def test_grounded_subject_uncertainty_exports_one_filterable_row(tmp_path, label
     save_dataset(data, tmp_path / "data")
     with (tmp_path / "data/main.csv").open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
-        assert reader.fieldnames == ["记录状态", "reading", "记录状态（抽取）"]
+        assert reader.fieldnames == ["记录状态", "reading", "reading_min", "reading_max",
+                                     "reading_avg", "reading_unit", "直接对象", "观测口径", "记录状态（抽取）"]
         assert status in next(reader)["记录状态（抽取）"]
 
 

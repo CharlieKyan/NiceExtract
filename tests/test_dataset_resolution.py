@@ -110,6 +110,18 @@ def _table_fixture(transposed=False, threshold=False):
     return source, rows, raw
 
 
+def test_value_specific_model_use_does_not_disqualify_independent_measured_mean():
+    source = "Panel A measured mean load was 5 kg; the model input was 12 kg."
+    items = [_observation(source, key, source, "Panel A", value, field="load", binding_status="as_extracted",
+                          conditions=source, unit="kg")
+             for key, value in (("measured", "5"), ("input", "12"))]
+    result = _run(source, items, fields={"load": "Measured load"})
+    assert result["measured"]["purpose"] == "reported_mean"
+    assert result["measured"]["fit"]["status"] == "supported"
+    assert result["input"]["purpose"] == "model_input"
+    assert result["input"]["fit"]["status"] != "supported"
+
+
 @pytest.mark.parametrize("transposed", [False, True])
 def test_same_fact_on_both_axes_purpose_change_affects_fit(transposed):
     for threshold in [False, True]:
@@ -118,6 +130,40 @@ def test_same_fact_on_both_axes_purpose_change_affects_fit(transposed):
         assert result["direct"]["label"] == result["target"]["label"] == "A17"
         assert result["fit"]["status"] == ("unknown" if threshold else "supported")
         assert result["purpose"] == ("classification_threshold" if threshold else "reported_mean")
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("definition,expected", [
+    ("Station names. Do not use batch labels as station names.", "task_excludes_owner_axis"),
+    ("Batch or station names.", "identity_field_occurrence"),
+])
+def test_task_row_identity_exclusion_keeps_actual_table_owner(transposed, definition, expected):
+    source, rows, raw = _table_fixture(transposed)
+    snapshot = {"observations": rows, "objects": [], "relations": [], "evidence": [],
+                "task": {"fields": {"mass": "Mean", "name": definition}}, "table_subject": "individual stations"}
+    obs = resolve_observations(source, raw, snapshot, identity_fields=["name"],
+                               row_subject="individual stations")["mass"]
+    assert obs["direct"]["label"] == "A17"
+    assert obs["target"]["reason"] == expected
+    if expected == "task_excludes_owner_axis":
+        assert obs["target"]["status"] == "unknown"
+        assert {e["quote"] for e in obs["target"]["evidence"]} == {"A17", "Batch"}
+
+
+@pytest.mark.parametrize("task,header,definition,expected", [
+    ("individual specimens", "Type", "Specimen names", "aggregate_on_individual_axis"),
+    ("individual specimens only, excluding group totals.", "Type", "Specimen names", "aggregate_on_individual_axis"),
+    ("单个车间，不包含合计或汇总", "类型", "车间名", "aggregate_on_individual_axis"),
+    ("individual specimens excluding batches but including totals", "Type", "Specimen names", None),
+    ("individual specimens and subtotals", "Type", "Specimen names", None),
+    ("各具体设备", "材料", "不把部件编号、材料名称自动当作设备名。", "task_excludes_owner_axis"),
+    ("材料组合", "材料", "材料名称。", None),
+])
+def test_aggregate_and_literal_role_exclusions_are_task_scoped(task, header, definition, expected):
+    from attestextract.dataset_resolution_table import incompatible_owner_axis
+    owner = "Subtotal" if task.startswith("individual") else ("合计" if task.startswith("单个") else "甲种")
+    path = {"owner": {"quote": owner}, "owner_role": {"quote": header}}
+    assert incompatible_owner_axis(path, task, [definition]) == expected
 
 
 def test_original_binding_and_its_possible_parent_remain_searchable():

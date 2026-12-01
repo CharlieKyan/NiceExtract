@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from .dataset import _POLICY_COLUMNS
+from .dataset_field_fit import field_policy_blockers
 from .dataset_supplement_packs import _NUMBER, _valid
 from .json_validation import load_json
 from .models import ContractModel
@@ -108,9 +108,8 @@ def _missing(pack, answer, quotes):
     for literal in (answer.entity, answer.value, answer.unit, answer.conditions, answer.statistic):
         if literal is not None and not _quotes_contain(quotes, literal):
             raise ValueError("proposed_fact_not_grounded_in_source")
-    for rule, allowed in pack["task"].get("field_policies", {}).get(answer.field, {}).items():
-        if getattr(answer, _POLICY_COLUMNS[rule]) not in allowed:
-            raise ValueError("missing_fact_violates_field_policy")
+    if field_policy_blockers(answer.model_dump(), pack["task"].get("field_policies", {}).get(answer.field, {})):
+        raise ValueError("missing_fact_violates_field_policy")
 
 
 def _scope(source, pack, answer, quotes, anchors, value):

@@ -3,6 +3,31 @@
 import re
 
 
+def apply_field_verdict(obs, evidence):
+    """Respect a source-backed decision on field meaning, independently of the row subject."""
+    rejected = obs.get("target_match") == "unsupported"
+    proof = [evidence[key] for key in obs.get("binding_evidence_ids", []) if key in evidence]
+    reason = obs.get("reason")
+    fit = obs.get("fit", {})
+    if fit.get("status") == "contradicted" and fit.get("evidence") and fit.get("reason") in {
+        "explicit_property_exclusion", "requested_property_unreported", "planned_value_in_measurement_field"
+    }:
+        rejected, proof, reason = True, fit["evidence"], fit["reason"]
+    for review in obs.get("reading_reviews", []):
+        verdict = review.get("field_applicability")
+        if verdict in {"included", "excluded"}:
+            rejected = verdict == "excluded"
+            proof = [review["evidence"]]
+            reason = review["reason"]
+            if not rejected and obs.get("projection_reason") == "model_excluded_field":
+                # The prior proposal is retained in row_relations and filing_disagreement.
+                obs.pop("field_excluded", None)
+                obs.pop("projection_reason", None)
+    if rejected and proof:
+        obs.update(eligible=False, field_excluded=True, projection_reason="review_excluded_field",
+                   field_exclusion={"reason": reason, "evidence": proof})
+
+
 def _scope_status(candidates):
     scopes = list(dict.fromkeys(c["scope"] for c in candidates if c.get("scope")))
     # A source may explicitly name the differing dimension, e.g. "Batch: A"
@@ -25,7 +50,10 @@ def _pending_subjects(obs, objects):
         return []
     if target["status"] == "supported":
         # A sourced parent association does not transfer a part's measurement.
-        return [target] if direct["id"] == target["id"] else []
+        return [target] if (direct["id"] == target["id"] or obs.get("associated_row")
+                            or obs.get("association_scope_pending")) else []
+    if obs.get("extracted_subject_candidate"):
+        return [direct]
     if target["reason"] != "target_membership_unresolved":
         return []
     # A scoped local owner can be usable before its identity is resolved.
@@ -49,12 +77,14 @@ def _pending_subjects(obs, objects):
 
 def provisional_row(obs, schema, identities, label_field, objects, policies, identity_values):
     """Return one unconfirmed row or None; preserve the resolver's original decisions."""
-    if obs["fit_blockers"] or obs.get("target_match") == "unsupported":
+    if (obs.get("field_excluded") or obs["fit_blockers"] or obs.get("target_match") == "unsupported" or obs.get("row_relation_conflict")
+            or obs.get("corroborates")):
         return None
     fit = obs["fit"]
     field_pending = fit["status"] == "unknown" and fit["reason"] == "field_qualifier_unverified"
     candidates = _pending_subjects(obs, objects)
-    if not candidates or (fit["status"] != "supported" and not field_pending):
+    related_pending = fit["reason"] == "relation_field_scope_uncertain" and obs.get("association_scope_pending")
+    if not candidates or (fit["status"] != "supported" and not (field_pending or related_pending)):
         return None
     if obs["field"] in identities:
         return None
@@ -82,6 +112,10 @@ def provisional_row(obs, schema, identities, label_field, objects, policies, ide
     if identities and not label_field and any(row[name] is None for name in identities):
         return None
     reasons = []
+    if obs.get("field_type_status") == "review":
+        reasons.append("字段类型待核：" + obs["field_type_reason"])
+    if obs.get("association_scope_pending"):
+        reasons.append("关联归档，直接对象是否属于字段允许的类别待定")
     if len(labels) > 1:
         reasons.append("具体主体待定")
     elif any(c.get("basis") in {"source_alternatives", "source_scope_candidates"} for c in candidates):
@@ -110,11 +144,18 @@ def provisional_row(obs, schema, identities, label_field, objects, policies, ide
     return row, lineage, reasons
 
 
-def delivery_status_column(schema):
-    name = "记录状态"
-    while name in schema:
-        name += "（抽取）"
-    return name
+def delivery_columns(schema, *, filing_subject=False):
+    """Allocate the exported context columns without shadowing any user field."""
+    used, columns = set(schema), {}
+    fields = [("direct", "直接对象"), ("statistic", "观测口径"), ("status", "记录状态")]
+    if filing_subject:
+        fields.insert(0, ("subject", "主表主体"))
+    for key, name in fields:
+        while name in used:
+            name += "（抽取）"
+        used.add(name)
+        columns[key] = name
+    return columns
 
 
 def delivered_context(observations):

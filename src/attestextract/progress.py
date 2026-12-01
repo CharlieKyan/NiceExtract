@@ -25,6 +25,7 @@ class ConsoleProgress:
         self._call_limit = 0
         self._read_timeout: float | None = None
         self._waiting_since: float | None = None
+        self._waiting_label = ""
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -40,7 +41,14 @@ class ConsoleProgress:
                 if self._waiting_since is not None:
                     elapsed = time.monotonic() - self._waiting_since
                     limit = f"; read timeout {self._read_timeout:g}s" if self._read_timeout is not None else ""
-                    self._write(f"[{self.current}/{self.total}] waiting for model; {elapsed:.0f}s elapsed{limit}")
+                    self._write(f"{self._waiting_label} waiting for model; {elapsed:.0f}s elapsed{limit}")
+
+    def _wait_for_model(self, label: str) -> None:
+        self._waiting_label = label
+        self._waiting_since = time.monotonic()
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._heartbeat, daemon=True)
+            self._thread.start()
 
     def close(self) -> None:
         self._stop.set()
@@ -68,7 +76,7 @@ class ConsoleProgress:
                 self._write(f"Analysis {event.get('job_id', '?')}: format regeneration requested; "
                             "additional model call within existing budgets; original response preserved")
             elif kind == "call_reserved":
-                self._waiting_since = time.monotonic()
+                self._wait_for_model(f"Analysis {event.get('job_id', '?')}:")
                 step = f"; step {event['step']}" if event.get("step") is not None else ""
                 self._write(f"Analysis {event.get('job_id', '?')}: calls {event.get('used', '?')}/{event.get('limit', '?')}{step}")
             elif kind == "reused":
@@ -155,8 +163,14 @@ class ConsoleProgress:
                     self._write("Ordinary resume preserves this failed job; it may process pending jobs but will not repair this failure.")
             elif kind == "finished":
                 self._waiting_since = None
-                self._write(f"Document analysis: {event.get('status', '?')}; analysis calls {event.get('used', '?')}/{event.get('limit', '?')}; "
+                status = event.get("status", "?")
+                if status == "partial" and event.get("review_only") is True:
+                    status = "partial (all verification groups processed; isolated proposals require review)"
+                self._write(f"Document analysis: {status}; analysis calls {event.get('used', '?')}/{event.get('limit', '?')}; "
                             f"combined extraction + analysis reservations {event.get('total_reserved')}; inspect analysis/analysis.md")
+                direct = event.get("as_extracted")
+                if type(direct) is int and direct > 0:
+                    self._write(f"First-pass ownership retained for {direct} observations outside verification groups.")
             return
         if stage == "configuration" and kind == "completed":
             self._read_timeout = event.get("read_timeout")
@@ -230,12 +244,19 @@ class ConsoleProgress:
             if self._last_chunk == event["chunk_id"]:
                 self.current = max(0, self.current - 1)
             self.total = event["leaf_chunks"]
-            self._write(f"Truncated {event['chunk_id']}; split into {len(event['children'])} children; {self.total} leaf chunks")
+            reason = "Invalid JSON for" if event.get("reason") == "invalid_response" else "Truncated"
+            self._write(f"{reason} {event['chunk_id']}; split into {len(event['children'])} children; {self.total} leaf chunks")
         elif stage == "execution" and kind == "reused":
             self.current += 1
             self._last_chunk = event["chunk_id"]
             self._write(f"[{self.current}/{self.total}] reused completed response; validating evidence again")
-        elif stage == "execution" and kind in {"unsplittable", "budget_exhausted", "format_retry_exhausted"}:
+        elif stage == "execution" and kind == "unsplittable":
+            self._write(f"{prefix} No smaller source span available for {event['chunk_id']}.")
+        elif stage == "execution" and kind == "prose_quarantined":
+            self._write(f"{event['chunk_id']}: saved the uncovered source range; continuing other chunks.")
+        elif stage == "execution" and kind == "prose_gap_retry_reserved":
+            self._write(f"{event['chunk_id']}: reserved one recovery call against the cumulative budget.")
+        elif stage == "execution" and kind in {"budget_exhausted", "format_retry_exhausted"}:
             self._waiting_since = None
             self._write(f"Execution stopped: {kind}; retain this run and its checkpoint")
         elif stage == "execution" and kind == "table_coverage_reread":
@@ -246,10 +267,7 @@ class ConsoleProgress:
             if self._last_chunk != event["chunk_id"]:
                 self.current += 1
                 self._last_chunk = event["chunk_id"]
-            self._waiting_since = time.monotonic()
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._heartbeat, daemon=True)
-                self._thread.start()
+            self._wait_for_model(f"[{self.current}/{self.total}]")
             budget = f"; calls {self._calls_reserved}/{self._call_limit}" if self._managed_execution else ""
             self._write(f"[{self.current}/{self.total}] requesting model; format attempt {event['format_attempt']}{budget}")
         elif stage == "model_response" and kind == "completed":
@@ -266,7 +284,8 @@ class ConsoleProgress:
             if structure and structure.get("code") == "unexpected_object_in_object":
                 self._write(f"{prefix} structure: {structure['path']}; expected a named property, found anonymous '{{'")
         elif stage == "format_retry" and kind in {"retry", "resumed"}:
-            self._write(f"{prefix} format_retry: {event['chunk_id']} regeneration 1/1 "
+            attempt = "gap recovery" if event.get("format_attempt") == 3 else "regeneration 1/1"
+            self._write(f"{prefix} format_retry: {event['chunk_id']} {attempt} "
                         f"{'resumed from checkpoint' if kind == 'resumed' else 'requested'}; additional model call")
         elif stage == "format_retry" and kind == "succeeded":
             self._write(f"{prefix} {event['chunk_id']}: regenerated format passed; checking source evidence")
@@ -278,6 +297,10 @@ class ConsoleProgress:
         elif stage == "table" and kind == "completed":
             self._write(f"{prefix} table checked: {event['candidate_count']} retained; "
                         f"{event.get('rejected_count', 0)} quarantined; status {event['status']}")
+        elif stage == "complete" and event.get("prose_gap_count"):
+            self._waiting_since = None
+            self._write(f"Partial extraction: {event['prose_gap_count']} uncovered prose chunk(s). "
+                        "See report.md for the missing source spans.")
         elif stage == "complete" and kind in {"partial_format_error", "format_error"}:
             self._waiting_since = None
             self._write(f"Partial result: {event.get('prose_candidates', 0)} prose candidates retained; "
@@ -299,6 +322,8 @@ class ConsoleProgress:
             self._write(f"Completed: {run.get('candidate_count', 0)} candidates; "
                         f"{scope}{run.get('request_attempts', 0)} HTTP attempts; this invocation {elapsed:.1f}s; "
                         f"{scope}tokens in/out: {usage.get('prompt_tokens', '?')}/{usage.get('completion_tokens', '?')}")
+        elif stage == "format_retry" and kind == "failed":
+            self._write(f"{prefix} Format regeneration failed for this chunk.")
         elif kind == "failed":
             self._waiting_since = None
             self._write(f"Failed during {stage}; run did not complete; inspect saved artifacts")
