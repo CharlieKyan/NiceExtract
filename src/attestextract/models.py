@@ -309,6 +309,38 @@ class SourceSpan(ContractModel):
         return self
 
 
+class PdfPageSpan(SourceSpan):
+    page: int = Field(ge=1)
+
+
+class PdfSource(ContractModel):
+    """Verified Markdown intervals and their one-based physical PDF pages."""
+
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    page_count: int = Field(ge=1)
+    locations: list[PdfPageSpan]
+
+    @model_validator(mode="after")
+    def _ordered_intervals(self):
+        previous_end = 0
+        for item in self.locations:
+            if not previous_end <= item.start < item.end or item.page > self.page_count:
+                raise ValueError("PDF page intervals must be nonempty, ordered, disjoint and in range.")
+            previous_end = item.end
+        return self
+
+    def page_for(self, start: int | None, end: int | None) -> int | None:
+        """Return a page only when a single verified interval covers the citation."""
+        from bisect import bisect_right
+
+        if start is None or end is None or end <= start:
+            return None
+        index = bisect_right(self.locations, start, key=lambda item: item.start) - 1
+        if index >= 0 and end <= self.locations[index].end:
+            return self.locations[index].page
+        return None
+
+
 class ContextOptions(ContractModel):
     """Explicit context policy; none preserves the pre-D4 request scope."""
 
@@ -590,6 +622,7 @@ class ExtractionResult(ContractModel):
     package_version: str = Field(default_factory=_package_version)
     task: TaskSpec
     source: SourceInfo
+    pdf_source: PdfSource | None = None
     candidates: list[Candidate]
     review: list[ReviewItem]
     links: list[CandidateLink] = Field(default_factory=list)
@@ -607,6 +640,8 @@ class ExtractionResult(ContractModel):
     @model_serializer(mode="wrap")
     def _serialize_result(self, handler):
         result = handler(self)
+        if self.pdf_source is None:
+            result.pop("pdf_source", None)
         if self.schema_version != "0.6":
             result.pop("table_results", None)
         if not self.prose_gaps:
@@ -619,6 +654,8 @@ class ExtractionResult(ContractModel):
 
     @model_validator(mode="after")
     def _provenance_version(self):
+        if self.pdf_source and self.pdf_source.locations and self.pdf_source.locations[-1].end > self.source.character_count:
+            raise ValueError("PDF page intervals must lie inside the extraction text.")
         automatic = bool(self.run.routes or self.run.chunk_provenance or self.run.generation_attempts)
         if self.schema_version not in {"0.5", "0.6"} and automatic:
             raise ValueError("Automatic provenance requires result schema 0.5 or 0.6.")

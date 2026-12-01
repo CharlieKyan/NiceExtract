@@ -125,7 +125,12 @@ def _parser() -> argparse.ArgumentParser:
     d1.add_argument("--output", type=Path, help="Write archive JSON here instead of printing it")
 
     live = commands.add_parser("extract", help="Extract UTF-8 text or Markdown using a configured model")
-    live.add_argument("--input", type=Path, action="append", required=True, help="UTF-8 .txt or .md input; repeat for several papers")
+    live.add_argument("--input", type=Path, action="append", required=True, help="PDF, UTF-8 .txt/.md, or a directory; repeat for several inputs")
+    live.add_argument("--recursive", action="store_true", help="Include source files in subdirectories")
+    live.add_argument("--mineru-executable", type=Path, help="MinerU 3.4.4 executable in the PDF environment")
+    live.add_argument("--pdf-backend", choices=("auto", "pipeline", "hybrid-engine"), default="auto")
+    live.add_argument("--ocr-language", default="ch", help="MinerU OCR language")
+    live.add_argument("--pdf-method", choices=("auto", "ocr", "txt"), default="auto")
     live.add_argument("--task", type=Path, action="append", required=True,
                       help="Task JSON (field list or TaskSpec); repeat to run each target table on every input")
     live.add_argument("--max-concurrency", type=int,
@@ -308,7 +313,7 @@ def _resume_command(args: argparse.Namespace, checkpoint: Path) -> str:
     import shlex
 
     command = [str(Path(sys.executable).resolve()), "-m", "attestextract", "extract"]
-    omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax", "check"}
+    omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax", "check", "input_origin"}
     for name, value in vars(args).items():
         if name in omitted or value is None:
             continue
@@ -560,8 +565,14 @@ def _prompt_key(key_name: str) -> str:
         raise ConfigurationError(f"No credential supplied; set {key_name} or enter a key in an interactive terminal.") from None
 
 
-def _multiple_extract(args, registry, limit: int) -> int:
+def _pdf_options(args):
+    return dict(executable=args.mineru_executable, backend=args.pdf_backend,
+                language=args.ocr_language, method=args.pdf_method, offline=args.check)
+
+
+def _multiple_extract(args, registry, limit: int, sources) -> int:
     from .parallel_runtime import job_directory, run_jobs
+    from .input_paths import load_source, write_batch, default_path_output
 
     inputs, tasks = args.input, args.task
     if any((args.output, args.report, args.log_dir)):
@@ -570,7 +581,13 @@ def _multiple_extract(args, registry, limit: int) -> int:
         raise ConfigurationError("To resume, select the one --input and --task belonging to the saved checkpoint.")
     if len(inputs) > 1 and (args.mineru_content_list or args.structure_hints):
         raise ConfigurationError("Source-specific structure sidecars require a single --input.")
-    root = prepare_run_directory(args.output_dir) if args.output_dir is not None else None
+    directory = args.output_dir
+    has_pdf = any(path.suffix.lower() == ".pdf" for path in inputs)
+    if (sources.folder or has_pdf) and directory is None:
+        directory = default_path_output(args.input_origin)
+    root = prepare_run_directory(directory) if directory is not None else None
+    if root is not None:
+        write_batch(root, sources, [])
     key_lock = threading.Lock()
     entered_key = None
 
@@ -581,36 +598,64 @@ def _multiple_extract(args, registry, limit: int) -> int:
                 entered_key = _prompt_key(key_name)
             return entered_key
 
-    def run_one(di, ti):
+    def prepare(di):
+        if inputs[di].suffix.lower() == ".pdf":
+            return load_source(inputs[di], root / f"document-{di + 1:04d}" / "source", **_pdf_options(args))
+        return None
+
+    def run_one(di, ti, source=None):
         item = argparse.Namespace(**vars(args))
         item.input, item.task = inputs[di], tasks[ti]
         item.max_concurrency = limit
         if root is not None:
             item.output_dir = job_directory(root, di, ti)
         plans = []
+        errors = []
+        document = None
+        if source is not None:
+            try:
+                document = source.result()
+            except (ConfigurationError, OSError, ValueError) as exc:
+                return {"input": str(item.input), "task": str(item.task), "exit_code": 1,
+                        "output_dir": None, "error": str(exc)}
+            except Exception as exc:
+                return {"input": str(item.input), "task": str(item.task), "exit_code": 1,
+                        "output_dir": None, "error": f"Source preparation: {type(exc).__name__}"}
         try:
-            code = _run_command(item, registry, plans=plans, prompt_key=prompt_once)
+            code = _run_command(item, registry, plans=plans, prompt_key=prompt_once,
+                                prepared=document, errors=errors)
         except Exception as exc:
             # Third-party backends may include credentials in exception messages.
             print(f"attestextract: input={item.input}  task={item.task} failed ({type(exc).__name__})",
                   file=sys.stderr)
+            errors.append(type(exc).__name__)
             code = 1
         row = {"input": str(item.input), "task": str(item.task), "exit_code": code,
                "output_dir": str(item.output.parent) if item.output else None}
         if plans:
             row["plan"] = plans[0]
+        if code:
+            row["error"] = errors[0] if errors else {
+                2: "Extraction or analysis failed; see the saved diagnostics.",
+                3: "Analysis requires review.", 4: "Extraction incomplete; see the saved results.",
+                130: "Interrupted."
+            }.get(code, "Job failed; see the saved diagnostics.")
         return row
 
-    results = run_jobs(len(inputs), len(tasks), limit, run_one)
+    results = run_jobs(len(inputs), len(tasks), limit, run_one, prepare=prepare if has_pdf else None)
+    if root is not None:
+        write_batch(root, sources, [{k: v for k, v in row.items() if k != "plan"} for row in results])
     if args.check:
         print(json.dumps({"mode": "local_check", "network_calls": 0, "max_concurrency": limit,
-                          "job_count": len(results), "jobs": results}, ensure_ascii=False, indent=2))
+                          "job_count": len(results), "jobs": results, "skipped": sources.skipped}, ensure_ascii=False, indent=2))
     codes = set()
     for row in results:
         code = row["exit_code"]
         codes.add(code)
         if code or (not args.check and args.progress != "quiet"):
             print(f"input={row['input']}  task={row['task']}  exit={code}  output={row['output_dir']}", file=sys.stderr)
+            if row.get("error"):
+                print(row["error"], file=sys.stderr)
     return next((code for code in (130, 1, 2, 4, 3) if code in codes), 0)
 
 
@@ -621,10 +666,16 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
     from .parallel_runtime import run_scope, validate_concurrency
 
     try:
+        from .input_paths import discover_inputs
+        args.input_origin = args.input[0]
+        sources = discover_inputs(args.input, args.recursive, exclude=args.output_dir)
+        args.input = sources.paths
+        if any(p.suffix.lower() == ".pdf" for p in args.input) and (args.mineru_content_list or args.structure_hints):
+            raise ConfigurationError("Automatic PDF conversion supplies its own structure; sidecars require a text input.")
         if args.max_concurrency is not None:
             validate_concurrency(args.max_concurrency)
-        if len(args.input) > 1 or len(args.task) > 1:
-            return _multiple_extract(args, registry, args.max_concurrency or 4)
+        if sources.folder or len(args.input) > 1 or len(args.task) > 1:
+            return _multiple_extract(args, registry, args.max_concurrency or 4, sources)
         args.input, args.task = args.input[0], args.task[0]
         if args.max_concurrency is not None:
             with run_scope(args.max_concurrency):
@@ -638,7 +689,7 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
         return 130
 
 
-def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
+def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared=None, errors=None) -> int:
     api_key = None
     trace = None
     progress = None
@@ -847,11 +898,17 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
         )
         if trace is not None and api_key:
             trace.add_secrets(api_key)
-        if args.input.suffix.lower() not in {".txt", ".md"}:
-            raise ValueError("Input must be a UTF-8 .txt or .md file; convert PDFs externally first")
         if trace is not None:
             trace.event("document", "started")
-        text = args.input.read_bytes().decode("utf-8")
+        if args.input.suffix.lower() not in {".txt", ".md", ".pdf"}:
+            raise ConfigurationError("Input must be a PDF or a UTF-8 .txt/.md file.")
+        if prepared is None and args.input.suffix.lower() == ".pdf":
+            from .input_paths import load_source
+            bundle_parent = default_directory or args.log_dir
+            destination = (bundle_parent / "source" if bundle_parent else
+                           args.output.with_name(args.output.name + ".source"))
+            prepared = load_source(args.input, destination, prior=prior, **_pdf_options(args))
+        text = prepared.text if prepared is not None else args.input.read_bytes().decode("utf-8")
         sidecars = {}
         for name in ("mineru_content_list", "structure_hints"):
             path = getattr(args, name)
@@ -869,11 +926,11 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
                                           replay=getattr(backend, "mode", None) == "replay")
         from .contextual_chunking import extraction_context
         context = extraction_context(task, resume_from=args.resume, mode=args.context, neighbor_chars=args.neighbor_chars)
-        structure = None
-        if context.mode != "none" or any(value is not None for value in sidecars.values()):
+        structure = prepared.structure if prepared is not None else None
+        if structure is None and (context.mode != "none" or any(value is not None for value in sidecars.values())):
             structure = build_structure(text, mineru_content=sidecars["mineru_content_list"],
                                         hints=sidecars["structure_hints"])
-        document = Document.from_text(text, source_name=args.input.name,
+        document = prepared or Document.from_text(text, source_name=args.input.name,
                                       representation="text/markdown" if args.input.suffix.lower() == ".md" else "text/plain",
                                       structure=structure)
         trace.write_json("task.json", task.model_dump(mode="json"))
@@ -1119,6 +1176,9 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
         if trace is not None:
             trace.fail(exc)
         message = redact_text(str(exc), [api_key] if api_key else [])
+        if errors is not None:
+            errors.append(message if isinstance(exc, (ConfigurationError, UnicodeDecodeError, OSError))
+                          else type(exc).__name__)
         print(f"attestextract: {message}", file=sys.stderr)
         if trace is not None and trace.directory is not None:
             print(f"Run diagnostics: {trace.directory}", file=sys.stderr)

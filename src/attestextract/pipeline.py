@@ -949,9 +949,15 @@ def configure_observation_task(task, *, row_subject=None, dataset_row_subject=No
 
 @parallel_inputs
 def extract(
-    text: str | Document | list[str | Document],
+    text: str | Document | list[str | Document] | None = None,
     task: TaskSpec | dict[str, Any] | list[TaskSpec | dict[str, Any]] | None = None,
     *,
+    input_path: str | Path | None = None,
+    recursive: bool = False,
+    mineru_executable: str | Path | None = None,
+    pdf_backend: str = "auto",
+    ocr_language: str = "ch",
+    pdf_method: str = "auto",
     max_concurrency: int | None = None,
     prompt_description: str | None = None,
     field_list: dict[str, str] | None = None,
@@ -996,6 +1002,8 @@ def extract(
     """Extract candidates. Matching evidence does not establish factual validity.
 
     Lists run each document/task combination and return job results in input order.
+    input_path accepts one PDF, Markdown, UTF-8 text file or directory.
+    Folders return ordered job results. Set recursive=True to include subdirectories.
     max_concurrency limits all simultaneous model calls in this invocation.
 
     Supply either ``task`` or ``prompt_description`` and a complete ``field_list``
@@ -1065,6 +1073,22 @@ def extract(
             raise ConfigurationError("Pass output_dir/progress or a caller-owned trace, not both.")
         if progress is not None and progress not in ("normal", "quiet", "verbose"):
             raise ConfigurationError("progress must be normal, quiet or verbose.")
+        if input_path is not None:
+            from .input_paths import default_path_output, load_source
+            from .run_output import prepare_run_directory
+            path = Path(input_path)
+            source_directory = None
+            if path.suffix.lower() == ".pdf":
+                if trace is None:
+                    output_dir = output_dir or default_path_output(path)
+                    directory = prepare_run_directory(output_dir, resume_from=prior)
+                    source_directory = directory / "source"
+                elif trace.directory is not None:
+                    source_directory = trace.directory / "source"
+                else:
+                    raise ConfigurationError("PDF conversion with a caller-owned trace requires a trace directory.")
+            text = load_source(path, source_directory, prior=prior, executable=mineru_executable,
+                               backend=pdf_backend, language=ocr_language, method=pdf_method)
         task = resolve_task(task, prompt_description=prompt_description,
                             field_list=field_list, examples=examples, field_types=field_types)
         from .field_planning import inherited_preparation, account_preparation, missing_types, prepare_types
@@ -1133,7 +1157,7 @@ def extract(
             from .progress import ConsoleProgress
             from .run_output import prepare_run_directory
 
-            if output_dir is not None:
+            if output_dir is not None and directory is None:
                 directory = prepare_run_directory(output_dir, resume_from=prior)
             console = ConsoleProgress(progress or "normal")
             trace = RunTrace(directory / "diagnostics" if directory is not None else None,
@@ -1657,6 +1681,7 @@ def _extract(
     return ExtractionResult(
         schema_version="0.6" if table_results else "0.5" if automatic else "0.4", task=spec,
         source=SourceInfo(name=source_name, sha256=source_hash, character_count=len(text), document_id=document.document_id),
+        pdf_source=structure.pdf_source,
         candidates=candidates, review=review, links=link_candidates(candidates, spec),
         table_results=table_results, format_status=format_status, prose_gaps=prose_gaps, chunk_failures=chunk_failures,
         run=RunInfo(

@@ -193,7 +193,7 @@ def job_directory(root, document_index, task_index):
     return Path(root) / f"document-{document_index + 1:04d}" / f"task-{task_index + 1:04d}"
 
 
-def run_jobs(document_count, task_count, max_concurrency, worker):
+def run_jobs(document_count, task_count, max_concurrency, worker, *, prepare=None):
     """Return results in input order. Admit another paper once all its tasks finish."""
     with run_scope(max_concurrency) as run:
         limit = run.max_concurrency
@@ -205,16 +205,26 @@ def run_jobs(document_count, task_count, max_concurrency, worker):
         remaining = [task_count] * document_count
         results = [None] * (document_count * task_count)
         pending = {}
+        # One conversion lane, with one paper of lookahead even for serial replay.
+        converter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prepare-paper") if prepare else None
+        prepared = {}
+        def prefetch(index):
+            if converter and index < document_count and index not in prepared:
+                prepared[index] = converter.submit(prepare, index)
 
         def invoke(document, task):
             token = _job.set((document, task))
             try:
+                if converter:
+                    return worker(document, task, prepared[document])
                 return worker(document, task)
             finally:
                 _job.reset(token)
 
         pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="extract-task")
         try:
+            for index in range(window + 1):
+                prefetch(index)
             while ready or pending:
                 while ready and len(pending) < limit:
                     doc = ready.popleft()
@@ -229,14 +239,19 @@ def run_jobs(document_count, task_count, max_concurrency, worker):
                     doc, task = pending.pop(future)
                     results[doc * task_count + task] = future.result()
                     remaining[doc] -= 1
-                    if remaining[doc] == 0 and next_document < document_count:
-                        ready.append(next_document)
-                        next_document += 1
+                    if remaining[doc] == 0:
+                        prepared.pop(doc, None)
+                        if next_document < document_count:
+                            ready.append(next_document)
+                            next_document += 1
+                            prefetch(next_document)
         except BaseException:
             run.stop()
             raise
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
+            if converter:
+                converter.shutdown(wait=True, cancel_futures=True)
     return results
 
 
@@ -254,11 +269,29 @@ class ExtractionJobResult:
 
 def parallel_inputs(extract_one):
     @wraps(extract_one)
-    def extract(text, task=None, *, max_concurrency=None, **options):
+    def extract(text=None, task=None, *, input_path=None, recursive=False, max_concurrency=None,
+                mineru_executable=None, pdf_backend="auto", ocr_language="ch", pdf_method="auto", **options):
         from .backends import ReplayBackend
+        from .input_paths import default_path_output, discover_inputs, load_source, write_batch
+        sources = None
+        conversion = dict(executable=mineru_executable, backend=pdf_backend, language=ocr_language, method=pdf_method)
+        if input_path is not None:
+            if text is not None:
+                raise ConfigurationError("Supply either text or input_path.")
+            sources = discover_inputs([input_path], recursive, exclude=options.get("output_dir"))
+            if sources.folder:
+                text = sources.paths
+            else:
+                text = sources.paths[0]
+        elif text is None or recursive or mineru_executable or (pdf_backend, ocr_language, pdf_method) != ("auto", "ch", "auto"):
+            raise ConfigurationError("Supply text or use input_path for file options.")
         multi = isinstance(text, (list, tuple)) or isinstance(task, (list, tuple))
         positional_replay = isinstance(options.get("backend"), ReplayBackend)
         if not multi:
+            if sources:
+                options.update(input_path=text, mineru_executable=mineru_executable, pdf_backend=pdf_backend,
+                               ocr_language=ocr_language, pdf_method=pdf_method)
+                text = None
             if max_concurrency is None:
                 return extract_one(text, task, **options)
             limit = validate_concurrency(max_concurrency)
@@ -281,17 +314,37 @@ def parallel_inputs(extract_one):
                ("trace", "resume_from", "recover_format_from", "analysis_resume_from")):
             raise ConfigurationError("Supply an individual document and task for a prior checkpoint or an owned trace.")
         root = options.pop("output_dir", None)
+        if sources and root is None:
+            root = default_path_output(input_path)
         if root is not None:
             from .run_output import prepare_run_directory
             root = prepare_run_directory(root)
 
-        def worker(di, ti):
+        if sources:
+            write_batch(root, sources, [])
+
+        def prepare(di):
+            return load_source(documents[di], root / f"document-{di + 1:04d}" / "source", **conversion)
+
+        def worker(di, ti, source=None):
             output = job_directory(root, di, ti) if root is not None else None
+            if source is not None:
+                try:
+                    document = source.result()
+                except (ConfigurationError, OSError, ValueError) as exc:
+                    return ExtractionJobResult(di, ti, "failed", None, output, str(exc))
+                except Exception as exc:
+                    return ExtractionJobResult(di, ti, "failed", None, output, f"Source preparation: {type(exc).__name__}")
+            else:
+                document = documents[di]
             try:
-                result = extract_one(documents[di], tasks[ti], output_dir=output, **options)
+                result = extract_one(document, tasks[ti], output_dir=output, **options)
             except Exception as exc:
                 # Arbitrary backend exception messages can contain raw headers and credentials.
-                return ExtractionJobResult(di, ti, "failed", None, output, type(exc).__name__)
+                error = type(exc).__name__
+                if sources and output and (output / "diagnostics/error.json").is_file():
+                    error += "; see diagnostics/error.json in the task output."
+                return ExtractionJobResult(di, ti, "failed", None, output, error)
             complete = (result.format_status == "complete" and not result.prose_gaps
                         and (result.analysis is None or result.analysis.get("status") == "complete"))
             status = "complete" if complete else "partial"
@@ -299,6 +352,10 @@ def parallel_inputs(extract_one):
                 status = "failed"
             return ExtractionJobResult(di, ti, status, result, output)
 
-        return run_jobs(len(documents), len(tasks), limit, worker)
+        results = run_jobs(len(documents), len(tasks), limit, worker, prepare=prepare if sources else None)
+        if sources:
+            write_batch(root, sources, [{"document_index": r.document_index, "task_index": r.task_index,
+                                        "status": r.status, "error": r.error} for r in results])
+        return results
 
     return extract

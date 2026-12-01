@@ -1,5 +1,7 @@
 # AttestExtract
 
+Extract from a file or a folder with `extract(input_path="papers/", task=task, backend=backend)` or `attestextract extract --input papers/ --task task.json`. Set `recursive=True` or `--recursive` to include subfolders. For PDF parsing, install the PDF extra in a supported environment, or select an existing MinerU 3.4.4 installation with `--mineru-executable`. [PDF setup, source artifacts and limitations](docs/pdf-input.md)
+
 For a frozen observation-first dataset, run `attestextract review-dataset --input source.md --dataset run/dataset --checkpoint /path/to/Intern-Decision-4B --output-dir final` in the checkpoint's inference environment. This scores pending observations locally, exports a separate table and preserves the baseline.
 
 Dev48 extends observation-first extraction. The main CSV ends with a filterable record status. Source-backed alternatives and missing property qualifications can appear as provisional rows. Strict queries select confirmed observations. During extraction, missing values under an explicitly matching table header can trigger one targeted reread within the extraction budget. See the [dataset assembly guide](docs/dataset-assembly.md).
@@ -313,7 +315,7 @@ Dev5 strengthens format prompts and diagnostics and adds the explicitly enabled 
 
 ### Run a complete paper and keep its outputs together
 
-Pass the complete UTF-8 `.md` or `.txt` paper to `--input`; the framework chunks it automatically. There is no need to split the paper manually or submit excerpts one at a time. Convert PDFs externally first. Keep reusable papers and tasks separate from disposable run outputs, outside this Git repository:
+Pass the complete UTF-8 `.md` or `.txt` paper to `--input`; the framework chunks it automatically. There is no need to split the paper manually or submit excerpts one at a time. PDF inputs use the optional MinerU parser. Keep reusable papers and tasks separate from disposable run outputs, outside this Git repository:
 
 ```text
 ../research/attestextract/
@@ -454,7 +456,7 @@ If no explicit review is supplied, candidates become `unreviewed`, or `needs_rev
 
 ## Evidence, output, and limits
 
-- Input is a UTF-8 `.txt` or `.md` document. Paragraphs and simple pipe tables are chunked, preserving original source segments; later table batches repeat their original headers. The default target is 6,000 characters and at most 12 rows per table batch. A header or row is atomic and may exceed the character target. Convert PDFs externally with a tool such as MinerU before extraction.
+- Input is a UTF-8 `.txt` or `.md` document. Paragraphs and simple pipe tables are chunked, preserving original source segments; later table batches repeat their original headers. The default target is 6,000 characters and at most 12 rows per table batch. A header or row is atomic and may exceed the character target. The PDF extra reads PDF files directly.
 - Each candidate retains field values, quoted evidence, a stable ID, chunk IDs, and structural/evidence checks. Conditions remain ordinary schema fields. Half-open `start`/`end` offsets count Unicode characters in the decoded input string, not UTF-8 bytes or UTF-16 code units: `text[start:end] == quote` for uniquely matched evidence.
 - Evidence is searched within the passages actually supplied to the model. Exact matches retain the original quote contract; conservative normalized matches separately retain source text and always require review. Missing, absent, or ambiguous quotes require review; ambiguous matches have no guessed `start`/`end`. Optional null/blank/omitted fields produce one `info` item rather than two review failures. Task-declared critical conditions remain blocking. Only identical candidates grounded at the same source locations are deduplicated. Equal values from different locations or conditions remain separate.
 - New result JSON uses `schema_version: "0.4"`, with `package_version`, `task`, `source`, `candidates`, `review`, `links`, and `run`. The reader still accepts `0.1`, `0.2` and `0.3`; older readers need upgrading for `0.4`. Review items have `severity: "review" | "info"`. Candidate `field_status` distinguishes reported, not reported by the model, task-declared not applicable, and required missing. Configured `measurements` keep shared context and exact token spans; their `semantic_status` remains `not_verified`. New identity rules for optional missing values and measurement metadata can change candidate IDs; do not reuse earlier review decisions without checking provenance. Run information includes backend, `live`/`replay` mode, model, counts, attempts, usage if reported, and elapsed time. A successful empty extraction has no candidates; failures raise exceptions instead.

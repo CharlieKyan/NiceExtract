@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0.dev64
+
+- Read UTF-8 files and folders from Python and the CLI. Local MinerU 3.4.4 prepares PDF Markdown and page structures for extraction. Directory runs share each conversion across tasks, store a batch manifest, and overlap document preparation with extraction. [PDF inputs](docs/pdf-input.md)
+
 ## 0.1.0.dev63
 
 - The existing Python and CLI extraction entry points accept multiple papers and target tasks. One request limit covers extraction, retries, field preparation and analysis. Each pair uses the normal run files and can be resumed separately.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "attestextract"
-version = "0.1.0.dev63"
+version = "0.1.0.dev64"
 description = "Schema-driven extraction from text and tables, with source-linked evidence and pluggable decision backends."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+# MinerU 3.4.4's OCR operators import six without declaring it.
+pdf = ["mineru[pipeline,vlm]==3.4.4", "six>=1.16,<2"]
 dev = ["pytest>=8,<10", "build>=1,<2"]
 
 [project.scripts]
