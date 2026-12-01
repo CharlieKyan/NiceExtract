@@ -308,6 +308,9 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
     if result.get("prose_gaps"):
         data["extraction_status"] = "partial"
         data["coverage_gaps"].extend({"kind": "unextracted_prose", **gap} for gap in result["prose_gaps"])
+    if result.get("chunk_failures"):
+        data["extraction_status"] = "failed" if result["format_status"] == "failed_execution" else "partial"
+        data["coverage_gaps"].extend({**gap, "kind": "unextracted_" + gap["kind"]} for gap in result["chunk_failures"])
     set_statistic_columns(data)
     if reader_view:
         from .dataset_annotations import finalize_annotations

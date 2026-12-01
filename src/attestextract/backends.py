@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from threading import RLock, local
 from typing import Any, Literal
 
 import httpx
@@ -158,6 +159,8 @@ class OpenAICompatibleBackend:
         self._transport = transport
         self._sleep = sleep_fn
         self._trace = trace
+        self._request_state = local()
+        self._tls_lock = RLock()
         self.effective_tls_mode: str | None = None
         self.probe_requests = 0
         self.last_probe_requests = 0
@@ -165,6 +168,30 @@ class OpenAICompatibleBackend:
         self._tls_selection: tuple[tuple, str] | None = None
         if trace is not None and api_key:
             trace.add_secrets(api_key, api_key.strip())
+
+    @property
+    def last_connection_observations(self):
+        return getattr(self._request_state, "observations", [])
+
+    @last_connection_observations.setter
+    def last_connection_observations(self, value):
+        self._request_state.observations = value
+
+    @property
+    def last_probe_requests(self):
+        return getattr(self._request_state, "probe_count", 0)
+
+    @last_probe_requests.setter
+    def last_probe_requests(self, value):
+        self._request_state.probe_count = value
+
+    @property
+    def effective_tls_mode(self):
+        return getattr(self._request_state, "tls_mode", None)
+
+    @effective_tls_mode.setter
+    def effective_tls_mode(self, value):
+        self._request_state.tls_mode = value
 
     def __repr__(self) -> str:
         return (
@@ -287,7 +314,8 @@ class OpenAICompatibleBackend:
             headers["Authorization"] = f"Bearer {self._api_key}"
         started = time.perf_counter()
         self.effective_timeout = bounded_timeout(self.timeout, self.read_timeout)
-        self._select_tls(request, started)
+        with self._tls_lock:
+            self._select_tls(request, started)
         with httpx.Client(
             timeout=self.effective_timeout,
             transport=self._transport,
@@ -428,7 +456,8 @@ class OpenAICompatibleBackend:
     def _transport_failure(self, exc: Exception, request: ExtractionRequest,
                            attempt: int, *, started: float, preflight: bool = False,
                            observation: dict[str, Any] | None = None) -> tuple[dict[str, Any], str | None]:
-        self._tls_selection = None
+        with self._tls_lock:
+            self._tls_selection = None
         diagnostic = transport_details(exc, tls_mode=self.tls_mode, attempt=attempt)
         active_timeout = httpx.Timeout(5.0) if preflight else self.effective_timeout
         diagnostic.update(custom_transport=self._transport is not None,

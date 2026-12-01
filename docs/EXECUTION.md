@@ -1,5 +1,24 @@
 # 分块、调用预算与恢复
 
+## 多篇论文和多个独立目标表并行（dev63）
+
+仍然使用 `extract`。重复提供 `--input` 或 `--task`，每篇论文会运行所有指定任务。一次运行共用 `--max-concurrency` 个模型请求位，正文块、原始表格、重试及已启用的分析都计入。该参数不增加每项任务的累计调用预算。多项任务默认上限为 4，原有单项调用默认保持原执行方式。显式设为 1 可在相同的任务调度和失败处理下取得串行对照。
+
+下列 PowerShell 命令在仓库根目录运行。第一条做离线预览，第二条使用本机延迟响应的模拟 HTTP 服务比较并发 1 与 8，两条都不需要真实模型密钥。
+
+```powershell
+.\.venv\Scripts\attestextract.exe extract --input examples/parallel/paper_a.md --input examples/parallel/paper_b.md --task examples/parallel/basin_layers.json --task examples/parallel/grid_parameters.json --base-url https://example.invalid/v1 --model offline --max-concurrency 8 --check
+$out = Join-Path $env:TEMP ("attest-parallel-" + [guid]::NewGuid().ToString("N"))
+.\.venv\Scripts\python.exe scripts/parallel_acceptance.py --output-dir $out
+Get-Content (Join-Path $out "parallel_acceptance.json") -Raw
+```
+
+验收脚本显示每个请求的论文、目标表、原始表或正文块以及开始和结束时间；两段时间重叠表示两项实际同时执行。脚本比较相同输入的成功结果与原文定位、总请求数、峰值并发和经过时间。模拟服务的耗时收益只适用于该次测试。
+
+Python 中可以使用 `extract(text=[doc_a, doc_b], task=[task_a, task_b], max_concurrency=8, output_dir=...)`。按论文、任务的输入顺序返回列表。每项包含从零开始的 `document_index`、`task_index`、`status`、`result`、`output_dir` 和 `error`。指定批次输出根目录时，每项使用自己的常规运行目录，原抽取文件与证据结构沿用单项用法。仅传单篇和单份任务仍返回一个 ExtractionResult。按位置消费答案的内置 ReplayBackend 顺序回放；自定义并发后端须能按请求独立返回答案。
+
+部分完成或失败时，查看对应任务的诊断与 `chunk_failures`；该字段只在有相应失败时出现。单独恢复该项时用相同论文、任务和模型，传上次的 `--resume` 检查点和新的输出目录。已确认可复用的响应保留；已发送但结果未知的请求不能自动重发。每篇同时有多张表时，逐项检查成功情况。
+
 dev33补齐自动表格路线的已知截断细分与恢复：原表按物理行／单元格二分，每个子窗口只负责自己的观测，完整原表仍是共享上下文。父块与子块共同计费、共同受预算限制，旧成功块不重发。详见[表格恢复边界](TABLE_EXTRACTION.md#预算格式错误与恢复)。这不会判断观测的科学含义或把对象标签归并成数据库实体。
 
 以下正文规划机制沿用dev20。当前普通Python模型入口默认启用执行管理；固定后端默认预算为初始块数三倍，自动适配入口为N＋2。表格初始仍为整表，只有明确长度截断才启用窗口；正文的最小字符数不阻止短而密集的表格按单元格细分。

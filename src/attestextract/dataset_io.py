@@ -64,7 +64,7 @@ def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_
     if type(raw_only) is not bool or raw_only and analysis_path is not None:
         raise ValueError("raw_only must be a boolean and cannot select an analysis_path when enabled.")
     analysis = None
-    if not raw_only and (analysis_path is not None or not result.get("prose_gaps")):
+    if not raw_only and (analysis_path is not None or not (result.get("prose_gaps") or result.get("chunk_failures"))):
         analysis = _read_json_object(Path(analysis_path) if analysis_path is not None
                                      else run_dir / "analysis" / "analysis.json")
         if analysis_path is None and result_path is None:
@@ -235,7 +235,7 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
     try:
         _json_file(stage / "dataset.json", data)
         _json_file(stage / "lineage.json", data["lineage"])
-        partial = data.get("extraction_status") == "partial"
+        partial = data.get("extraction_status") in {"partial", "failed"}
         main = "main.partial" if partial else "main"
         status_column = data.get("status_column")
         if status_column:

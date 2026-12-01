@@ -7,6 +7,7 @@ from .models import (
     TableExtractionResult,
 )
 from .pipeline import extract, load_task
+from .parallel_runtime import ExtractionJobResult
 from .documents import Document, DocumentMetadata
 from .structure import DocumentStructure, build_structure
 from .archive import CandidateReview, ExtractionArchive, FinalRecord, create_archive
@@ -20,10 +21,10 @@ from .dataset import assemble_dataset, query_dataset
 from .dataset_io import assemble_from_files, export_observations, save_dataset
 from .dataset_organization import organize_dataset
 
-__version__ = "0.1.0.dev62"
+__version__ = "0.1.0.dev63"
 
 __all__ = [
-    "__version__", "extract", "load_task", "TaskSpec", "RecordSpec", "FieldSpec",
+    "__version__", "extract", "load_task", "ExtractionJobResult", "TaskSpec", "RecordSpec", "FieldSpec",
     "ExtractionBackend", "ExtractionRequest", "BackendResponse", "ExtractionResult",
     "Candidate", "EvidenceRef", "DecisionBackend", "DecisionTask", "DecisionResult",
     "validate_decision",

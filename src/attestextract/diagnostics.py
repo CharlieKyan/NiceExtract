@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
+from functools import wraps
 import json
 import os
 from pathlib import Path
+from threading import RLock
 import time
 from typing import Any
 from uuid import uuid4
@@ -28,6 +30,15 @@ def redact_text(value: str, secrets: Iterable[str]) -> str:
     return value
 
 
+def _trace_write(method):
+    """Keep events and their progress callbacks ordered across request workers."""
+    @wraps(method)
+    def write(self, *args, **kwargs):
+        with self._write_lock:
+            return method(self, *args, **kwargs)
+    return write
+
+
 class RunTrace:
     """Write one run to an empty directory, masking explicitly supplied secrets.
 
@@ -47,6 +58,7 @@ class RunTrace:
         from . import __version__
 
         self.directory = Path(directory).resolve() if directory is not None else None
+        self._write_lock = RLock()
         self._secrets: set[str] = set()
         self.add_secrets(*secrets)
         self._progress = progress
@@ -71,9 +83,11 @@ class RunTrace:
         except FileExistsError:
             raise ConfigurationError("Log directory is already in use; choose a new directory.") from None
 
+    @_trace_write
     def add_secrets(self, *secrets: str) -> None:
         self._secrets.update(secret for secret in secrets if isinstance(secret, str) and secret)
 
+    @_trace_write
     def describe_artifact(self, relative: str, role: str) -> None:
         self._manifest["artifact_roles"][relative] = role
 
@@ -99,6 +113,7 @@ class RunTrace:
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
 
+    @_trace_write
     def write_text(self, relative: str, text: str) -> None:
         if self.directory is None:
             return
@@ -106,6 +121,7 @@ class RunTrace:
         if relative not in self._manifest["artifacts"]:
             self._manifest["artifacts"].append(relative)
 
+    @_trace_write
     def write_json(self, relative: str, payload: Any, *, atomic: bool = False) -> None:
         if self.directory is None:
             return
@@ -136,6 +152,7 @@ class RunTrace:
         if relative not in self._manifest["artifacts"]:
             self._manifest["artifacts"].append(relative)
 
+    @_trace_write
     def event(self, stage: str, event: str, **details: Any) -> None:
         self.stage = stage
         payload = self._mask({"timestamp": _now(), "stage": stage, "event": event, **details})
@@ -154,7 +171,7 @@ class RunTrace:
     def finish(self, result_payload: dict[str, Any], *, analysis: dict[str, Any] | None = None) -> None:
         self.write_json("result.json", result_payload)
         format_status = result_payload.get("format_status", "complete")
-        status = format_status if format_status in {"partial_format_error", "format_error"} else "succeeded"
+        status = "succeeded" if format_status == "complete" else format_status
         if analysis is not None:
             self._manifest["analysis_status"] = analysis["status"]
             self._manifest["analysis_semantic_status"] = "model_proposed"

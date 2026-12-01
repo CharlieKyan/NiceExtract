@@ -100,6 +100,12 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
                       "outcome_unknown": "补抽已发起，送达情况未知"}.get(gap.get("retry_status"), "待核对")
             missing.append(f"- {cell(gap['chunk_id'])}　原文字符 {spans}，{status}。")
         lines[2:2] = [*missing, ""]
+    if result.chunk_failures:
+        missing = ["## 抽取未完成", "", "以下任务未取得可用结果，位置使用原文字符偏移。", ""]
+        for failure in result.chunk_failures:
+            spans = ", ".join(f"[{s['start']}, {s['end']})" for s in failure["body_segments"])
+            missing.append(f"- {cell(failure['chunk_id'])}　{spans}　{cell(failure['code'])}")
+        lines[2:2] = [*missing, ""]
     if result.table_results:
         rereads = sum(table.chunk_id.endswith(".coverage") for table in result.table_results)
         windows = sum(table.chunk_id != table.table_id for table in result.table_results) - rereads

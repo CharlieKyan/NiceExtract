@@ -595,8 +595,10 @@ class ExtractionResult(ContractModel):
     links: list[CandidateLink] = Field(default_factory=list)
     run: RunInfo
     table_results: list[TableExtractionResult] = Field(default_factory=list)
-    format_status: Literal["complete", "partial_format_error", "format_error"] = "complete"
+    format_status: Literal["complete", "partial_format_error", "format_error",
+                           "partial_execution", "failed_execution"] = "complete"
     prose_gaps: list[dict[str, Any]] = Field(default_factory=list)
+    chunk_failures: list[dict[str, Any]] = Field(default_factory=list)
     # Independent, versioned analysis product. The original extraction archive
     # remains byte-contract compatible; saved analysis lives in analysis.json.
     analysis: dict[str, Any] | None = Field(default=None, exclude=True)
@@ -609,7 +611,9 @@ class ExtractionResult(ContractModel):
             result.pop("table_results", None)
         if not self.prose_gaps:
             result.pop("prose_gaps", None)
-        if self.schema_version != "0.6" and not self.prose_gaps:
+        if not self.chunk_failures:
+            result.pop("chunk_failures", None)
+        if self.schema_version != "0.6" and not self.prose_gaps and not self.chunk_failures:
             result.pop("format_status", None)
         return result
 
@@ -623,6 +627,16 @@ class ExtractionResult(ContractModel):
             raise ValueError("Result schema 0.5 requires per-chunk automatic provenance.")
         if bool(self.table_results) != (self.schema_version == "0.6"):
             raise ValueError("Table results require result schema 0.6 and at least one table.")
+        if bool(self.chunk_failures) != (self.format_status in {"partial_execution", "failed_execution"}):
+            raise ValueError("Incomplete execution must identify the failed chunks.")
+        for failure in self.chunk_failures:
+            if (not isinstance(failure.get("chunk_id"), str) or failure.get("kind") not in {"prose", "table"}
+                    or not isinstance(failure.get("code"), str) or not failure.get("body_segments")):
+                raise ValueError("A chunk failure must identify its source, kind and reason.")
+            for item in failure["body_segments"]:
+                span = SourceSpan.model_validate(item)
+                if not 0 <= span.start < span.end <= self.source.character_count:
+                    raise ValueError("A failed chunk is outside the source.")
         if self.prose_gaps:
             if self.format_status == "complete":
                 raise ValueError("A result with uncovered prose cannot be complete.")
@@ -633,6 +647,6 @@ class ExtractionResult(ContractModel):
                     span = SourceSpan.model_validate(item)
                     if not 0 <= span.start < span.end <= self.source.character_count:
                         raise ValueError("A prose gap is outside the source.")
-        elif self.schema_version != "0.6" and self.format_status != "complete":
+        elif self.schema_version != "0.6" and self.format_status != "complete" and not self.chunk_failures:
             raise ValueError("Partial format status requires table results or uncovered prose.")
         return self

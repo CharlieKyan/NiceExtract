@@ -282,6 +282,7 @@ class _AttemptSession:
             if previous.status in {"reserved", "responded"}:
                 previous.status, previous.error_code = "failed", "interrupted"
                 previous.outcome_unknown = not previous.response_received
+        session.mark_reservation(chunk_id)
         node.calls += 1
         state.calls_used += 1
         node.status, node.error_code = "in_flight", None
@@ -318,12 +319,14 @@ class _AttemptSession:
             self.current.http_attempts = exc.attempts
             self.session.state.request_attempts += exc.attempts
         self.current.status, self.current.error_code = "failed", exc.code
-        self.current.outcome_unknown = bool(exc.attempts and exc.code in {"timeout", "transport_error"})
+        self.current.outcome_unknown = bool(exc.attempts and exc.code in {"timeout", "transport_error"}
+                                            and not exc.confirmed_not_sent)
         self.session.save()
 
     def reject_format(self, chunk_id: str, feedback: list[dict]) -> None:
         if self.current is None:
             raise ConfigurationError("Automatic validation has no reserved call.")
+        self.session.state.nodes[chunk_id].parallel_unconfirmed = False
         self.current.status, self.current.error_code = "rejected", "invalid_response"
         self.session.state.format_feedbacks[chunk_id] = [_FormatFeedback.model_validate(item) for item in feedback]
         self.session.state.nodes[chunk_id].status = "failed"

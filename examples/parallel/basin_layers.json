@@ -1,0 +1,13 @@
+{
+  "name": "basin_layers",
+  "description": "One candidate for each basin and named layer explicitly linked in the source.",
+  "record_types": {
+    "basin_layer": {
+      "fields": {
+        "basin": {"type": "string", "required": true},
+        "layer": {"type": "string", "required": true}
+      },
+      "identity_fields": ["basin", "layer"]
+    }
+  }
+}

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0.dev63
+
+- The existing Python and CLI extraction entry points accept multiple papers and target tasks. One request limit covers extraction, retries, field preparation and analysis. Each pair uses the normal run files and can be resumed separately.
+- In parallel mode, independent source chunks can finish after a model request fails. Incomplete results identify the affected chunks. A synthetic two-paper CCUS benchmark compares serial and concurrent loopback HTTP requests, checks evidence, and reports elapsed time and peak overlap.
+
 ## 0.1.0.dev49
 
 - Review every pending dev48 observation with a local Intern-Decision-4B checkpoint. Save the resulting dataset separately, with grounded choices, per-observation receipts and a resumable local ledger.
