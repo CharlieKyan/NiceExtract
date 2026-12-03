@@ -1,5 +1,7 @@
 # AttestExtract
 
+dev65 会单独处理网格损坏的表，继续抽取其余表格和正文。批次完成后查看 `batch-inputs.json` 的 `needs_attention`，可按文档、表号和页码找到需要复核的内容。[逐表兜底与批量复核](docs/pdf-input.md)
+
 用 `extract(input_path="papers/", task=task, backend=backend)` 或 `attestextract extract --input papers/ --task task.json` 抽取一个文件夹。PDF 使用可选的 MinerU 3.4.4 环境。默认只读当前层，显式开启递归可纳入子目录。[安装、运行和证据说明](docs/pdf-input.md)
 
 已有观测优先数据集时，可用本地 Intern-Decision-4B 逐条复核待定行和仅存于明细的观测，生成独立最终表。命令和回退方法见[本地 Jev 复核](docs/dataset-assembly.md#本地-jev-复核)。

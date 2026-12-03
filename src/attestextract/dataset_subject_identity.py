@@ -7,6 +7,7 @@ import re
 from .dataset_citation import _sentence_spans
 from .dataset_identity import literal_name
 from .execution import digest
+from .verification_sources import eligible_region
 
 
 def _span(source, ref):
@@ -79,7 +80,7 @@ _REFERENCE = re.compile(r"^\s*(?:it\b|its\b|this\b|that\b|该|它|其|上述|前
 _OTHER_SUBJECT = re.compile(r"\b(?:and|or|with|versus|beside|near|while)\b|[、,，;；与和及]|以及|或", re.I)
 
 
-def _adjacent_antecedent(source, obs, refs, sentences, starts, names):
+def _adjacent_antecedent(source, obs, refs, sentences, starts, names, table_fallbacks):
     """Recover the preceding mention of the owner already chosen by the extractor."""
     end = obs.get("direct") or {}
     label = end.get("label")
@@ -94,7 +95,8 @@ def _adjacent_antecedent(source, obs, refs, sentences, starts, names):
     if pos < 1:
         return None
     before, current = sentences[pos - 1], sentences[pos]
-    if (not _REFERENCE.match(current["quote"]) or any(s["end"] > current["end"] for s in local)
+    if (not eligible_region(before["start"], current["end"], len(source), table_fallbacks)
+            or not _REFERENCE.match(current["quote"]) or any(s["end"] > current["end"] for s in local)
             or "|" in before["quote"] or "|" in current["quote"]
             or not _mention(label, [before]) or _OTHER_SUBJECT.search(before["quote"])):
         return None
@@ -104,7 +106,7 @@ def _adjacent_antecedent(source, obs, refs, sentences, starts, names):
     return before
 
 
-def _from_observation(source, obs, registered, document, sentences, starts, names):
+def _from_observation(source, obs, registered, document, sentences, starts, names, table_fallbacks):
     if (obs.get("filing_disagreement") or obs.get("direct_subject_status") == "conflicting_evidence"
             or obs.get("filing_suppressed")):
         return None
@@ -116,7 +118,7 @@ def _from_observation(source, obs, registered, document, sentences, starts, name
     refs = _field_refs(obs, {"entity"})
     owner = _subject(source, direct, refs, registered)
     if not owner:
-        prior = _adjacent_antecedent(source, obs, refs, sentences, starts, names)
+        prior = _adjacent_antecedent(source, obs, refs, sentences, starts, names, table_fallbacks)
         if prior:
             owner = _subject(source, direct, [*refs, prior], registered)
         if not owner:
@@ -190,13 +192,14 @@ def subject_identities(dataset, source, *, decisions=()):
         raise ValueError("Subject organization source does not match the frozen dataset.")
     registered = {obj["object_id"]: obj for obj in dataset["lineage"].get("objects", [])}
     observations = {o["observation_id"]: o for o in dataset["observations"] if o.get("row_ids")}
-    sentences = list(_sentence_spans(source))
+    table_fallbacks = dataset.get("table_fallbacks", ())
+    sentences = list(_sentence_spans(source, table_fallbacks))
     starts = [s["start"] for s in sentences]
     names = {o["name"] for o in registered.values()} | {
         o["direct"]["label"] for o in dataset["observations"] if (o.get("direct") or {}).get("label")}
     result = {}
     for oid, obs in observations.items():
-        item = _from_observation(source, obs, registered, document, sentences, starts, names)
+        item = _from_observation(source, obs, registered, document, sentences, starts, names, table_fallbacks)
         if item:
             result[oid] = item
     _apply_decisions(source, document, observations, decisions, result)

@@ -114,12 +114,12 @@ def test_mineru_heading_and_metadata_survive_table_input():
         build_table_input(source + 'changed', structure=structure)
 
 
-def test_invalid_grid_is_a_planning_error_before_any_request():
+def test_invalid_grid_is_planned_as_review_only_without_model_requests():
     source = '<table><tr><td colspan="0">Broken</td></tr></table>'
-    with pytest.raises(ConfigurationError, match='no valid cell grid'):
-        plan(source)
-    with pytest.raises(ConfigurationError, match='no valid cell grid'):
-        prepare_execution(source, TASK, NeverCalled(), GenerationOptions(), ExecutionOptions(), table_mode='auto')
+    assert all(chunk.chunk_id.startswith('fallback-0001') for chunk in plan(source))
+    session = prepare_execution(source, TASK, NeverCalled(), GenerationOptions(), ExecutionOptions(), table_mode='auto')
+    assert session.leaves() == ['fallback-0001']
+    assert table_input_for_chunk(source, session.chunks['fallback-0001']) is None
 
 
 def test_invalid_table_mode_is_not_silently_treated_as_text():

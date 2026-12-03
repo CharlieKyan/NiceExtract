@@ -20,8 +20,9 @@ def _endpoint(key, label, evidence=(), scope=None, aliases=()):
 class FilingContext:
     """Only a model-declared relationship can file a reading under a different object."""
 
-    def __init__(self, source, snapshot, sentence_ends, tables=(), *, statement_protocol=None):
+    def __init__(self, source, snapshot, sentence_ends, tables=(), *, statement_protocol=None, table_fallbacks=()):
         self.source = source
+        self.table_fallbacks = table_fallbacks
         self.current = statement_protocol == "source-v2"
         self.row_subject = snapshot.get("table_subject")
         self.table_citations = TableCitations(source, tables)
@@ -108,7 +109,8 @@ class FilingContext:
     def apply(self, obs, same_task, policies):
         if self.current:
             obs["filing_protocol"] = "explanation-v1"
-        obs.update(check_reading(self.source, obs, owners=self.owner_names, table_citations=self.table_citations))
+        obs.update(check_reading(self.source, obs, owners=self.owner_names, table_citations=self.table_citations,
+                                 table_fallbacks=self.table_fallbacks))
         if (obs["citation_status"] == "unverified" and obs.get("binding_status") == "supported"
                 and obs.get("binding_evidence_ids") and obs["source_kind"] == "prose"):
             refs = []
@@ -116,7 +118,7 @@ class FilingContext:
                 span = self.citations[key]
                 refs.append({"fields": ["value"], "span": span, "quote": span["quote"]})
             repair = check_reading(self.source, {**obs, "source_evidence": refs},
-                                   owners=self.owner_names, allow_search=False)
+                                   owners=self.owner_names, allow_search=False, table_fallbacks=self.table_fallbacks)
             if repair["citation_status"] == "located":
                 obs["original_citation_check"] = {k: obs[k] for k in repair}
                 obs.update(repair, citation_reason="引文已找回（模型查证所引原文）")
@@ -149,7 +151,8 @@ class FilingContext:
         if self.current and any(b.get("code") == "value_owner_conflict" for b in obs.get("blockers", [])):
             proof = [self.citations[k] for k in obs.get("binding_evidence_ids", [])]
             checked = check_reading(self.source, {**obs, "source_evidence": [
-                {"fields": ["value"], "span": s, "quote": s["quote"]} for s in proof]}, allow_search=False)
+                {"fields": ["value"], "span": s, "quote": s["quote"]} for s in proof]}, allow_search=False,
+                table_fallbacks=self.table_fallbacks)
             verified = self.object_endpoint(bound) if bound in self.objects else {}
             material = {"target": verified.get("label"), "status": "located", "evidence": proof}
             if (not verified or checked["citation_status"] != "located" or

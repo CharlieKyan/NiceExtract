@@ -241,7 +241,8 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
                                        if subject_label_field else [],
                                        row_subject=subject or "")
     evidence = {item["evidence_id"]: item for item in snapshot["evidence"]}
-    owners = ExtractionOwners(source, snapshot, subject == snapshot.get("table_subject"), subject_label_field)
+    owners = ExtractionOwners(source, snapshot, subject == snapshot.get("table_subject"), subject_label_field,
+                              table_fallbacks=result.get("table_fallbacks", ()))
     details = [_observation(item, resolutions[item["observation_id"]], evidence, source, field_policies or {},
                             owners, fields[item["record_type"]])
                for item in snapshot["observations"]]
@@ -262,14 +263,15 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
             obs["row_relation_status"] = "located" if all(r["status"] == "located" for r in receipts) else "unresolved"
         else:
             obs["row_relation_status"] = "not_proposed" if relation_protocol else "not_asked"
-    check_competing_cell_fields(source, details, fields, identity_fields)
+    check_competing_cell_fields(source, details, fields, identity_fields, owners.table_fallbacks)
     if reader_view is None:
         reader_view = bool(result["task"].get("statement_protocol") or reading_review is not None)
     if type(reader_view) is not bool or reading_review is not None and not reader_view:
         raise ValueError("reader_view must be boolean; applying a reading review requires the annotated view.")
     if reader_view:
         filing = FilingContext(source, snapshot, owners.ends, result.get("table_results", ()),
-                               statement_protocol=result["task"].get("statement_protocol"))
+                               statement_protocol=result["task"].get("statement_protocol"),
+                               table_fallbacks=result.get("table_fallbacks", ()))
         for obs in details:
             filing.apply(obs, subject == snapshot.get("table_subject"), field_policies or {})
         if reading_review is not None:
@@ -288,7 +290,8 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
     source_hash = snapshot["source"]["sha256"]
     objects = {obj["object_id"]: obj for obj in snapshot["objects"]} if subject == snapshot.get("table_subject") else {}
     rows, lineage_rows = _project(fields, details, identity_fields, source_hash, field_policies or {},
-                                  subject_label_field, objects, prose_record_keys(source, owners.ends, details))
+                                  subject_label_field, objects, prose_record_keys(source, owners.ends, details,
+                                                                                owners.table_fallbacks))
     columns = delivery_columns(fields, filing_subject=not subject_label_field and result["task"].get("statement_protocol") == "source-v2")
     group_statistic_rows(rows, lineage_rows, details, identity_fields, source)
     data = {"dataset_version": "2", "document_id": snapshot["source"].get("document_id") or source_hash,
@@ -305,6 +308,9 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
                         "relations": snapshot["relations"], "quarantined": snapshot["quarantined"]},
             "budget": {"assembly_calls": 0, "prior_analysis": snapshot.get("budget", {}),
                        "extraction_http_attempts": result["run"]["request_attempts"]}}
+    if result.get("table_fallbacks"):
+        data["table_fallbacks"] = [{key: table.get(key) for key in ("table_id", "start", "end", "page", "reason", "route")}
+                                   for table in result["table_fallbacks"]]
     if result.get("prose_gaps"):
         data["extraction_status"] = "partial"
         data["coverage_gaps"].extend({"kind": "unextracted_prose", **gap} for gap in result["prose_gaps"])

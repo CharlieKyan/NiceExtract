@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Literal, Protocol, get_args
 
 from pydantic import (
@@ -617,6 +618,12 @@ class TableExtractionResult(ContractModel):
     semantic_verification: Literal["not_run"] = "not_run"
 
 
+def only_table_fallback_failures(format_status, chunk_failures, prose_gaps) -> bool:
+    """A partial extraction whose ordinary chunks completed can still be verified."""
+    return (format_status == "partial_execution" and not prose_gaps and bool(chunk_failures)
+            and all(failure.get("kind") == "table_fallback" for failure in chunk_failures))
+
+
 class ExtractionResult(ContractModel):
     schema_version: Literal["0.1", "0.2", "0.3", "0.4", "0.5", "0.6"] = "0.4"
     package_version: str = Field(default_factory=_package_version)
@@ -628,6 +635,8 @@ class ExtractionResult(ContractModel):
     links: list[CandidateLink] = Field(default_factory=list)
     run: RunInfo
     table_results: list[TableExtractionResult] = Field(default_factory=list)
+    # Unstructured readings of damaged tables stay outside the ordinary candidate collection.
+    table_fallbacks: list[dict[str, Any]] = Field(default_factory=list)
     format_status: Literal["complete", "partial_format_error", "format_error",
                            "partial_execution", "failed_execution"] = "complete"
     prose_gaps: list[dict[str, Any]] = Field(default_factory=list)
@@ -644,6 +653,8 @@ class ExtractionResult(ContractModel):
             result.pop("pdf_source", None)
         if self.schema_version != "0.6":
             result.pop("table_results", None)
+        if not self.table_fallbacks:
+            result.pop("table_fallbacks", None)
         if not self.prose_gaps:
             result.pop("prose_gaps", None)
         if not self.chunk_failures:
@@ -651,6 +662,26 @@ class ExtractionResult(ContractModel):
         if self.schema_version != "0.6" and not self.prose_gaps and not self.chunk_failures:
             result.pop("format_status", None)
         return result
+
+    @model_validator(mode="after")
+    def _review_only_tables(self):
+        previous_end = 0
+        previous_number = 0
+        for table in self.table_fallbacks:
+            table_id = table.get("table_id")
+            if not isinstance(table_id, str) or not re.fullmatch(r"table-[0-9]{4,}", table_id):
+                raise ValueError("Fallback table must retain its original table ID.")
+            number = int(table_id[6:])
+            start, end = table.get("start"), table.get("end")
+            if (number <= previous_number or type(start) is not int or type(end) is not int
+                    or not previous_end <= start < end <= self.source.character_count):
+                raise ValueError("Fallback tables must be unique, ordered, disjoint original source ranges.")
+            page = table.get("page")
+            if (table.get("route") != "text_review" or not isinstance(table.get("reason"), str)
+                    or not table["reason"].strip() or page is not None and (type(page) is not int or page < 1)):
+                raise ValueError("Fallback tables require a review route, a reason and an optional page number.")
+            previous_number, previous_end = number, end
+        return self
 
     @model_validator(mode="after")
     def _provenance_version(self):
@@ -667,9 +698,14 @@ class ExtractionResult(ContractModel):
         if bool(self.chunk_failures) != (self.format_status in {"partial_execution", "failed_execution"}):
             raise ValueError("Incomplete execution must identify the failed chunks.")
         for failure in self.chunk_failures:
-            if (not isinstance(failure.get("chunk_id"), str) or failure.get("kind") not in {"prose", "table"}
+            if (not isinstance(failure.get("chunk_id"), str) or failure.get("kind") not in {"prose", "table", "table_fallback"}
                     or not isinstance(failure.get("code"), str) or not failure.get("body_segments")):
                 raise ValueError("A chunk failure must identify its source, kind and reason.")
+            if failure["kind"] == "table_fallback":
+                from .document_routing import fallback_table_id
+                if (failure.get("table_id") != fallback_table_id(failure["chunk_id"]) or
+                        not any(t["table_id"] == failure.get("table_id") for t in self.table_fallbacks)):
+                    raise ValueError("A failed table fallback must identify its review-only source table.")
             for item in failure["body_segments"]:
                 span = SourceSpan.model_validate(item)
                 if not 0 <= span.start < span.end <= self.source.character_count:

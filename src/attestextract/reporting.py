@@ -99,6 +99,15 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
     if result.pdf_source is not None:
         lines += [f"原始 PDF 共 {result.pdf_source.page_count} 页，SHA-256 为 {cell(result.pdf_source.sha256)}。",
                   "引文位置对应转换后的 Markdown；可核对的物理页码从第 1 页起算。", ""]
+    if result.table_fallbacks:
+        entries = ["## 表格转为文本复核", "",
+                   "请对照原表核对表头、数值和单位。各表的待复核候选和原文引句保存在 "
+                   "`result.json` 的 `table_fallbacks[].candidates` 中。", ""]
+        for table in result.table_fallbacks:
+            page = f"第 {table['page']} 页，" if table.get("page") is not None else ""
+            entries.append(f"- {cell(table['table_id'])}　{page}原文字符 [{table['start']}, {table['end']})，"
+                           f"{cell(table['reason'])}，待复核候选 {len(table.get('candidates', []))} 条。")
+        lines[2:2] = [*entries, ""]
     if result.prose_gaps:
         missing = ["## 部分完成", "",
                    "以下正文范围尚未取得合法回答。其余已处理片段的候选保存在本次结果中。", ""]

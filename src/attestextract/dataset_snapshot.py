@@ -61,6 +61,9 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None, *, label_
     metadata = parsed.source.model_dump(mode="json")
     entries = {}
     originals, rejected = _input_observations(source, parsed, entries)
+    if parsed.table_fallbacks and any(e["start"] < t["end"] and t["start"] < e["end"]
+                                      for e in entries.values() for t in parsed.table_fallbacks):
+        raise ValueError("Ordinary extraction evidence uses a review-only table range.")
     by_id = {item["observation_id"]: item for item in originals}
     if analysis is None:
         if parsed.task.row_subject or parsed.task.statement_protocol == "source-v2":
@@ -83,11 +86,15 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None, *, label_
         if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(source)
                 or source[start:end] != item["quote"]):
             raise ValueError(f"Analysis evidence {item['evidence_id']} differs from original source.")
+        if any(start < t["end"] and t["start"] < end for t in parsed.table_fallbacks):
+            raise ValueError("Analysis evidence uses a review-only table range.")
         if item["evidence_id"] in entries and entries[item["evidence_id"]] != item:
             raise ValueError("Source evidence ID was reused for a different span.")
     for context in analysis.get("evidence_contexts", []):
         if source[context["start"]:context["end"]] != context["text"]:
             raise ValueError("Analysis evidence context differs from original source.")
+        if any(context["start"] < t["end"] and t["start"] < context["end"] for t in parsed.table_fallbacks):
+            raise ValueError("Analysis evidence context uses a review-only table range.")
     observed = {}
     for item in analysis["observations"]:
         oid = item["observation_id"]

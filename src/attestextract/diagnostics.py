@@ -172,18 +172,26 @@ class RunTrace:
         self.write_json("result.json", result_payload)
         format_status = result_payload.get("format_status", "complete")
         status = "succeeded" if format_status == "complete" else format_status
+        failures = result_payload.get("chunk_failures", [])
+        gaps = result_payload.get("prose_gaps", [])
+        if failures:
+            self._manifest.update(format_status=format_status, chunk_failures=failures)
         if analysis is not None:
             self._manifest["analysis_status"] = analysis["status"]
             self._manifest["analysis_semantic_status"] = "model_proposed"
             self._manifest["analysis_budget"] = analysis.get("budget", {})
             if analysis["status"] != "complete":
                 status = "analysis_incomplete"
-                from .analysis import is_review_only_partial
+                from .analysis import is_review_only_partial, only_analysis_review_remains
+                from .models import only_table_fallback_failures
                 if format_status == "complete" and is_review_only_partial(analysis):
                     status = "analysis_review_required"
-        gaps = result_payload.get("prose_gaps", [])
+                elif only_table_fallback_failures(format_status, failures, gaps) and only_analysis_review_remains(analysis):
+                    status = format_status
         if gaps:
             self._manifest["prose_gaps"] = gaps
+        if result_payload.get("table_fallbacks") and not gaps and status == "succeeded":
+            status = "table_review_required"
         self._manifest.update(
             status=status, finished_at=_now(),
             package_version=result_payload.get("package_version"), run=result_payload.get("run"),
@@ -194,6 +202,11 @@ class RunTrace:
                    table_candidates=sum(len(table.get("candidates", [])) for table in tables),
                    quarantined_records=sum(len(table.get("rejections", [])) for table in tables))
         self.write_json("manifest.json", self._manifest)
+
+    def record_table_fallbacks(self, tables: list[dict]) -> None:
+        if tables and "table_fallbacks" not in self._manifest:
+            self._manifest["table_fallbacks"] = tables
+            self.write_json("manifest.json", self._manifest)
 
     def checked(self, plan: dict[str, Any]) -> None:
         """A local check is neither extraction success nor model acceptance."""

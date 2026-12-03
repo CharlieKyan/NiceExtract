@@ -54,7 +54,7 @@ def _covers(cell, value, axis, span):
             and getattr(cell, axis) + getattr(cell, span) >= getattr(value, axis) + getattr(value, span))
 
 
-def table_type_lists(source, observations):
+def table_type_lists(source, observations, table_fallbacks=()):
     """Find an explicit local enumeration of types that recur as distinct table-owner cells."""
     inventories = defaultdict(dict)
     for obs in observations:
@@ -68,7 +68,7 @@ def table_type_lists(source, observations):
         first = min(positions.values())
         # A floating table can appear after a heading change. Only an explicit
         # reference to its printed number carries a type list across that boundary.
-        start = max(0, first - 4000)
+        start = max([0, first - 4000, *(t["end"] for t in table_fallbacks if t["end"] <= first)])
         text = source[start:first]
         cut = max((m.end() for m in re.finditer(r"</table>", text, re.I)), default=0)
         text = text[cut:].split("<table", 1)[0]

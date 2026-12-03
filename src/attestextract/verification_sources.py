@@ -26,14 +26,51 @@ def _integer(value, low: int, high: int, name: str) -> None:
         raise ValueError(f"{name} must be an integer between {low} and {high}.")
 
 
+def outside_fallback_tables(start, end, tables):
+    """Yield exact eligible subranges of an interval, in original source order."""
+    for table in tables:
+        if table["end"] <= start:
+            continue
+        if table["start"] >= end:
+            break
+        if start < table["start"]:
+            yield start, table["start"]
+        start = table["end"]
+    if start < end:
+        yield start, end
+
+
+def eligible_region(start, end, length, tables):
+    """Return the entire continuous readable interval around an original source span."""
+    left = 0
+    for table in tables:
+        if table["end"] <= start:
+            left = table["end"]
+        elif end <= table["start"]:
+            return left, table["start"]
+        else:
+            return None
+    return left, length
+
+
 class SourceIndex:
     """Deterministic passages and local search, with no network or model use."""
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, *, table_fallbacks=()):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("SourceIndex requires nonempty original text.")
         self.text = text
+        self.table_fallbacks = table_fallbacks
         self.passages = self._passages()
+        if table_fallbacks:
+            eligible = []
+            for passage in self.passages:
+                for left, right in outside_fallback_tables(passage["start"], passage["end"], table_fallbacks):
+                    eligible.append({**passage, "passage_id": f"passage-{len(eligible) + 1:06d}",
+                                     "start": left, "end": right, "text": text[left:right],
+                                     "partial_paragraph": passage["partial_paragraph"]
+                                     or left != passage["start"] or right != passage["end"]})
+            self.passages = eligible
         self._by_id = {item["passage_id"]: index for index, item in enumerate(self.passages)}
         self._starts = [item["start"] for item in self.passages]
         self._add_structure()
@@ -82,7 +119,7 @@ class SourceIndex:
     def _ids_for_span(self, start: int, end: int) -> list[str]:
         first = max(0, bisect_right(self._starts, start) - 1)
         stop = bisect_left(self._starts, end)
-        return [item["passage_id"] for item in self.passages[first:stop]]
+        return [item["passage_id"] for item in self.passages[first:stop] if start < item["end"]]
 
     def _add_structure(self) -> None:
         structure = build_structure(self.text)
@@ -126,6 +163,8 @@ class SourceIndex:
                        and end < len(self._fold_offsets) and self._fold_offsets[end] == folded_end)
             position += 1
             if not aligned:
+                continue
+            if self.table_fallbacks and any(start < t["end"] and t["start"] < end for t in self.table_fallbacks):
                 continue
             if offset <= count < offset + limit:
                 identifiers = self._ids_for_span(start, end)
@@ -180,6 +219,6 @@ class SourceIndex:
             if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(self.text):
                 raise ValueError("Nearby span is outside the original Unicode source.")
             indices.extend(self._by_id[key] for key in self._ids_for_span(start, end))
-        if not spans:
+        if not spans and self.passages:
             indices = [0]  # Seed a document with no localized extraction evidence.
         return self._read_indices(indices, max_chars)

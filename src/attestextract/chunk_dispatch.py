@@ -19,7 +19,7 @@ def receive_response(job, future):
     return job.send(response)
 
 
-def run_inline(job):
+def run_inline(job, *, isolate_adapter_errors=False):
     """Run the same chunk protocol synchronously, preserving default failures."""
     run = current_run()
     if run is not None:
@@ -41,6 +41,8 @@ def run_inline(job):
             try:
                 response = generate(*call)
             except Exception as exc:
+                if isolate_adapter_errors and not isinstance(exc, AttestExtractError):
+                    exc = BackendError("The model adapter failed during generation.", code="adapter_error")
                 call = job.throw(exc)
             else:
                 call = job.send(response)
@@ -48,13 +50,20 @@ def run_inline(job):
         return done.value
 
 
-def dispatch_chunks(keys, start, record_failure, *, positional_replay):
+def dispatch_chunks(keys, start, record_failure, *, positional_replay, isolate_inline):
     """Each job yields (backend, request) and returns (completed value, children)."""
     ready = deque(keys)
     run = current_run()
     if run is None:
         while ready:
-            value, children = run_inline(start(ready.popleft()))
+            key = ready.popleft()
+            try:
+                value, children = run_inline(start(key), isolate_adapter_errors=bool(isolate_inline(key)))
+            except BackendError as exc:
+                if not isolate_inline(key):
+                    raise
+                record_failure(key, exc)
+                continue
             ready.extendleft(reversed(children))
             if value is not None:
                 yield value

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0.dev65
+
+- In automatic table mode, a bounded table with an invalid cell grid is read as text for review. Other tables retain their original IDs and cell evidence. The batch manifest lists jobs requiring attention with table locations when available. [Batch review and PDF input](docs/pdf-input.md)
+
 ## 0.1.0.dev64
 
 - PDF folders use CPU parsing by default, including on CUDA machines. To opt into GPU parsing after comparing representative papers, pass `--pdf-backend hybrid-engine` or `pdf_backend="hybrid-engine"`.

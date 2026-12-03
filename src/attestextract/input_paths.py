@@ -69,8 +69,17 @@ def default_path_output(path):
     return Path(path).resolve().parent / "outputs" / ("extract-" + uuid4().hex[:12])
 
 
+def needs_attention(jobs):
+    """List only jobs with warnings or failures, without their plans or raw records."""
+    return [{k: job[k] for k in ("input", "task", "document_index", "task_index", "status", "exit_code",
+                                 "output_dir", "error", "table_fallbacks") if k in job}
+            for job in jobs if job.get("exit_code") or job.get("table_fallbacks")
+            or job.get("status") not in (None, "complete")]
+
+
 def write_batch(root, sources, jobs):
-    payload = {"inputs": [str(p) for p in sources.paths], "skipped": sources.skipped, "jobs": jobs}
+    payload = {"inputs": [str(p) for p in sources.paths], "skipped": sources.skipped, "jobs": jobs,
+               "needs_attention": needs_attention(jobs)}
     target = root / "batch-inputs.json"
     scratch = target.with_suffix(".tmp")
     scratch.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

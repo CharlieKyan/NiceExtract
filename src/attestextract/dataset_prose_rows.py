@@ -5,9 +5,10 @@ from collections import defaultdict
 import re
 
 from .value_location import locate_value
+from .verification_sources import eligible_region
 
 
-def _profile_key(source, obs):
+def _profile_key(source, obs, table_fallbacks):
     """Collect registry metadata, the defining description, and a typical bound at that definition."""
     direct, target = obs["direct"], obs["target"]
     definition = direct.get("designation_span")
@@ -30,7 +31,8 @@ def _profile_key(source, obs):
         if kind == "bound" and obs.get("statistic_parts", {}).get("qualifier"):
             left, right = sorted((definition["start"], span["start"]))
             # Local profile only: another paragraph or a newly introduced scope gets its own row.
-            if (not re.search(r"\r?\n[ \t]*\r?\n", source[left:right])
+            if (eligible_region(left, right, len(source), table_fallbacks)
+                    and not re.search(r"\r?\n[ \t]*\r?\n", source[left:right])
                     and text.startswith(direct["label"])
                     and obs.get("conditions") and text.endswith(obs["conditions"])
                     and not re.search(r"[,，;；]", text)):
@@ -38,7 +40,7 @@ def _profile_key(source, obs):
     return None
 
 
-def prose_record_keys(source, boundaries, observations):
+def prose_record_keys(source, boundaries, observations, table_fallbacks=()):
     """Pair values only across a property transition, retaining all per-cell qualifiers."""
     candidates = defaultdict(list)
     profile_bounds = defaultdict(list)
@@ -46,7 +48,7 @@ def prose_record_keys(source, boundaries, observations):
     for obs in observations:
         if not obs["eligible"] or obs["source_kind"] != "prose" or obs.get("record_group"):
             continue
-        if profile := _profile_key(source, obs):
+        if profile := _profile_key(source, obs, table_fallbacks):
             if obs.get("statistic_kind") == "bound":
                 profile_bounds[profile].append(obs["observation_id"])
             else:

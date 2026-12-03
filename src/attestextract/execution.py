@@ -492,7 +492,9 @@ class ExecutionSession:
         if node.parallel_unconfirmed:
             raise BackendError("The earlier model call has no confirmed outcome. Its reservation remains consumed.",
                                attempts=0, code="outcome_unknown")
-        node.parallel_unconfirmed = current_run() is not None
+        # A review-only table request may fail without stopping a serial run.
+        # Use the same locked reservation if its transport outcome is unknown.
+        node.parallel_unconfirmed = current_run() is not None or chunk_id.startswith("fallback-")
         node.parallel_not_sent = False
 
     def reserve(self, chunk_id: str, *, format_attempt: int = 1) -> None:
@@ -645,7 +647,7 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
             raise ConfigurationError("Choose either format recovery into a fresh run or ordinary resume.")
         if trace is not None and trace.directory is not None:
             check_resume_paths(recover_format_from, [trace.directory])
-    from .document_routing import ROUTING_REVISION, routing_structure
+    from .document_routing import routing_revision, routing_structure
     routed = routing_structure(text, table_mode, structure)
     if routed is not None:
         structure = routed
@@ -675,7 +677,7 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
     if task.input_materials is not None:
         identity["simple_task_revision"] = SIMPLE_TASK_REVISION
     if routed is not None:
-        identity["table_routing"] = {"mode": "auto", "revision": ROUTING_REVISION}
+        identity["table_routing"] = {"mode": "auto", "revision": routing_revision(routed)}
     transport = {key: getattr(backend, key, None) for key in (
         "timeout", "read_timeout", "tls_mode", "max_attempts")} if builtin else {}
     legacy_compatibility = None

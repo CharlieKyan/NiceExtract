@@ -15,6 +15,7 @@ from .execution import digest
 from .normalization import normalized_view
 from .scoped_names import ScopedNames
 from .structure import build_structure
+from .verification_sources import eligible_region
 
 
 _UNCERTAIN = re.compile(
@@ -56,13 +57,15 @@ def _spans(source, observation, field="value"):
 class _Document:
     def __init__(self, source, result, analysis, identity_fields):
         self.source = source
+        self.table_fallbacks = result.get("table_fallbacks", ())
         self.analysis = analysis
         structure = build_structure(source)
-        self.cell_uses = table_measurement_uses(source, structure)
+        self.cell_uses = table_measurement_uses(source, structure, self.table_fallbacks)
         self.source_hash = structure.text_sha256
         self.headings = [h.span.start for h in structure.headings]
         protected, blocked = _protected_positions(source)
         self.boundaries = sorted({0, *_sentence_ends(source, 0, len(source), protected, blocked),
+                                  *(t[k] for t in self.table_fallbacks for k in ("start", "end")),
                                   *(m.end() for m in re.finditer(r"\n", source) if not protected[m.start()])})
         self.evidence = {e["evidence_id"]: e for e in analysis.get("evidence", [])
                          if type(e.get("start")) is int and type(e.get("end")) is int
@@ -105,6 +108,8 @@ class _Document:
         return f"section@{self.headings[index - 1]}" if index else "document"
 
     def sentence(self, start, end):
+        if not eligible_region(start, end, len(self.source), self.table_fallbacks):
+            return None
         idx = bisect_right(self.boundaries, start) - 1
         left = self.boundaries[idx]
         right = self.boundaries[min(idx + 1, len(self.boundaries) - 1)]

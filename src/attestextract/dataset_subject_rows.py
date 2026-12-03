@@ -292,7 +292,7 @@ def organize_subject_rows(data, identities, *, fixed_fields=(), source=None):
     label_field = data.get("subject_label_field")
     if label_field:
         identity_fields.add(label_field)
-    sentences = list(_sentence_spans(source)) if source else []
+    sentences = list(_sentence_spans(source, data.get("table_fallbacks", ()))) if source else []
     starts = [s["start"] for s in sentences]
     for group, obs_map in groups.items():
         facts = _collapse(obs_map.values(), fixed, label_field)

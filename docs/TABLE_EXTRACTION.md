@@ -1,9 +1,7 @@
 # 正文与表格统一抽取
 
-dev28 起，向普通 `extract` 入口提供论文原文和任务即可使用表格 A 路线。
-程序识别完整 Markdown 表格及 Markdown 中的 HTML 表格，正文继续使用正文抽取协议，
-每张已识别表格使用 A 协议；最后在同一结果文件和报告中交付。用户无需指定列号、
-表格布局或准备实验包。PDF 仍需先在外部转换为 UTF-8 Markdown／文本。
+向 `extract` 提供论文和任务即可同时抽取正文和表格。安装 PDF 依赖后可直接提供 PDF 文件或文件夹，程序使用 MinerU 生成 Markdown。也可以直接提供已有的 Markdown。
+正文使用正文抽取协议，网格完整的 Markdown 表格和 HTML 表格使用表格 A 协议。识别到网格损坏时，程序单独读取该表的原文并标记候选供复核。三类内容在同一结果文件和报告中交付。[PDF 输入与批量复核](pdf-input.md)
 
 这里的统一是统一运行、预算、保存和展示。表格记录保持模型解析后的字段、类型、
 引用、位置、关系、范围和顺序；不会送入正文的候选合并逻辑，也不会用历史记录替换。
@@ -22,12 +20,13 @@ attestextract extract `
   --check
 ```
 
-终端计划中的 `table_routing.table_count` 表示识别出的表数，`table_chunks` 列出对应任务，
+终端计划中的 `table_routing.table_count` 表示按单元格处理的表数，`table_chunks` 列出对应任务，
 `chunk_count` 包含正文和表格任务；`execution` 显示预算与恢复信息，`network_calls` 为0。
 初始表格按整张规划，`max-chunk-chars` 不会提前把一张表切成多个 A 请求。
 dev33起，服务明确返回长度截断时可以在累计预算和深度上限内细分；恢复预览会显示已知失败表格的子任务。
-检查也会验证原文覆盖及已有缓存。若识别出的表格没有可用单元格网格，会在模型调用前失败，
-需要先检查输入转换质量，程序不会猜一个网格继续抽取。
+检查也会验证原文覆盖及已有缓存。dev65 将网格损坏的表列在
+`table_routing.table_fallbacks`，按原文读取并单独保留候选供复核。
+其他有效表仍保留单元格证据。[批次异常清单](pdf-input.md)
 
 把 `--input` 和 `--task` 换成自己的文件，即可先查看真实任务的本地计划。
 任务说明要写希望抽取的对象、字段和条件；`identity_fields`、`condition_fields`、
@@ -80,7 +79,7 @@ for table in result.table_results:
 ```
 
 已有 `backend=` 注入及 `model=`／地址配置方式继续使用，不需要再注册一套表格后端。
-Python 调用方应检查 `format_status` 和每表 `status`，不能把函数返回当成所有记录格式完全正确。
+Python 调用方可检查 `format_status`、每个结构化表的 `status` 和 `result.table_fallbacks`，分别了解执行完整性、表格记录的状态和需要核对的原表。
 
 ## 结果保存在哪里，怎样读取
 

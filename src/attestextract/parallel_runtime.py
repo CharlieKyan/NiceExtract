@@ -6,7 +6,7 @@ from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
 from threading import Event, Lock
@@ -265,6 +265,7 @@ class ExtractionJobResult:
     result: ExtractionResult | None
     output_dir: Path | None
     error: str | None = None
+    table_fallbacks: list[dict] = field(default_factory=list)
 
 
 def parallel_inputs(extract_one):
@@ -327,6 +328,10 @@ def parallel_inputs(extract_one):
             return load_source(documents[di], root / f"document-{di + 1:04d}" / "source", **conversion)
 
         def worker(di, ti, source=None):
+            from .document_routing import table_fallbacks
+            from .documents import Document
+            from .structure import build_structure
+
             output = job_directory(root, di, ti) if root is not None else None
             if source is not None:
                 try:
@@ -344,18 +349,34 @@ def parallel_inputs(extract_one):
                 error = type(exc).__name__
                 if sources and output and (output / "diagnostics/error.json").is_file():
                     error += "; see diagnostics/error.json in the task output."
-                return ExtractionJobResult(di, ti, "failed", None, output, error)
+                tables = []
+                if options.get("table_mode", "auto") == "auto" and isinstance(document, (str, Document)):
+                    text = document.text if isinstance(document, Document) else document
+                    structure = document.structure if isinstance(document, Document) else None
+                    try:
+                        tables = table_fallbacks(structure or build_structure(text), "auto")
+                    except (ValueError, TypeError):
+                        # Unreadable text or invalid structure was itself a job failure.
+                        # Reporting it must not stop the other documents.
+                        pass
+                return ExtractionJobResult(di, ti, "failed", None, output, error, tables)
+            tables = [{k: v for k, v in table.items() if k != "candidates"} for table in result.table_fallbacks]
             complete = (result.format_status == "complete" and not result.prose_gaps
                         and (result.analysis is None or result.analysis.get("status") == "complete"))
             status = "complete" if complete else "partial"
+            if complete and tables:
+                status = "review_required"
             if result.format_status in {"failed_execution", "format_error"}:
                 status = "failed"
-            return ExtractionJobResult(di, ti, status, result, output)
+            return ExtractionJobResult(di, ti, status, result, output, table_fallbacks=tables)
 
         results = run_jobs(len(documents), len(tasks), limit, worker, prepare=prepare if sources else None)
         if sources:
             write_batch(root, sources, [{"document_index": r.document_index, "task_index": r.task_index,
-                                        "status": r.status, "error": r.error} for r in results])
+                                        "input": str(sources.paths[r.document_index]), "output_dir": str(r.output_dir),
+                                        "status": r.status, "error": r.error,
+                                        **({"table_fallbacks": r.table_fallbacks} if r.table_fallbacks else {})}
+                                       for r in results])
         return results
 
     return extract

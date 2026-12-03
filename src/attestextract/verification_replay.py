@@ -20,7 +20,7 @@ def _checked(path, expected):
     return value
 
 
-def revalidate_archived_relations(source, analysis, directory):
+def revalidate_archived_relations(source, analysis, directory, *, table_fallbacks=()):
     """Return an enriched in-memory copy; keep old reviews, bindings and files intact."""
     if (analysis.get("revision") not in {"bounded-source-verification-v9", "bounded-source-verification-v10"}
             or not directory.is_dir()):
@@ -35,7 +35,7 @@ def revalidate_archived_relations(source, analysis, directory):
     source_hash = sha256(source.encode("utf-8")).hexdigest()
     if source_hash != analysis["source"]["sha256"]:
         raise ValueError("Archived verification source differs from the supplied text.")
-    index = SourceIndex(source)
+    index = SourceIndex(source, table_fallbacks=table_fallbacks)
     observations = {row["observation_id"]: row for row in analysis["observations"]}
     registered = {row["object_id"]: row for row in analysis["objects"]}
     entries = {row["evidence_id"]: row for row in analysis["evidence"]}

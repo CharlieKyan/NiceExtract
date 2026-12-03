@@ -6,7 +6,7 @@ import re
 from .evidence import is_missing
 from .execution import digest
 from .structure import build_structure
-from .verification_sources import SourceIndex
+from .verification_sources import SourceIndex, eligible_region, outside_fallback_tables
 
 
 # A number is a retrieval cue, including a count. Years, figure labels and limits may
@@ -74,7 +74,7 @@ def discover_gaps(source: str, result: dict, analysis: dict) -> list[dict]:
         if diagnostics:
             gaps.append({"kind": "table_coverage", "table_id": table.table_id, "diagnostics": diagnostics,
                          "span": {"start": table.span.start, "end": table.span.end}})
-    for passage in SourceIndex(source).passages:
+    for passage in SourceIndex(source, table_fallbacks=result.get("table_fallbacks", ())).passages:
         # Ignore numeric HTML attributes; visible cell text retains its exact offsets.
         visible = re.sub(r"<[A-Za-z/][^<>]*>", lambda tag: " " * len(tag.group()), passage["text"])
         uncovered = []
@@ -91,7 +91,7 @@ def discover_gaps(source: str, result: dict, analysis: dict) -> list[dict]:
     return gaps
 
 
-def _windows(source, spans):
+def _windows(source, spans, table_fallbacks=()):
     intervals = []
     for span in spans:
         if _valid(source, span):
@@ -104,10 +104,11 @@ def _windows(source, spans):
             merged[-1] = (merged[-1][0], max(merged[-1][1], right))
         else:
             merged.append((left, right))
-    return [_slice(source, left, right) for left, right in merged]
+    return [_slice(source, left, right) for start, end in merged
+            for left, right in outside_fallback_tables(start, end, table_fallbacks)]
 
 
-def _relation_item(source, observation):
+def _relation_item(source, observation, table_fallbacks):
     if observation["fit"].get("status") == "contradicted" or observation.get("target_match") == "unsupported":
         return None
     axes = [name for name in ("direct", "target", "fit") if observation[name].get("status") == "unknown"]
@@ -116,12 +117,20 @@ def _relation_item(source, observation):
     anchors = _value_anchors(source, observation)
     if not anchors:
         return None
+    if table_fallbacks:
+        # A stale derived endpoint or value could also enter the packet in its prior decision.
+        proofs = [*anchors, *(e for key in ("direct", "target", "fit")
+                              for e in observation[key].get("evidence", []))]
+        if any(not eligible_region(e["start"], e["end"], len(source), table_fallbacks) for e in proofs):
+            return None
     endpoints = {}
     spans = list(anchors)
     for end in [observation["direct"], observation["target"], *observation.get("candidates", []),
                 *observation.get("related", [])]:
         if end.get("id") and end.get("label"):
             citations = [s for s in end.get("evidence", []) if _valid(source, s)]
+            if any(not eligible_region(s["start"], s["end"], len(source), table_fallbacks) for s in citations):
+                continue
             endpoints[end["id"]] = {"id": end["id"], "label": end["label"], "scope": end.get("scope"),
                                     "reason": end.get("reason"), "mentions": citations[:3]}
             spans.extend(citations[:3])
@@ -140,8 +149,9 @@ def _relation_item(source, observation):
 
 def review_packs(dataset, source):
     groups = defaultdict(list)
+    table_fallbacks = dataset.get("table_fallbacks", ())
     for observation in dataset["observations"]:
-        prepared = _relation_item(source, observation)
+        prepared = _relation_item(source, observation, table_fallbacks)
         if prepared:
             item, spans = prepared
             # Share calls across a source block and its competing endpoints; each
@@ -154,11 +164,15 @@ def review_packs(dataset, source):
         for index in range(0, len(group), 4):
             block = group[index:index + 4]
             yield {"kind": "existing_observation", "task": task, "items": [item for item, _ in block],
-                   "windows": _windows(source, [s for _, spans in block for s in spans])}
+                   "windows": _windows(source, [s for _, spans in block for s in spans],
+                                       table_fallbacks)}
     for gap in dataset["coverage_gaps"]:
         if gap.get("kind") != "possible_missing_observation":
             continue
         if not all(_valid(source, s) for s in gap["evidence"] + gap["uncovered"]):
             raise ValueError("Coverage evidence differs from the supplied source.")
+        if any(not eligible_region(s["start"], s["end"], len(source), table_fallbacks)
+               for s in gap["evidence"] + gap["uncovered"]):
+            continue
         yield {"kind": "missing_candidate", "task": task, "item_id": gap["gap_id"],
                "uncovered": gap["uncovered"], "windows": gap["evidence"]}

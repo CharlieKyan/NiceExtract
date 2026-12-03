@@ -108,6 +108,26 @@ def test_batch_preserves_valid_explicit_input_after_missing_file(tmp_path, capsy
     assert jobs[0]["error"] and [row["exit_code"] for row in jobs] == [1, 0]
 
 
+def test_python_path_batch_separates_reviewable_table_from_plain_success(tmp_path):
+    papers = tmp_path / "papers"
+    papers.mkdir()
+    (papers / "a.md").write_text("Synthetic reading.", encoding="utf-8")
+    (papers / "b.md").write_text("<table><tr><td>10</td><td>mass</td></tr>"
+                                 "<tr><td>11</td></tr></table>", encoding="utf-8")
+    out = tmp_path / "run"
+    jobs = extract(input_path=papers, task=TASK, backend=ReplayBackend([{"records": []}] * 2),
+                   output_dir=out, backend_identity="synthetic-grid-review", progress="quiet")
+    assert [item.status for item in jobs] == ["complete", "review_required"]
+    manifest = json.loads((out / "batch-inputs.json").read_bytes())
+    assert len(manifest["jobs"]) == 2
+    [attention] = manifest["needs_attention"]
+    assert attention["input"] == str(papers / "b.md")
+    assert attention["output_dir"] == str(jobs[1].output_dir)
+    [summary] = attention["table_fallbacks"]
+    assert summary["table_id"] == "table-0001" and summary["route"] == "text_review"
+    assert "candidates" not in summary
+
+
 def test_resume_from_a_batch_task_can_reuse_its_document_bundle(tmp_path, monkeypatch):
     prior_bundles = []
 

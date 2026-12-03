@@ -129,6 +129,40 @@ def decide(objects, bindings):
             "objects": objects, "relations": [], "bindings": bindings}
 
 
+def test_automatic_verification_of_good_prose_continues_after_failed_table_fallback(monkeypatch, tmp_path):
+    bad = "<table><tr><td>Damaged reading</td><td>93</td></tr><tr><td>?</td></tr></table>"
+    prose = "Sample A has mass 3 g."
+
+    def respond(body, payload):
+        if "source" in payload:
+            if "Damaged reading" in payload["source"]:
+                return envelope({"invalid": []})
+            return envelope({"records": [{"record_type": "mass", "values": {
+                "entity": "A", "value": "3", "unit": "g", "conditions": None},
+                "quotes": {"entity": prose, "value": prose, "unit": prose, "conditions": ""}}]})
+        assert "Damaged reading" not in body["messages"][-1]["content"]
+        [observation] = payload["observations"]
+        return envelope(decide(
+            [{"object_id": "sample", "name": "A", "kind": "sample", "scope": "this experiment",
+              "is_table_subject": True, "mentions": [quoted(payload, prose)]}],
+            [{"observation_id": observation["observation_id"], "subject_id": "sample",
+              "status": "supported", "evidence": [quoted(payload, prose)],
+              "reason": "Directly stated owner.", "target_match": "supported",
+              "property_name": "mass", "statistic": None}]))
+
+    sent = install_http(monkeypatch, tmp_path, respond)
+    result = run(bad + "\n\n" + prose, tmp_path / "run", max_analysis_calls=1,
+                 model_options={"structured_output": "json_object"}, format_retries=0)
+    assert len(sent) == 3
+    assert result.format_status == "partial_execution"
+    [failure] = result.chunk_failures
+    assert (failure["table_id"], failure["kind"], failure["code"]) == ("table-0001", "table_fallback", "invalid_response")
+    assert result.analysis["status"] == "complete" and result.analysis["source_format_status"] == "partial_execution"
+    assert result.analysis["budget"]["total_reserved"] == 3
+    [fact] = result.analysis["observations"]
+    assert fact["value"] == "3" and fact["binding_status"] == "supported"
+
+
 @pytest.mark.parametrize("direct_object", [False, True], ids=["schema-to-object", "direct-object"])
 def test_public_automatic_model_analysis_uses_successful_compatible_route_and_ledger(monkeypatch, tmp_path, direct_object):
     text = "Sample A has mass 3 g."

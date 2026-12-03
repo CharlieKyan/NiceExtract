@@ -120,12 +120,53 @@ def test_cli_isolates_one_bad_record_and_returns_partial_status(tmp_path, capsys
     assert len(calls) == 2 and (tmp_path / 'report.md').exists()
 
 
-def test_cli_failed_grid_check_is_explicit_and_offline(tmp_path, capsys):
+def test_cli_bad_grid_is_listed_offline_then_saved_for_review(tmp_path, capsys):
     broken = '<table><tr><td colspan="0">Broken</td></tr></table>'
-    args, registry, calls = setup_cli(tmp_path, source=broken)
-    assert cli.main([*args, '--check'], registry=registry) == 1
+    args, registry, calls = setup_cli(tmp_path, source=SOURCE + broken)
+    assert cli.main([*args, '--check'], registry=registry) == 0
     assert calls == [] and not (tmp_path / 'result.json').exists()
-    assert 'no valid cell grid' in capsys.readouterr().err
+    routing = json.loads(capsys.readouterr().out)['table_routing']
+    assert routing['table_chunks'] == ['table-0001']
+    [fallback] = routing['table_fallbacks']
+    assert fallback['table_id'] == 'table-0002' and fallback['route'] == 'text_review'
+    assert fallback['page'] is None and fallback['reason']
+    source = (tmp_path / 'paper.md').read_bytes().decode('utf-8')
+    assert broken == source[fallback['start']:fallback['end']]
+    assert cli.main([*args, '--log-dir', str(tmp_path / 'actual')], registry=registry) == 3
+    assert read(tmp_path / 'actual/manifest.json')['status'] == 'table_review_required'
+    report = (tmp_path / 'report.md').read_text(encoding='utf-8')
+    assert '表格转为文本复核' in report and 'table_fallbacks[].candidates' in report
+    assert read(tmp_path / 'result.json')['table_results'][0]['table_id'] == 'table-0001'
+
+
+def test_batch_manifest_lists_only_damaged_and_failed_jobs(tmp_path, capsys):
+    papers = tmp_path / 'papers'
+    papers.mkdir()
+    _, registry, calls = setup_cli(tmp_path / 'setup')
+    (papers / '01-good.txt').write_text('Sample P has mass 5 g.', encoding='utf-8')
+    (papers / '02-ragged.md').write_text(
+        '<table><tr><td>Sample P has mass 5 g.</td><td>unit</td></tr><tr><td>5</td></tr></table>',
+        encoding='utf-8')
+    (papers / '03-invalid.txt').write_bytes(b'\xff')
+    cmd = ['extract', '--input', str(papers), '--task', str(tmp_path / 'setup/task.json'),
+           '--base-url', 'https://synthetic.invalid/v1', '--model', 'synthetic-model',
+           '--adapter', 'synthetic', '--progress', 'quiet']
+    assert cli.main([*cmd, '--output-dir', str(tmp_path / 'check'), '--check'], registry=registry) == 1
+    assert not calls
+    plan = json.loads(capsys.readouterr().out)
+    assert [row['exit_code'] for row in plan['jobs']] == [0, 0, 1]
+    assert [row['input'] for row in plan['needs_attention']] == [str(papers / '02-ragged.md'), str(papers / '03-invalid.txt')]
+    assert cli.main([*cmd, '--output-dir', str(tmp_path / 'run')], registry=registry) == 1
+    manifest = read(tmp_path / 'run/batch-inputs.json')
+    assert [job['exit_code'] for job in manifest['jobs']] == [0, 3, 1]
+    ragged, failed = manifest['needs_attention']
+    assert ragged['input'] == str(papers / '02-ragged.md')
+    assert failed['input'] == str(papers / '03-invalid.txt')
+    [table] = ragged['table_fallbacks']
+    assert table['table_id'] == 'table-0001' and table['route'] == 'text_review'
+    assert 'candidates' not in table
+    result = read(tmp_path / 'run/document-0002/task-0001/result.json')
+    assert result['candidates'] == [] and result['table_fallbacks'][0]['candidates']
 
 
 def test_cli_resume_preview_reuses_both_protocols_without_calls(tmp_path, capsys):
