@@ -9,7 +9,8 @@ import re
 
 from .dataset_citation import _sentence_spans
 from .dataset_identity import literal_name
-from .dataset_resolution_table import valid_measurement_cell
+from .dataset_owner_reading import disputed_owner, owner_case
+from .dataset_resolution_table import incompatible_owner_axis, valid_measurement_cell
 from .dataset_subject_identity import _field_refs, _span
 from .dataset_supplement_packs import _value_anchors
 from .execution import digest
@@ -17,8 +18,8 @@ from .value_location import locate_value
 from .verification_sources import eligible_region
 
 
-PROTOCOL = "jev-evidence-questions-v2.1"
-DISPATCH_REVISION = "evidence-dispatch-v2"
+PROTOCOL = "jev-evidence-questions-v2.2"
+DISPATCH_REVISION = "evidence-dispatch-v3"
 AXES = ("direct_owner", "row_subject", "field_fit", "same_measurement", "shared_scope")
 _ASK = {
     "direct_owner": "Which individual directly bears this particular measured or reported value? A mentioned parent, comparator, or nearby name alone does not establish ownership.",
@@ -92,10 +93,11 @@ def _endpoints(source, obs, axis, refs, index, *, chosen=None):
     direct = chosen or obs.get("direct") or {}
     role = obs.get("target") or {}
     if axis == "direct_owner":
-        ends = [direct, *direct.get("name_candidates", []), *obs.get("candidates", [])]
+        ends = obs.get("_offered_owners", [direct, *direct.get("name_candidates", []), *obs.get("candidates", [])])
     else:
         ends = [role, *obs.get("filing_subjects", []), *obs.get("candidates", []), *obs.get("related", [])]
-        if objects.get(direct.get("id"), {}).get("is_table_subject"):
+        registered = objects.get(direct.get("id"), {})
+        if registered.get("is_table_subject") and registered.get("name") == direct.get("label"):
             ends.append(direct)
         # A cited document relation can bridge an observed ID and a separately defined row subject.
         for edge in edges.get(direct.get("id"), []):
@@ -111,6 +113,8 @@ def _endpoints(source, obs, axis, refs, index, *, chosen=None):
         name, key = end.get("label"), end.get("id")
         if (not isinstance(name, str) or not name.strip() or not isinstance(key, str)
                 or not key or key in incompatible):
+            continue
+        if axis == "row_subject" and obs.get("_excluded_row_axis") and key == direct.get("id"):
             continue
         evidence = _spans(source, [*end.get("evidence", []), *end.get("relation_evidence", []),
                                     *end.get("identity_evidence", [])])
@@ -164,6 +168,20 @@ def _packet(data, source, obs, axis, refs, anchors, options, *, other=None, depe
         guards.append("too_many_candidates")
     if not options:
         guards.append("no_supported_candidates")
+    direct = obs.get("direct") or {}
+    if (axis == "direct_owner" and options and direct.get("id") and direct.get("status") == "supported"
+            and not any(o.get("target_id") == direct["id"] for o in options.values())):
+        guards.append("missing_proposed_owner_evidence")
+    if axis == "direct_owner" and len(options) < 2 and any(
+            re.search(r"\b(?:former|latter|respectively)\b|前者|后者|分别", s["quote"], re.I) for s in refs):
+        guards.append("missing_reference_alternative")
+    if axis in {"direct_owner", "row_subject"}:
+        for option in options.values():
+            scope = option.get("scope")
+            if (scope and sum(o["label"] == option["label"] for o in options.values()) > 1
+                    and not any(str(scope) in s["quote"] for s in option["evidence"])):
+                guards.append("unwitnessed_scope")
+                break
     if any(measured and measured.get("source_kind") == "table" and not valid_measurement_cell(source, measured)
            for measured in (obs, other)):
         guards.append("incomplete_cell_path")
@@ -177,6 +195,13 @@ def _packet(data, source, obs, axis, refs, anchors, options, *, other=None, depe
         state["measured_object"] = {"id": chosen["id"], "name": chosen["label"], "scope": chosen["scope"],
                                     "references": [evidence_ids[s["start"], s["end"]] for s in chosen["evidence"]]}
     if axis in {"row_subject", "direct_owner"}:
+        # Neither the proposed owner nor the extractor's prose about conditions
+        # is independent source material for this ownership question.
+        state["reading"].pop("entity", None)
+        state["reading"].pop("conditions", None)
+        readings = _spans(source, [hit for a in anchors
+                          if (hit := locate_value(source, obs["value"], a["start"], a["end"]))])
+        state["value_locations"] = readings
         state["subject_candidates"] = {
             k: {"name": o["label"], "id": o["target_id"], "scope": o["scope"],
                 "references": [evidence_ids[s["start"], s["end"]] for s in o["evidence"]]}
@@ -216,12 +241,15 @@ def _competing_choices(options):
 
 def _individual_questions(data, source, obs, refs, anchors, index, axes, doubts):
     reason = obs.get("formal_reason")
-    if reason in {"value_evidence_missing", "composite_identity_incomplete", "conflicting_attribution", "collective_scope"}:
+    if reason in {"value_evidence_missing", "composite_identity_incomplete", "collective_scope"}:
         return
     direct = obs.get("direct") or {}
-    direct_settled = (reason in {"row_subject_unresolved", "relation_unresolved"} or
+    direct_settled = (obs.get("_explicit_owner") and direct.get("status") == "supported" or
+                      reason in {"row_subject_unresolved", "relation_unresolved"} or
                       reason != "direct_owner_unresolved" and direct.get("status") == "supported"
-                      and direct.get("basis") not in {None, "model_proposed"})
+                      and direct.get("basis") not in {None, "model_proposed", "extraction_assignment"})
+    if obs.get("direct_subject_status") == "conflicting_evidence":
+        direct_settled = False
     parent = None
     if axes.intersection({"direct_owner", "row_subject"}) and (not direct_settled or doubts["direct_owner"]):
         options = _endpoints(source, obs, "direct_owner", refs, index)
@@ -234,13 +262,19 @@ def _individual_questions(data, source, obs, refs, anchors, index, axes, doubts)
                 "question_id": parent["question_id"], "choice": None})
         elif parent:
             for key, option in parent["options"].items():
+                if (target.get("id") == direct.get("id") and target.get("label") == direct.get("label")
+                        and target.get("status") == "supported"
+                        and not doubts["row_subject"] and not obs.get("filing_target_missing")
+                        and (option["target_id"] == direct.get("id") or
+                             index[0].get(option["target_id"], {}).get("is_table_subject") is True)):
+                    continue
                 chosen = {"id": option["target_id"], "label": option["label"], "scope": option["scope"],
                           "evidence": option["evidence"]}
                 branch_refs = _spans(source, [*refs, *chosen["evidence"]])
                 branches = _endpoints(source, obs, "row_subject", refs, index, chosen=chosen)
                 yield _packet(data, source, obs, "row_subject", branch_refs, anchors, branches, chosen=chosen,
                               dependency={"question_id": parent["question_id"], "choice": key})
-        elif (target.get("status") != "supported" or reason in {"row_subject_unresolved", "relation_unresolved"}
+        elif (target.get("status") != "supported" or reason in {"row_subject_unresolved", "relation_unresolved", "conflicting_attribution", "row_subject_outside_task"}
               or doubts["row_subject"]):
             options = _endpoints(source, obs, "row_subject", refs, index)
             yield _packet(data, source, obs, "row_subject", refs, anchors, options)
@@ -267,7 +301,7 @@ def _pair_keys(obs, refs):
 def _dispatch_evidence(source, obs, refs, index):
     direct, target = (obs.get(k) or {} for k in ("direct", "target"))
     alternatives = {
-        "direct_owner": [direct, *direct.get("name_candidates", []), *obs.get("candidates", [])],
+        "direct_owner": obs["_offered_owners"],
         "row_subject": [target, *obs.get("filing_subjects", []), *obs.get("related", []), *obs.get("candidates", [])],
     }
     alternatives["row_subject"].extend({"id": edge["target_id"]} for edge in index[2].get(direct.get("id"), []))
@@ -280,6 +314,15 @@ def _dispatch_evidence(source, obs, refs, index):
         witnessed = label and any(re.search(literal_name(label), s["quote"]) for s in evidence)
         ungrounded = end.get("status") == "supported" and (not witnessed or end.get("basis") in {None, "model_proposed"})
         doubts[axis] = ungrounded or (len(distinct) > 1 and _competing_choices(_endpoints(source, obs, axis, refs, index)))
+    if obs["_explicit_owner"] and direct.get("status") == "supported":
+        doubts["direct_owner"] = False
+    elif obs["_referential_owner"]:
+        doubts["direct_owner"] = True
+    if (direct.get("id") and target.get("id") == direct["id"] and target.get("label") == direct.get("label")
+            and target.get("status") == "supported"
+            and not obs.get("filing_disagreement") and not obs.get("filing_target_missing")
+            and len({x.get("id") for x in obs.get("filing_subjects", [])}) <= 1):
+        doubts["row_subject"] = False
     # Printing a subject in a formal row does not witness the directly measured individual.
     identity = None
     if all(end.get("id") and end.get("status") == "supported" and end.get("basis") not in {None, "model_proposed"}
@@ -357,7 +400,15 @@ def prepare_questions(dataset, source, *, subject_label_field, context_fields=()
     sentences = list(_sentence_spans(source, data.get("table_fallbacks", [])))
     index = _index(data, sentences)
     starts = [s["start"] for s in sentences]
-    proofs = {oid: _evidence(source, obs, sentences, starts) for oid, obs in by_id.items()}
+    proofs = {}
+    for oid, original in list(by_id.items()):
+        explicit, offered, context = owner_case(source, original, index[0], sentences, starts, data.get("table_fallbacks", []))
+        by_id[oid] = {**original, "_explicit_owner": explicit, "_offered_owners": offered,
+                      "_excluded_row_axis": incompatible_owner_axis(original.get("table_context"), data.get("row_subject") or "",
+                                                                   [data["field_definitions"][subject_label_field]]),
+                      "_referential_owner": disputed_owner(original.get("direct") or {}, offered, context)}
+        refs, anchors = _evidence(source, original, sentences, starts)
+        proofs[oid] = _spans(source, [*refs, *context]), anchors
     @lru_cache(maxsize=None)
     def dispatch(oid):
         return _dispatch_evidence(source, by_id[oid], proofs[oid][0], index)

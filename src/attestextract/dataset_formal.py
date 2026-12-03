@@ -5,13 +5,15 @@ from copy import deepcopy
 from hashlib import sha256
 import re
 
-from .dataset import _has_value_source, validate_dataset_options
+from .dataset import validate_dataset_options
+from .dataset_alternate_reading import alternate_readings
 from .dataset_annotations import finalize_annotations, filing_evidence
 from .dataset_citation import _sentence_spans
 from .dataset_identity import literal_name
-from .dataset_resolution_table import valid_measurement_cell
+from .dataset_owner_reading import disputed_owner, owner_case
+from .dataset_resolution_table import incompatible_owner_axis, valid_measurement_cell
 from .dataset_statistics import set_statistic_columns
-from .dataset_subject_identity import _adjacent_antecedent, _field_refs, _span, _spans, _subject
+from .dataset_subject_identity import _adjacent_antecedent, _field_refs, _span, _spans, _subject, verified_value_occurrences
 from .evidence import is_missing
 from .execution import digest
 from .filing_evidence import filing_citation_problem
@@ -20,7 +22,7 @@ from .verification_sources import eligible_region
 
 
 _PAIR_AXES = {"same_measurement", "shared_scope"}
-_CHOICES = {"direct_owner": {"bind"}, "row_subject": {"bind"}, "field_fit": {"accept", "exclude"},
+_CHOICES = {"direct_owner": {"bind", "uncertain", "outside"}, "row_subject": {"bind", "uncertain", "outside"}, "field_fit": {"accept", "exclude"},
             "same_measurement": {"same", "separate"}, "shared_scope": {"shared", "not_shared"}}
 _PRIOR_KEYS = ("rows", "subject_label_field", "identity_fields", "row_identity_location",
                "annotation_columns", "statistic_columns")
@@ -55,7 +57,7 @@ def _overlap(left, right):
 
 
 def _selected(endpoints, decision, source):
-    if not decision:
+    if not decision or decision["choice"] != "bind":
         return None
     matches = [e for e in endpoints if e.get("id") == decision.get("target_id")
                and e.get("label") == decision.get("label") and e.get("label")
@@ -63,7 +65,7 @@ def _selected(endpoints, decision, source):
                and e.get("reason") not in {"name_overlap", "different", "different_from"}]
     for end in matches:
         proof = _spans(source, end.get("evidence", ()))
-        if _overlap(proof, decision["evidence"]):
+        if (end.get("scope") == decision.get("scope") and _overlap(proof, decision["evidence"])):
             return {**end, "status": "supported"}
     return None
 
@@ -98,7 +100,8 @@ def _owner_evidence(obs, direct, source, registry, local_context):
     return None
 
 
-def _disposition(obs, source, registry, review, human, context, identities, indexed_evidence, edges, local_context):
+def _disposition(obs, source, registry, review, human, context, identities, indexed_evidence, edges,
+                 local_context, row_subject, subject_definition):
     """Return a supported direct/target pair or an explicit reason the fact stays in detail."""
     if is_missing(obs.get("value")):
         return "excluded", "missing_value", None
@@ -108,15 +111,20 @@ def _disposition(obs, source, registry, review, human, context, identities, inde
         return "excluded", "withheld", None
     if obs.get("corroborates"):
         return "duplicate", "corroborating_mention", None
-    if obs.get("filing_disagreement") or obs.get("row_relation_conflict") or obs.get("direct_subject_status") == "conflicting_evidence":
+    direct_vote = review.get(("direct_owner", None))
+    row_vote = review.get(("row_subject", None))
+    disagreement = obs.get("filing_disagreement") or {}
+    direct_conflict = obs.get("direct_subject_status") == "conflicting_evidence"
+    row_conflict = (obs.get("row_relation_conflict") or disagreement and
+                    (not direct_conflict or any(k in disagreement for k in ("previous_target", "first_pass", "selected_target"))))
+    if (disagreement.get("field_applicability") or direct_conflict and not direct_vote
+            or row_conflict and not row_vote):
         return "pending", "conflicting_attribution", None
-    checked_values = [entry for entry in obs.get("source_evidence", []) if "value" in entry.get("fields", ())
-                      and _span(source, {**(entry.get("span") or {}), "quote": entry.get("quote")})]
     value_refs = _spans(source, _field_refs(obs, {"value"}))
     damaged = local_context[3]
     if any(not eligible_region(r["start"], r["end"], len(source), damaged) for r in value_refs):
         return "pending", "damaged_table_evidence", None
-    if not _has_value_source({**obs, "source_evidence": checked_values}, source) or obs.get("citation_status") == "unverified":
+    if obs.get("citation_status") == "unverified" or len(verified_value_occurrences(source, obs)) != 1:
         return "pending", "value_evidence_missing", None
     path = obs.get("table_context") or {}
     if obs.get("source_kind") == "table" and not valid_measurement_cell(source, obs):
@@ -134,21 +142,29 @@ def _disposition(obs, source, registry, review, human, context, identities, inde
             return "pending", "field_fit_unresolved", None
         jobs.append(field["job_id"])
     direct = obs.get("direct") or {}
-    offered = [direct, *direct.get("name_candidates", []), *obs.get("candidates", [])]
+    sentences, starts, _, damaged = local_context
+    explicit, offered, context_refs = owner_case(source, obs, registry, sentences, starts, damaged)
     owner = None
-    if direct.get("status") == "supported" and direct.get("basis") != "model_proposed":
+    if (not direct_vote and direct.get("status") == "supported" and
+            (explicit or direct.get("basis") not in {None, "model_proposed", "extraction_assignment"}
+             and obs.get("source_kind") != "table" and not disputed_owner(direct, offered, context_refs))):
         owner = _owner_evidence(obs, direct, source, registry, local_context)
     if not owner:
-        selected_owner = _selected(offered, review.get(("direct_owner", None)), source)
+        selected_owner = _selected(offered, direct_vote, source)
         if selected_owner is None:
             return "pending", "direct_owner_unresolved", None
         direct = selected_owner
         jobs.append(review["direct_owner", None]["job_id"])
         owner = _owner_evidence(obs, direct, source, registry, local_context)
+        if not owner and obs.get("source_kind") == "prose":
+            # A referent can be named in the adjacent antecedent, outside the
+            # extractor's entity quote. Require the reviewed original context.
+            named = [s for s in context_refs if _names([s], direct["label"]) and _overlap([s], direct_vote["evidence"])]
+            if named:
+                owner = _subject(source, direct, named, registry)
         if not owner:
             return "pending", "direct_owner_unresolved", None
     options = obs.get("filing_subjects", [obs.get("target") or {}])
-    row_vote = review.get(("row_subject", None))
     if row_vote and row_vote.get("requires_direct_id"):
         parent = review.get(("direct_owner", None))
         if (not parent or row_vote["requires_direct_id"] != direct["id"]
@@ -156,7 +172,7 @@ def _disposition(obs, source, registry, review, human, context, identities, inde
             row_vote = None
     selected = None
     if row_vote:
-        alternatives = [*options, *obs.get("candidates", []), *obs.get("related", []), obs.get("target") or {}]
+        alternatives = [*options, direct, *obs.get("candidates", []), *obs.get("related", []), obs.get("target") or {}]
         for edge in edges.get(direct.get("id"), []):
             parent = registry.get(edge.get("target_id"))
             refs = [indexed_evidence[k] for k in edge.get("evidence_ids", []) if k in indexed_evidence]
@@ -175,13 +191,20 @@ def _disposition(obs, source, registry, review, human, context, identities, inde
     if human and human["action"] == "identify":
         target = {"id": human["key"], "label": human["label"], "scope": human.get("scope"),
                   "status": "supported", "evidence": human["evidence"]}
-    elif selected and (len(options) != 1 or options[0].get("status") != "supported" or obs.get("filing_target_missing")
-                       or options[0].get("id") == selected["id"] != direct["id"] and
-                       not options[0].get("relation_evidence") and selected.get("relation_evidence")):
+    elif row_vote and not selected:
+        return "pending", "row_subject_unresolved", None
+    elif selected:
         target = selected
         jobs.append(row_vote["job_id"])
     elif len(options) == 1:
         target = options[0]
+        if direct_vote and direct["id"] != (obs.get("direct") or {}).get("id"):
+            if (target.get("id") == (obs.get("direct") or {}).get("id")
+                    and target.get("label") == (obs.get("direct") or {}).get("label")
+                    and registry.get(direct["id"], {}).get("is_table_subject") is True):
+                target = direct
+            else:
+                return "pending", "row_subject_unresolved", None
     else:
         target = None
     if not target or not target.get("id") or not target.get("label") or obs.get("filing_target_missing") and not selected:
@@ -197,9 +220,12 @@ def _disposition(obs, source, registry, review, human, context, identities, inde
     # into an individual result. A requested named group can retain its own statistic.
     if collective and not (obj.get("kind") in {"group", "series", "type"} and obj.get("is_table_subject")):
         return "group_only", "collective_scope", None
-    if obj.get("is_table_subject") is False:
+    if (obj.get("is_table_subject") is False and
+            not (target is selected and obj.get("semantic_status") == "model_proposed")):
         return "pending", "row_subject_outside_task", None
     same = direct.get("id") == target["id"] and direct.get("label") == target["label"]
+    if same and incompatible_owner_axis(path, row_subject, [subject_definition]):
+        return "pending", "row_subject_outside_task", None
     refs = _spans(source, filing_evidence(target, indexed_evidence))
     if human:
         placed = (["reviewed", target["id"]], target["label"], refs)
@@ -241,6 +267,9 @@ def _restore(dataset):
             data.pop(key, None)
         data.update(prior["dataset"])
         data["lineage"]["rows"] = prior["lineage_rows"]
+        added = set(projection.get("additional_readings", ()))
+        if added:
+            data["observations"] = [o for o in data["observations"] if o["observation_id"] not in added]
         for obs in data["observations"]:
             for key in ("formal_status", "formal_reason", "formal_subject", "formal_duplicate_of", "formal_route"):
                 obs.pop(key, None)
@@ -393,6 +422,10 @@ def project_formal_rows(dataset, source, *, subject_label_field, context_fields=
     identities = list(dict.fromkeys([subject_label_field, *data.get("identity_fields", [])]))
     validate_dataset_options(data["schema"], subject_label_field=subject_label_field, identity_fields=identities,
                              row_policy="formal", context_fields=context_fields)
+    damaged = data.get("table_fallbacks", ())
+    sentences = list(_sentence_spans(source, damaged))
+    additions = alternate_readings(source, data, identities, context_fields)
+    data["observations"].extend(additions)
     prior = {"dataset": {k: data[k] for k in _PRIOR_KEYS if k in data},
              "lineage_rows": data["lineage"]["rows"],
              "placement": {o["observation_id"]: [o["row_ids"], o["delivery"]] for o in data["observations"]}}
@@ -411,19 +444,18 @@ def project_formal_rows(dataset, source, *, subject_label_field, context_fields=
             edges[edge.get("source_id")].append(edge)
     subjects = {}
     occurrences = {}
-    from .jev_projection import _measurement
-    damaged = data.get("table_fallbacks", ())
-    sentences = list(_sentence_spans(source, damaged))
     names = {o["name"] for o in registry.values()} | {
         o["direct"]["label"] for o in by_id.values() if (o.get("direct") or {}).get("label")}
     local_context = (sentences, [s["start"] for s in sentences], names, damaged)
     for oid, obs in by_id.items():
         state, reason, subject = _disposition(obs, source, registry, reviews[oid], human.get(oid), context_fields,
-                                              identities, citations, edges, local_context)
+                                              identities, citations, edges, local_context, data.get("row_subject") or "",
+                                              data["field_definitions"][subject_label_field])
         obs.update(formal_status=state, formal_reason=reason, row_ids=[], delivery="detail")
         if subject:
-            key = _measurement(obs) if state == "included" else None
-            if key is not None:
+            if state == "included":
+                key = digest([obs["field"], obs["value"], obs.get("unit"), obs.get("conditions"), obs.get("purpose"),
+                              obs.get("statistic"), verified_value_occurrences(source, obs)])
                 occurrence = (subject["key"], key)
                 if occurrence in occurrences:
                     obs.update(formal_status="duplicate", formal_reason="same_source_occurrence",
@@ -515,4 +547,6 @@ def project_formal_rows(dataset, source, *, subject_label_field, context_fields=
                                  "subject_mentions": mentions,
                                  "counts": dict(Counter(o["formal_status"] for o in by_id.values())),
                                  "prior_projection": prior}
+    if additions:
+        data["formal_projection"]["additional_readings"] = [o["observation_id"] for o in additions]
     return data

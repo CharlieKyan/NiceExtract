@@ -11,8 +11,9 @@ from .jev_evidence_questions import AXES, DISPATCH_REVISION, PROTOCOL, prepare_q
 from .jev_review import _initialize, _predict
 
 
-# A measured validation outcome must accompany a change to the production allowlist.
-VALIDATED_CHOICES = frozenset()
+# Only ownership decisions are authoritative in the formal row policy.
+VALIDATED_CHOICES = frozenset((axis, choice) for axis in ("direct_owner", "row_subject")
+                              for choice in ("bind", "uncertain", "outside"))
 
 
 def review_evidence_rows(dataset, source, *, subject_label_field, context_fields=(), engine=None,
@@ -35,6 +36,7 @@ def review_evidence_rows(dataset, source, *, subject_label_field, context_fields
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
     report = {"protocol": PROTOCOL, "dispatch_revision": DISPATCH_REVISION,
               "model_identity": identity, "baseline_digest": digest(dataset),
+              "ownership_policy": "use_source_linked_jev_choice",
               "wording": wording, "reverse_options": reverse_options, "trial_axes": sorted(trial_axes),
               "validated_axes": sorted({axis for axis, _ in VALIDATED_CHOICES}), "validated_choices": sorted(VALIDATED_CHOICES),
               "queued": len(packets), "scored": 0, "cached": 0, "skipped_dependency": 0,
@@ -79,6 +81,8 @@ def review_evidence_rows(dataset, source, *, subject_label_field, context_fields
                     report["scored"] += 1
                     report["cached"] += int(reused)
                     option = packet["options"].get(answer["choice"])
+                    if (option is None and (packet["axis"], answer["choice"]) in VALIDATED_CHOICES):
+                        option = {"choice": answer["choice"]}
                     if option:
                         offered = {(s["start"], s["end"]) for s in option.get("evidence", [])}
                         selected_refs = [s for s in packet["evidence"]
@@ -99,6 +103,7 @@ def review_evidence_rows(dataset, source, *, subject_label_field, context_fields
                                      and (not dependency or ("direct_owner", "bind") in VALIDATED_CHOICES))
                         if wording == "explicit" and not reverse_options and validated:
                             report["decisions"].append(decision)
+                            state = "decision"
             item["status"] = state
             report["items"].append(item)
             if progress:

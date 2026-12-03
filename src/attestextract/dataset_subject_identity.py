@@ -4,10 +4,12 @@ from bisect import bisect_right
 from hashlib import sha256
 import re
 
-from .dataset_citation import _sentence_spans
+from .dataset_citation import _sentence_spans, occurrence_scope, point_condition, point_scope_status
 from .dataset_identity import literal_name
 from .execution import digest
+from .normalization import evidence_quote
 from .verification_sources import eligible_region
+from .value_location import locate_value
 
 
 def _span(source, ref):
@@ -33,8 +35,27 @@ def _field_refs(obs, fields):
     refs = []
     for entry in obs.get("source_evidence", []):
         if entry.get("span") and fields.intersection(entry.get("fields", [])):
-            refs.append({**entry["span"], "quote": entry.get("quote")})
+            refs.append({**entry["span"], "quote": evidence_quote(entry)})
     return refs
+
+
+def verified_value_occurrences(source, obs):
+    """Positions inside this observation's assigned value references, checked against its citation."""
+    cited = _spans(source, obs.get("citation_evidence", ()))
+    positions = set()
+    condition = point_condition(obs.get("conditions")) if obs.get("source_kind") == "prose" else None
+    for entry in obs.get("source_evidence", ()):
+        if ("value" not in entry.get("fields", ()) or len(entry.get("matches", ())) > 1
+                or len(entry.get("source_matches", ())) > 1):
+            continue
+        ref = _span(source, {**(entry.get("span") or {}), "quote": evidence_quote(entry)})
+        if not ref or point_scope_status(ref["quote"], condition, obs.get("unit")) is False:
+            continue
+        hit = locate_value(source, obs["value"], ref["start"], ref["end"])
+        if hit and occurrence_scope(source, hit, condition, obs.get("unit")) is not False and (not obs.get("citation_evidence") or any(
+                s["start"] <= hit["start"] and hit["end"] <= s["end"] for s in cited)):
+            positions.add((hit["start"], hit["end"]))
+    return sorted(positions)
 
 
 def _mention(label, spans):

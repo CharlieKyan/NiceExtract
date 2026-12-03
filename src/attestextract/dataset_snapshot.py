@@ -6,6 +6,7 @@ from hashlib import sha256
 from .analysis import _input_observations, _prepare_extraction_assignments
 from .analysis_export import _validate
 from .models import ExtractionResult
+from .normalization import evidence_quote
 from .value_location import locate_value
 
 
@@ -15,16 +16,12 @@ def reconcile_presentation_checks(source, item):
         return item
     resolved_fields = set()
     for ref in item["source_evidence"]:
-        matches = ref.get("source_matches", [])
-        if len(matches) != 1 or ref.get("location_status") != "normalized":
-            continue
         span = ref.get("span")
-        if not span or matches[0].get("span") != span:
+        if not span:
             continue
         start, end = span["start"], span["end"]
         original = source[start:end]
-        if (original != matches[0].get("source_quote") or original == ref["quote"] or
-                original.replace(r"\~", "~").replace(r"\%", "%") != ref["quote"]):
+        if original == ref["quote"] or original != evidence_quote(ref):
             continue
         for field in ref["fields"]:
             # Two citations for the same field may represent different assignments.

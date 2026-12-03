@@ -79,10 +79,14 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
         if policy.get("protocol") != "formal-v1":
             raise ValueError("Unsupported formal projection version.")
         options = {"subject_label_field": policy["subject_label_field"], "context_fields": policy["context_fields"]}
+        data = project_formal_rows(data, source, **options, decisions=policy["decisions"])
         report = review_evidence_rows(data, source, **options, engine=engine, ledger_path=ledger,
-                                      enabled_axes=trial_axes, progress=progress)
+                                      enabled_axes=trial_axes, axes={"direct_owner", "row_subject", *trial_axes},
+                                      progress=progress)
         if report["decisions"]:
-            final = project_formal_rows(data, source, **options, decisions=[*policy["decisions"], *report["decisions"]])
+            decisions = {(d["observation_id"], d["axis"], d.get("other_observation_id")): d
+                         for d in [*policy["decisions"], *report["decisions"]]}
+            final = project_formal_rows(data, source, **options, decisions=list(decisions.values()))
         else:
             final = data
         report.update(baseline_rows=len(data["rows"]), final_rows=len(final["rows"]))

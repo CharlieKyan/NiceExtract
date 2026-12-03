@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0.dev67
+
+- Formal rows reuse the verified location of a reading across Markdown range escapes and check qualified percentages at their printed measurement or header. A different experiment can supply a separate, source-linked reading.
+- Local ownership review can confirm or correct the first interpretation. The model receives the original passages and the precise value location. An unresolved choice keeps the reading in detail. [Formal table and review](docs/dataset-assembly.md#用本地决策模型复核正式主表)
+
 ## 0.1.0.dev66
 
 - Start an observation-first task with `columns` and an optional `row_definition`. Preview the subject column offline and reuse the saved interpretation when rebuilding the run.

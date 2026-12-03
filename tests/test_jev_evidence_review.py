@@ -227,8 +227,8 @@ def test_qualified_object_property_can_be_reviewed_even_when_already_displayed(q
 def test_empty_dispatch_receipt_records_selection_revision_separately_from_the_prompt():
     d = dataset()
     report = review_evidence_rows(d, TEXT, subject_label_field="station", observation_ids=[])
-    assert report["queued"] == 0 and report["dispatch_revision"] == "evidence-dispatch-v2"
-    assert report["protocol"] == "jev-evidence-questions-v2.1"
+    assert report["queued"] == 0 and report["dispatch_revision"] == "evidence-dispatch-v3"
+    assert report["protocol"] == "jev-evidence-questions-v2.2"
 
 
 def test_formal_cli_routes_to_new_protocol_and_keeps_trial_separate(tmp_path, monkeypatch):
@@ -250,8 +250,8 @@ def test_formal_cli_routes_to_new_protocol_and_keeps_trial_separate(tmp_path, mo
     assert cli.main(["review-dataset", "--input", str(md), "--dataset", str(initial), "--checkpoint", "synthetic",
                      "--output-dir", str(destination), "--jev-trial-axis", "field_fit"]) == 0
     result = json.loads((destination / "dataset.json").read_bytes())
-    assert result["jev_review"]["protocol"] == "jev-evidence-questions-v2.1"
-    assert result["jev_review"]["validated_axes"] == []
+    assert result["jev_review"]["protocol"] == "jev-evidence-questions-v2.2"
+    assert result["jev_review"]["validated_axes"] == ["direct_owner", "row_subject"]
     assert formal["rows"] == result["rows"] and not result["jev_review"]["decisions"]
 
 
