@@ -973,6 +973,8 @@ def extract(
     max_concurrency: int | None = None,
     prompt_description: str | None = None,
     field_list: dict[str, str] | None = None,
+    columns: list[str] | dict[str, str] | None = None,
+    row_definition: str | None = None,
     field_types: dict | None = None,
     examples: list[dict[str, Any]] | None = None,
     backend: ExtractionBackend | None = None,
@@ -1085,6 +1087,11 @@ def extract(
             raise ConfigurationError("Pass output_dir/progress or a caller-owned trace, not both.")
         if progress is not None and progress not in ("normal", "quiet", "verbose"):
             raise ConfigurationError("progress must be normal, quiet or verbose.")
+        task = resolve_task(task, prompt_description=prompt_description,
+                            field_list=field_list, examples=examples, field_types=field_types,
+                            columns=columns, row_definition=row_definition)
+        from .dataset_io import run_row_options
+        dataset_options = run_row_options(task, dataset_options, table_subject, prior)
         if input_path is not None:
             from .input_paths import default_path_output, load_source
             from .run_output import prepare_run_directory
@@ -1101,14 +1108,10 @@ def extract(
                     raise ConfigurationError("PDF conversion with a caller-owned trace requires a trace directory.")
             text = load_source(path, source_directory, prior=prior, executable=mineru_executable,
                                backend=pdf_backend, language=ocr_language, method=pdf_method)
-        task = resolve_task(task, prompt_description=prompt_description,
-                            field_list=field_list, examples=examples, field_types=field_types)
         from .field_planning import inherited_preparation, account_preparation, missing_types, prepare_types
         preparation_receipt = None
         if resume_from is not None:
             task, preparation_receipt = inherited_preparation(task, resume_from)
-        from .dataset_io import check_dataset_request
-        check_dataset_request(task, dataset_options)
         task = configure_observation_task(task, row_subject=table_subject, row_relation_evidence=row_relation_evidence,
                                           dataset_row_subject=(dataset_options or {}).get("row_subject"),
                                           observation_protocol=observation_protocol, resume_from=resume_from,
@@ -1175,6 +1178,9 @@ def extract(
             trace = RunTrace(directory / "diagnostics" if directory is not None else None,
                              secrets=[api_key] if api_key else [], on_event=console)
             owns_trace = True
+        if trace is not None and (dataset_options or {}).get("row_policy") == "formal":
+            trace.write_json("row-contract.json", {"protocol": "formal-v1", "options": dataset_options,
+                                                   "analysis_requested": table_subject is not None}, atomic=True)
         if backend is None:
             backend, options = _selected_backend(
                 model, env_file=env_file, api_key=api_key, api_key_env=api_key_env,

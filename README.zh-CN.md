@@ -1,5 +1,7 @@
 # AttestExtract
 
+dev66 可以从 `{"columns": ["设备名称", "温度", "压力"]}` 开始抽取。需要按不同实验分行时，可用 `row_definition` 补一句。先运行 `describe_rows(task)` 即可离线查看主体列。正式主表只含用户要的列，每个有值的格子都能回查读数和归属依据。暂时分不清属于哪台设备的温度仍可在明细里找到。[列清单、主表与本地复核用法](docs/dataset-assembly.md#按列清单生成正式主表)
+
 dev65 会单独处理网格损坏的表，继续抽取其余表格和正文。批次完成后查看 `batch-inputs.json` 的 `needs_attention`，可按文档、表号和页码找到需要复核的内容。[逐表兜底与批量复核](docs/pdf-input.md)
 
 用 `extract(input_path="papers/", task=task, backend=backend)` 或 `attestextract extract --input papers/ --task task.json` 抽取一个文件夹。PDF 使用可选的 MinerU 3.4.4 环境。默认只读当前层，显式开启递归可纳入子目录。[安装、运行和证据说明](docs/pdf-input.md)

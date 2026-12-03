@@ -4,6 +4,8 @@
 
 ## 历史运行
 
+以下旧布局适用于历史任务。在新版列清单任务中使用下文的正式主表。
+
 保留输入时的 UTF-8 原文和换行。将下列路径替换成自己的文件。命令只读取本地文件，新建一个输出目录。
 
 ```sh
@@ -29,7 +31,61 @@ dev48 更新了简单任务的抽取提示与表格补读策略。早期版本�
 
 可用字段约束包括 `allowed_units`、`allowed_purposes`、`allowed_statistics`、`required_conditions`。每项都是允许的字符串列表，按原值精确匹配。可从已有观测明细查看可用值。不同条件下的测量在组表时分别保留。
 
-## 新抽取
+## 按列清单生成正式主表
+
+下面是一份完整的合成任务。把它存为 `task.json` 即可用于一篇或一批文档。
+
+```json
+{
+  "columns": {
+    "设备名称": "报告中的设备名",
+    "温度": "设备所配探头的实测温度",
+    "材质": "作者报告的设备材质"
+  },
+  "row_definition": "按设备记录，不同探头或测试分行。"
+}
+```
+
+只提供列名时也可写成 `{"columns":["设备名称","温度","材质"]}`。框架先判断哪一列可表示主体。若设备和探头都有名称列，且行定义没有指明按谁记录，预检会列出候选。通过 `dataset_options={"subject_label_field":"设备名称"}` 或字段类型中的 `role="subject"` 指定即可。用 `context_fields` 声明只用于区分测试的列。任务要求抽取的测试条件本身可以是属性。主体列及辅助列独自出现时无法成行。
+
+```python
+from attestextract import describe_rows, extract
+
+task = {"columns": ["设备名称", "温度", "压力"]}
+print(describe_rows(task)["subject_label_field"])  # 设备名称
+# backend 是已配置的抽取后端。output_dir 使用一个新目录。
+result = extract(input_path="papers/", task=task, backend=backend, output_dir="runs")
+```
+
+普通 `extract` 自动组表。批次中的每篇文档复用该任务的行定义。单篇输出的 `diagnostics/row-contract.json` 保存实际选择。冻结后运行 `attestextract assemble-dataset --input source.md --run-dir run --output-dir rebuilt`，会按这份记录重建。对旧归档显式启用时，在 `--dataset-config` 选定的 JSON 文件里填入 `{"row_policy":"formal","subject_label_field":"设备名称","row_subject":"按设备记录"}`，其中列名必须与原任务一致。历史 `prompt_description` 加 `field_list` 任务沿用原布局，已有归档保留原件。
+
+| 要查什么 | 去哪里看 |
+| --- | --- |
+| 可以直接分析的行 | `main.csv` 按原列序输出。一个主体有一项文字、数值、范围或限值就可成行。抽取部分完成时文件名带 `.partial`。 |
+| 为什么两个相同的设备名分行 | `lineage.json` 的 `rows` 按 CSV 的行序保存测量对象、条件和单元格观测编号。同一行需要共同测量的依据。原文报告两次测试时可保留两行。 |
+| 一个格子为什么属于这台设备 | `rows[].cell_routes` 列出原文位置、引用的观测编号和采用的 JEV 作业编号。`main.annotated.csv` 在对应字段旁显示归属方式。 |
+| 未进主表的温度、名称或总体均值 | 在 `observations.csv` 按 `formal_status` 和 `formal_reason` 筛选。`pending` 保留待查依据，`group_only` 保留总体范围，`identity` 为身份记录，`duplicate` 可回查首次记录。`lineage.json` 的 `objects` 保存篇内登记的对象。即使只做首轮抽取，`dataset.json` 的 `formal_projection.subject_mentions` 也列出主体列中能够定位的原名及其出处。 |
+| 某项属性在三行重复出现了几次 | 查三个格子的观测编号。若都引用同一个编号，原始事实只计一次。 |
+
+### 用本地决策模型复核正式主表
+
+```sh
+attestextract review-dataset --input source.md --dataset run/dataset --checkpoint /path/to/Intern-Decision-4B --output-dir reviewed
+```
+
+程序逐条判断疑点。探头的读数属于谁、探头装在哪台设备、这个值能否回答“设备平均温度”，是三个独立判断。实际测量对象未定时，先查直接对象，选中后才问相应设备。另两类问题判断不同观测能否同行、某项属性能否跨行显示。程序给模型看原值、目标字段和必要原文，表格观测还带表头与值格位置。模型可选择其他对象或证据不足。证据缺失、竞争项过多或材料超出输入限制时，记录原因供复核。
+
+打开 `reviewed/dataset.json` 下的 `jev_review.items` 可逐题查看实发选项、出处、答案和概率。置信分数本身不能授权入表。只有通过验收的题型及答案方向才可自动采用。使用可重复的 `--jev-trial-axis field_fit` 等参数可在 `jev_review.trial_decisions` 中记录实验选择。历史布局的本地复核说明见后文。
+
+dev66 的五类答案目前都只作建议。在两类文献的局部原文核对中，实验表找回了一些属性，正式表仍漏掉大量已读到的事实。需要完整整理一篇论文时，同时检查 `observations.csv`。字段定义特别需要区分单个样品的值、总体均值、比值和产品选择性。模型可能在原文给出明确定义时仍选错字段。
+
+从源码包运行 `python scripts/formal_question_smoke.py --output synthetic.json` 可查看版本化题目和合成预期。在模型环境中加 `--checkpoint /path/to/Intern-Decision-4B`，会用实际权重各跑一次原顺序和反顺序，并在输出中保留逐项答案。退出码表示脚本执行状态，逐题的正误在 `matches` 字段中。
+
+### 设计依据
+
+原文位置与样品级字段出处分别借鉴了 LangExtract 和 PolyFT。表内方向、跨表编号与针对疑点的复查参考了 MatSKRAFT 和 MaTableGPT。验收按“主体、字段、值和必要范围”配对，每项参考事实最多匹配一次。[LangExtract](https://github.com/google/langextract) · [PolyFT](https://github.com/PolyFT/Polymer-Literature-Data-Extraction) · [MatSKRAFT](https://github.com/M3RG-IITD/MatSKRAFT) · [MaTableGPT](https://github.com/KIST-CSRC/MaTableGPT) · [Scientific Table Generation](https://github.com/bolucunecva/table_generation) · [TableTrace](https://github.com/tanaymihani/tabletrace)
+
+## 历史简单任务的新抽取
 
 对使用 `prompt_description` 和 `field_list` 的任务，有两种入口。
 
@@ -38,7 +94,7 @@ dev48 更新了简单任务的抽取提示与表格补读策略。早期版本�
 
 对没有保存归属分析的原始运行，可显式传入 CLI 的 `--raw-only`，或调用 `assemble_dataset(source, result_dict, analysis=None, **options)`。常规回放默认要求归属分析文件，以便识别错误路径或意外缺失的产物。
 
-## 确认值与待定值
+## 历史布局里的确认值与待定值
 
 主表末列「记录状态」支持筛选。「已确认」表示局部归属、目标身份和字段适配均有依据。有来源的待定观测也可进表。例如原文明确某一读数属于甲、乙设备中的一台，就只显示一个候选行；同名设备的厂区仍有歧义时，在状态列列明范围待定。原文只给出毛料的长度，任务明确排除毛料长度时，仅保留观测明细。若原文给出长度、但未说明是否属于任务所指的可用长度，可按字段口径待定展示。状态区分原文直接报告的属性和用户请求的属性。未找到任何有依据的候选目标时，在明细中保留原值和引文。
 

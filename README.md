@@ -1,5 +1,7 @@
 # AttestExtract
 
+Give dev66 a list such as `{"columns": ["device_name", "temperature", "pressure"]}`. You can add a sentence in `row_definition` when different readings of the same device need their own rows. Run `describe_rows(task)` to see which column will identify the subject before calling a model. The main CSV contains your columns. Each result links to the reading, its owner and the evidence for putting it on that row. Unassigned readings stay in the observation export. [Formal rows and local review](docs/dataset-assembly.md#按列清单生成正式主表)
+
 With dev65, PDF folder runs continue past a damaged table grid when its original text range is known. Open `batch-inputs.json` and read `needs_attention` to find affected documents and tables. Text readings from those tables are saved for review in the job's `result.json`. [PDF extraction and batch review](docs/pdf-input.md)
 
 Extract from a file or a folder with `extract(input_path="papers/", task=task, backend=backend)` or `attestextract extract --input papers/ --task task.json`. Set `recursive=True` or `--recursive` to include subfolders. For PDF parsing, install the PDF extra in a supported environment, or select an existing MinerU 3.4.4 installation with `--mineru-executable`. [PDF setup, source artifacts and limitations](docs/pdf-input.md)

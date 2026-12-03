@@ -20,8 +20,9 @@ from .automatic import ModelConnection
 from .dataset import assemble_dataset, query_dataset
 from .dataset_io import assemble_from_files, export_observations, save_dataset
 from .dataset_organization import organize_dataset
+from .row_task import describe_rows
 
-__version__ = "0.1.0.dev65"
+__version__ = "0.1.0.dev66"
 
 __all__ = [
     "__version__", "extract", "load_task", "ExtractionJobResult", "TaskSpec", "RecordSpec", "FieldSpec",
@@ -39,4 +40,5 @@ __all__ = [
     "ModelConnection",
     "TableExtractionResult",
     "assemble_dataset", "query_dataset", "assemble_from_files", "save_dataset", "export_observations", "organize_dataset",
+    "describe_rows",
 ]

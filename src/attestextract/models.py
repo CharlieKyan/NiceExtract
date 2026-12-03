@@ -210,6 +210,14 @@ class FieldTypePlan(ContractModel):
     kind: Literal["text", "numeric", "mixed", "unknown"]
     shapes: list[Literal["scalar", "range", "bound"]] = Field(default_factory=list)
     source: Literal["user", "model"] = "user"
+    role: Literal["subject", "attribute", "context"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_field(self, handler):
+        result = handler(self)
+        if self.role is None:
+            result.pop("role", None)
+        return result
 
     @model_validator(mode="after")
     def check_shapes(self):
@@ -242,7 +250,15 @@ class TaskInputMaterials(SimpleTaskInput):
     """Versioned inputs bound to a deterministically compiled task."""
 
     input_version: Literal["0.1"] = "0.1"
-    compiler_revision: Literal["simple-observation-v1"] = "simple-observation-v1"
+    compiler_revision: Literal["simple-observation-v1", "formal-rows-v1"] = "simple-observation-v1"
+    row_definition: str | None = Field(default=None, min_length=1, max_length=1000)
+
+    @model_serializer(mode="wrap")
+    def _serialize_materials(self, handler):
+        result = self._serialize_inputs(handler)
+        if self.row_definition is None:
+            result.pop("row_definition", None)
+        return result
 
 
 class TaskSpec(ContractModel):

@@ -314,6 +314,20 @@ def parallel_inputs(extract_one):
         if any(options.get(key) is not None for key in
                ("trace", "resume_from", "recover_format_from", "analysis_resume_from")):
             raise ConfigurationError("Supply an individual document and task for a prior checkpoint or an owned trace.")
+        from .dataset_io import run_row_options
+        from .errors import TaskValidationError
+        from .task_input import resolve_task
+        task_inputs = {key: options.pop(key) for key in (
+            "columns", "row_definition", "field_list", "prompt_description", "examples", "field_types") if key in options}
+        row_options = options.pop("dataset_options", None)
+        contracts = []
+        for raw_task in tasks:
+            try:
+                compiled = resolve_task(raw_task, **task_inputs)
+                contract = run_row_options(compiled, row_options, options.get("table_subject"))
+                contracts.append((compiled, contract, None))
+            except (ConfigurationError, TaskValidationError, ValueError) as exc:
+                contracts.append((None, None, str(exc)))
         root = options.pop("output_dir", None)
         if sources and root is None:
             root = default_path_output(input_path)
@@ -333,6 +347,9 @@ def parallel_inputs(extract_one):
             from .structure import build_structure
 
             output = job_directory(root, di, ti) if root is not None else None
+            compiled, contract, error = contracts[ti]
+            if error:
+                return ExtractionJobResult(di, ti, "failed", None, output, error)
             if source is not None:
                 try:
                     document = source.result()
@@ -343,7 +360,7 @@ def parallel_inputs(extract_one):
             else:
                 document = documents[di]
             try:
-                result = extract_one(document, tasks[ti], output_dir=output, **options)
+                result = extract_one(document, compiled, output_dir=output, dataset_options=contract, **options)
             except Exception as exc:
                 # Arbitrary backend exception messages can contain raw headers and credentials.
                 error = type(exc).__name__
@@ -370,7 +387,8 @@ def parallel_inputs(extract_one):
                 status = "failed"
             return ExtractionJobResult(di, ti, status, result, output, table_fallbacks=tables)
 
-        results = run_jobs(len(documents), len(tasks), limit, worker, prepare=prepare if sources else None)
+        prepare_sources = sources and any(error is None for _, _, error in contracts)
+        results = run_jobs(len(documents), len(tasks), limit, worker, prepare=prepare if prepare_sources else None)
         if sources:
             write_batch(root, sources, [{"document_index": r.document_index, "task_index": r.task_index,
                                         "input": str(sources.paths[r.document_index]), "output_dir": str(r.output_dir),

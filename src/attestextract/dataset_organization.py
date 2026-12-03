@@ -14,7 +14,13 @@ _COMPUTED_CELLS = {"statistics", "cell_annotations", "subject_annotations"}
 
 def unorganized_dataset(dataset):
     """Recover the pre-organization evidence view for independent adjudication."""
-    result = deepcopy(dataset)
+    if "formal_projection" in dataset:
+        from .dataset_formal import pre_formal_dataset
+        result = pre_formal_dataset(dataset)
+        if "subject_organization" not in result:
+            return result
+    else:
+        result = deepcopy(dataset)
     ledger = result.pop("subject_organization")
     prior = ledger["prior_projection"]
     result["rows"] = prior["rows"]
@@ -35,6 +41,12 @@ def unorganized_dataset(dataset):
 
 def organize_dataset(dataset, source, *, decisions=None, fixed_fields=None):
     """Return a separate, schema-only subject view of a single source-linked dataset."""
+    if "formal_projection" in dataset:
+        from .dataset_formal import pre_formal_dataset, project_formal_rows
+        contract = dataset["formal_projection"]
+        organized = organize_dataset(pre_formal_dataset(dataset), source, decisions=decisions, fixed_fields=fixed_fields)
+        return project_formal_rows(organized, source, subject_label_field=contract["subject_label_field"],
+                                   context_fields=contract["context_fields"], decisions=contract["decisions"])
     previous = dataset.get("subject_organization", {})
     if decisions is None:
         decisions = previous.get("decisions", [])

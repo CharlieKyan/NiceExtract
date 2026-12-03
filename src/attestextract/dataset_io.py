@@ -17,6 +17,8 @@ _USE_LABELS = {"model_input": "模型设定值", "process_setting": "工艺设�
                "derived_setting": "计算设定值", "measured": "实测值",
                "classification_threshold": "分类阈值", "sensitivity_input_range": "敏感性分析范围",
                "boundary_condition": "边界条件"}
+_FORMAL_ROUTES = {"direct_source": "原文直接对应", "source_link": "通过原文关系连接",
+                  "jev_decision": "经 JEV 判读"}
 
 
 def _read_json_object(path: Path) -> dict:
@@ -31,7 +33,8 @@ def _read_json_object(path: Path) -> dict:
 
 
 def _check_keys(options) -> None:
-    keys = {"identity_fields", "subject_label_field", "row_subject", "field_policies", "organize_subjects", "fixed_fields"}
+    keys = {"identity_fields", "subject_label_field", "row_subject", "field_policies", "organize_subjects",
+            "fixed_fields", "row_policy", "context_fields"}
     if not isinstance(options, dict) or options.keys() - keys:
         raise ConfigurationError("Unknown dataset option; allowed fields are " + ", ".join(sorted(keys)) + ".")
 
@@ -52,6 +55,38 @@ def check_dataset_request(task, options) -> None:
     validate_dataset_options(list(task.input_materials.field_list), **options)
 
 
+def _read_row_contract(path):
+    receipt = _read_json_object(path)
+    options = receipt.get("options")
+    if (receipt.get("protocol") != "formal-v1" or type(receipt.get("analysis_requested")) is not bool
+            or not isinstance(options, dict) or options.get("row_policy") != "formal"
+            or not isinstance(options.get("subject_label_field"), str) or not options["subject_label_field"].strip()):
+        raise ConfigurationError("Invalid or unsupported row-contract.json. Select the original run directory.")
+    _check_keys(options)
+    return receipt
+
+
+def run_row_options(task, options, table_subject, prior=None):
+    """Reuse exactly the row interpretation that belonged to a resumed extraction."""
+    from .row_task import resolve_row_options
+
+    saved = None
+    if prior is not None:
+        from .execution import _checkpoint_path
+        path = _checkpoint_path(prior).parent.parent / "row-contract.json"
+        if path.is_file():
+            saved = _read_row_contract(path)["options"]
+    if saved is not None:
+        if options is not None and not isinstance(options, dict):
+            raise ConfigurationError("dataset_options must be an object.")
+        options = {**saved, **(options or {})}
+    resolved = resolve_row_options(task, options, table_subject=table_subject)
+    check_dataset_request(task, resolved)
+    if saved is not None and json.loads(json.dumps(resolved)) != saved:
+        raise ConfigurationError("Resume requires the original row contract. Use offline reassembly to change it.")
+    return resolved
+
+
 def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_dir=None,
                         result_path=None, analysis_path=None, raw_only: bool = False, **options) -> dict:
     """Rebuild a dataset from one source and its frozen run without loading credentials."""
@@ -65,12 +100,18 @@ def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_
         raise ValueError("raw_only must be a boolean and cannot select an analysis_path when enabled.")
     analysis = None
     archived = Path(analysis_path) if analysis_path is not None else run_dir / "analysis" / "analysis.json"
+    contract = None
+    contract_path = run_dir / "diagnostics" / "row-contract.json"
+    if result_path is None and contract_path.is_file():
+        contract = _read_row_contract(contract_path)
+        options = {**contract["options"], **options}
     failures = result.get("chunk_failures", [])
     # A failed review-only reread can coexist with completed verification of the
     # ordinary evidence. Raw-only runs may have no saved verification at all.
     fallback_only = (failures and result.get("format_status") == "partial_execution"
                      and all(f.get("kind") == "table_fallback" for f in failures) and archived.is_file())
-    if not raw_only and (analysis_path is not None or not result.get("prose_gaps") and (not failures or fallback_only)):
+    expect_analysis = contract is None or contract["analysis_requested"] or archived.is_file()
+    if not raw_only and (analysis_path is not None or expect_analysis and not result.get("prose_gaps") and (not failures or fallback_only)):
         analysis = _read_json_object(archived)
         if analysis_path is None and result_path is None:
             from .verification_replay import revalidate_archived_relations
@@ -123,6 +164,8 @@ def export_observations(dataset: dict, destination: str | Path, subject=None, **
     columns = ("observation_id", "direct_subject", "direct_scope", "target_subject", "target_scope",
                "target_candidates", "reviewed_target", "field", "value", "unit", "statement_basis",
                "citation_status", "citation_reason", "measurement_use", "purpose", "conditions", "statistic", "delivery")
+    if dataset.get("formal_projection"):
+        columns += ("formal_status", "formal_reason", "formal_route")
     if dataset.get("field_types") or any("field_type_status" in o for o in dataset["observations"]):
         columns += TYPED_READING_COLUMNS
     if filters.get("include_descendants") or filters.get("self_only") or (subject is not None
@@ -147,6 +190,9 @@ def export_observations(dataset: dict, destination: str | Path, subject=None, **
                     scope = option.get("scope") or option.get("id")
                     candidates.append(f'{option["label"]}（{scope}）' if scope else option["label"])
         row = {key: obs.get(key) for key in columns}
+        if obs.get("formal_subject") and obs.get("row_ids"):
+            target = obs["formal_subject"]
+            direct = {"label": target["direct_label"], "scope": target.get("direct_scope")}
         row.update(direct_subject=direct.get("label") or obs.get("entity"), direct_scope=direct.get("scope"),
                    target_subject=target.get("label"), target_scope=target.get("scope"),
                    target_candidates="｜".join(candidates), reviewed_target=obs.get("reviewed_filing_subject", {}).get("label"),
@@ -212,6 +258,9 @@ def _main_rows(data, status_column):
         statistics = lineage.get("statistics", {})
         for field, receipts in lineage.get("cell_annotations", {}).items():
             labels = data["annotation_columns"][field]
+            if labels.get("route"):
+                route = lineage.get("cell_routes", {}).get(field, {}).get("route")
+                context[labels["route"]] = _FORMAL_ROUTES.get(route, route)
             context[labels["statement_basis"]] = display_annotations(receipts, "statement_basis", "unknown")
             context[labels["citation_status"]] = display_annotations(receipts, "citation_status", "unverified")
             if field in data["schema"]:
@@ -251,7 +300,7 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
                 columns.append(field)
                 columns.extend(data.get("annotation_columns", {}).get(field, {}).values())
             columns.extend([*data.get("context_columns", {}).values(), status_column])
-            if data.get("subject_organization"):
+            if data.get("subject_organization") or data.get("formal_projection"):
                 from .dataset_subject_rows import schema_rows
                 _csv_file(stage / (main + ".csv"), data["schema"], schema_rows(data))
                 _csv_file(stage / (main + ".annotated.csv"), columns, _main_rows(data, status_column))
@@ -267,6 +316,9 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
             detail = dict(observation)
             detail["direct_subject"] = (observation.get("direct") or {}).get("label") or observation.get("entity")
             detail["target_subject"] = (observation.get("target") or {}).get("label")
+            if observation.get("row_ids") and observation.get("formal_subject"):
+                detail["target_subject"] = observation["formal_subject"]["label"]
+                detail["direct_subject"] = observation["formal_subject"]["direct_label"]
             details.append(detail)
             for key in detail:
                 if key not in columns:

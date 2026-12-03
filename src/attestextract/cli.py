@@ -101,6 +101,9 @@ def _parser() -> argparse.ArgumentParser:
     jev.add_argument("--output-dir", required=True, type=Path, help="Fresh final dataset directory outside the baseline")
     jev.add_argument("--ledger", type=Path, help="Reusable local .sqlite ledger; defaults to a sibling of the output")
     jev.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    jev.add_argument("--jev-trial-axis", action="append", default=[],
+                     choices=("direct_owner", "row_subject", "field_fit", "same_measurement", "shared_scope"),
+                     help="Include this axis in the experimental decisions report of a formal dataset")
 
     review = commands.add_parser("export-review", help="Export compact expert review rows from an existing result; no model calls")
     review.add_argument("--input", type=Path, required=True, help="Saved result.json or its run directory")
@@ -536,6 +539,8 @@ def _prepare_task(args, registry):
     task = load_task(args.task)
     if not task.input_materials:
         raise ConfigurationError("prepare-task requires a field_list task.")
+    from .dataset_io import run_row_options
+    row_options = run_row_options(task, None, None)
     missing = missing_types(task)
     backend = config = None
     key = None
@@ -557,6 +562,8 @@ def _prepare_task(args, registry):
     (args.output_dir / "task.json").write_text(prepared.model_dump_json(indent=2), encoding="utf-8")
     receipt = {"calls_reserved": int(bool(missing)), "model_id": args.model_id if missing else None,
                "user_fields": list(task.input_materials.field_types), "model_fields": missing}
+    if row_options is not None:
+        receipt["row_contract"] = row_options
     (args.output_dir / "preparation.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
     trace.finish(receipt)
     print(f"Prepared {args.output_dir / 'task.json'}; model calls reserved: {receipt['calls_reserved']}")
@@ -595,6 +602,16 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
     root = prepare_run_directory(directory) if directory is not None else None
     if root is not None:
         write_batch(root, sources, [])
+    from .dataset_io import load_dataset_options, run_row_options
+    shared_options = load_dataset_options(args.dataset_config) if args.dataset_config else None
+    task_inputs = {}
+    for task_path in tasks:
+        try:
+            compiled = load_task(task_path)
+            contract = run_row_options(compiled, shared_options, args.table_subject)
+            task_inputs[task_path] = (compiled, contract, None)
+        except (AttestExtractError, OSError, ValueError) as exc:
+            task_inputs[task_path] = (None, None, str(exc))
     key_lock = threading.Lock()
     entered_key = None
 
@@ -613,6 +630,9 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
     def run_one(di, ti, source=None):
         item = argparse.Namespace(**vars(args))
         item.input, item.task = inputs[di], tasks[ti]
+        item.compiled_task, item.row_options, error = task_inputs[item.task]
+        if error:
+            return {"input": str(item.input), "task": str(item.task), "exit_code": 1, "output_dir": None, "error": error}
         item.max_concurrency = limit
         if root is not None:
             item.output_dir = job_directory(root, di, ti)
@@ -652,7 +672,8 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
             }.get(code, "Job failed; see the saved diagnostics.")
         return row
 
-    results = run_jobs(len(inputs), len(tasks), limit, run_one, prepare=prepare if has_pdf else None)
+    prepare_pdf = has_pdf and any(error is None for _, _, error in task_inputs.values())
+    results = run_jobs(len(inputs), len(tasks), limit, run_one, prepare=prepare if prepare_pdf else None)
     if root is not None:
         write_batch(root, sources, [{k: v for k, v in row.items() if k != "plan"} for row in results])
     attention = needs_attention(results)
@@ -695,7 +716,7 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
             with run_scope(args.max_concurrency):
                 return _run_command(args, registry)
         return _run_command(args, registry)
-    except (ConfigurationError, OSError) as exc:
+    except (ConfigurationError, OSError, ValueError) as exc:
         print(f"attestextract: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -760,7 +781,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             try:
                 output, report = review_dataset(args.input, args.dataset, args.output_dir,
                                                 LocalJev(checkpoint, device=args.device),
-                                                ledger_path=args.ledger, progress=notify)
+                                                ledger_path=args.ledger, progress=notify, trial_axes=args.jev_trial_axis)
             except (sqlite3.Error, RuntimeError) as exc:
                 raise ConfigurationError(f"Local Jev review stopped; completed ledger entries can be reused: {exc}") from exc
             print(f"Wrote {output} | rows {report['baseline_rows']} -> {report['final_rows']} | scored {report['scored']}/{report['queued']} | "
@@ -844,14 +865,17 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
         trace = RunTrace(args.log_dir, secrets=[api_key] if api_key else [], on_event=progress)
         trace.event("configuration", "started")
         trace.event("configuration", "task_validation_started")
-        task = load_task(args.task)
+        task = getattr(args, "compiled_task", None) or load_task(args.task)
         from .field_planning import inherited_preparation, account_preparation, missing_types
         preparation_receipt = None
         if args.resume:
             task, preparation_receipt = inherited_preparation(task, args.resume)
-        from .dataset_io import load_dataset_options, check_dataset_request
-        dataset_options = load_dataset_options(args.dataset_config) if args.dataset_config else None
-        check_dataset_request(task, dataset_options)
+        from .dataset_io import load_dataset_options, run_row_options
+        if hasattr(args, "row_options"):
+            dataset_options = args.row_options
+        else:
+            dataset_options = load_dataset_options(args.dataset_config) if args.dataset_config else None
+            dataset_options = run_row_options(task, dataset_options, args.table_subject, prior)
         environment = load_env_file(args.env_file) if args.env_file else os.environ
         overrides = {name: getattr(args, name) for name in (
             "adapter", "base_url", "model", "api_key_env", "timeout", "read_timeout", "tls_mode", "max_attempts",
@@ -1105,6 +1129,9 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             if args.table_subject is not None or dataset_options is not None:
                 plan["dataset"] = {"output": str(args.output.resolve().parent / "dataset"),
                                    "additional_model_calls": 0}
+                if dataset_options and dataset_options.get("row_policy") == "formal":
+                    plan["dataset"]["row_contract"] = {k: dataset_options[k] for k in (
+                        "subject_label_field", "row_subject", "context_fields", "row_policy")}
             plan["max_concurrency"] = args.max_concurrency or 1
             trace.checked(plan)
             if plans is None:

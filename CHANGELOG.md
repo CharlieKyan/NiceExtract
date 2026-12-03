@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0.dev66
+
+- Start an observation-first task with `columns` and an optional `row_definition`. Preview the subject column offline and reuse the saved interpretation when rebuilding the run.
+- Formal rows require a source-backed subject and at least one requested attribute. The observation export records the fate of every reading. Cell lineage distinguishes the measured object, the requested subject, and the evidence connecting them.
+- Local Intern-Decision-4B review uses separate questions for ownership, the requested subject, field meaning, measurement grouping and shared properties. Receipts preserve evidence, option order and probabilities. Experimental choices are available for comparison. [Usage and evidence](docs/dataset-assembly.md#按列清单生成正式主表)
+
 ## 0.1.0.dev65
 
 - In automatic table mode, a bounded table with an invalid cell grid is read as text for review. Other tables retain their original IDs and cell evidence. The batch manifest lists jobs requiring attention with table locations when available. [Batch review and PDF input](docs/pdf-input.md)

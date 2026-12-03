@@ -14,6 +14,22 @@ def _matches(endpoint, subject, match):
     return any(subject in name for name in names)
 
 
+def filed_endpoints(obs):
+    """Use the endpoints actually displayed by this view when looking up a published reading."""
+    subject = obs.get("formal_subject") if obs.get("row_ids") else None
+    if not subject:
+        return obs
+    direct = obs["direct"]
+    if (direct.get("id"), direct.get("label")) != (subject["direct_id"], subject["direct_label"]):
+        direct = {"id": subject["direct_id"], "label": subject["direct_label"], "scope": subject.get("direct_scope")}
+    direct = {**direct, "status": "supported", "evidence": subject["evidence"]}
+    target = next((e for e in obs.get("filing_subjects", [obs["target"]])
+                   if (e.get("id"), e.get("label")) == (subject["id"], subject["label"])), {})
+    target = {**target, "id": subject["id"], "label": subject["label"], "status": "supported",
+              "scope": subject.get("scope"), "relation_evidence": subject["evidence"]}
+    return {**obs, "direct": direct, "target": target, "filing_subjects": [target]}
+
+
 class SubjectHierarchy:
     def __init__(self, dataset, subject, match):
         self.subject, self.match = subject, match
@@ -49,6 +65,7 @@ class SubjectHierarchy:
                 if child and parent:
                     connect(child, parent, edge["predicate"], proof)
         for obs in dataset["observations"]:
+            obs = filed_endpoints(obs)
             direct = obs["direct"]
             register(direct, filing_evidence(direct, citations))
             choices = obs.get("filing_subjects", [])
@@ -62,7 +79,7 @@ class SubjectHierarchy:
             proof = filing_evidence({"relation_evidence": target.get("relation_evidence", [])}, citations)
             if target.get("target_contains_direct") is True and proof:
                 register(direct, proof)
-                connect(direct, target, target["explanation"], proof)
+                connect(direct, target, target.get("explanation") or target.get("reason"), proof)
 
         # Two distinct registry objects can overlap in the original. Such an
         # overlap cannot justify joining their local mentions through this index.
@@ -85,6 +102,7 @@ class SubjectHierarchy:
             queue.extend((child, [*path, step]) for child, step in parents[key] if child not in self.paths)
 
     def classify(self, obs):
+        obs = filed_endpoints(obs)
         direct = obs["direct"]
         if _matches(direct, self.subject, self.match):
             if direct.get("reason") == "value_owner_conflict":

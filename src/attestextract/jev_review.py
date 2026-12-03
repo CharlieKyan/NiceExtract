@@ -52,7 +52,7 @@ def _predict(db, job, engine, request):
     return {"choice": choice, "confidence": confidence, "response": answer, "job_id": job}, entry is not None
 
 
-def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path=None, progress=None):
+def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path=None, progress=None, trial_axes=()):
     """Run the complete pending observation queue. Reuse scored packets on restart."""
     source_path, dataset_path = Path(source_path).resolve(), Path(dataset_path).resolve()
     if dataset_path.is_dir():
@@ -72,6 +72,26 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
         raise ValueError("Expected a version 2 dataset and its byte-identical UTF-8 source.")
     if "jev_review" in data:
         raise ValueError("Use the original dataset for Jev review or resume.")
+    if "formal_projection" in data:
+        from .dataset_formal import project_formal_rows
+        from .jev_evidence_review import review_evidence_rows
+        policy = data["formal_projection"]
+        if policy.get("protocol") != "formal-v1":
+            raise ValueError("Unsupported formal projection version.")
+        options = {"subject_label_field": policy["subject_label_field"], "context_fields": policy["context_fields"]}
+        report = review_evidence_rows(data, source, **options, engine=engine, ledger_path=ledger,
+                                      enabled_axes=trial_axes, progress=progress)
+        if report["decisions"]:
+            final = project_formal_rows(data, source, **options, decisions=[*policy["decisions"], *report["decisions"]])
+        else:
+            final = data
+        report.update(baseline_rows=len(data["rows"]), final_rows=len(final["rows"]))
+        final["jev_review"] = report
+        destination = target.with_name(target.name + ".partial-" + uuid4().hex[:8]) if report["errors"] else target
+        save_dataset(final, destination)
+        return destination, report
+    if trial_axes:
+        raise ValueError("Trial evidence axes require a formal projection.")
     baseline_digest = digest(data)
     baseline_rows = len(data["rows"])
     layout = data.get("subject_organization")
