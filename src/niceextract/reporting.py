@@ -91,6 +91,12 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
         "字段状态：reported＝已报告；not_reported＝未报告；not_applicable＝任务声明不适用；required_missing＝必要信息缺失。", "",
         "关联检查仅覆盖任务配置的相同比较值，尚未实现完整的不同值矛盾检测；没有关联不表示没有冲突。", "",
     ]
+    if result.chunk_failures:
+        missing = ["## 抽取未完成", "", "以下任务未取得可用结果，位置使用原文字符偏移。", ""]
+        for failure in result.chunk_failures:
+            spans = ", ".join(f"[{s['start']}, {s['end']})" for s in failure["body_segments"])
+            missing.append(f"- {cell(failure['chunk_id'])}　{spans}　{cell(failure['code'])}")
+        lines[2:2] = [*missing, ""]
     if result.table_results:
         rereads = sum(table.chunk_id.endswith(".coverage") for table in result.table_results)
         windows = sum(table.chunk_id != table.table_id for table in result.table_results) - rereads

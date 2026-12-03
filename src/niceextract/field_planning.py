@@ -4,6 +4,7 @@ import json
 
 from .errors import BackendError, ConfigurationError, TaskValidationError
 from .json_validation import load_json
+from .parallel_runtime import generate
 from .models import ExtractionRequest, FieldTypePlan, GenerationOptions
 
 
@@ -62,7 +63,7 @@ def _generate_plan(backend, request, receipt, trace, limit):
             trace.event("field_preparation", "started", calls_reserved=call, field_count=len(receipt["fields_requested"]))
             trace.write_json(f"requests/{stem}.request.json", {"messages": req.messages})
         try:
-            response = (route.backend if route else backend).generate(req)
+            response = generate(route.backend if route else backend, req)
         except BackendError as exc:
             attempt.update(status="failed", code=exc.code)
             receipt["status"] = "backend_error"

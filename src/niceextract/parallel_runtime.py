@@ -1,0 +1,304 @@
+"""One call-wide limit for model requests and a rolling window of documents."""
+
+from __future__ import annotations
+
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass
+from functools import wraps
+from pathlib import Path
+from threading import Event, Lock
+
+from .errors import ConfigurationError
+from .models import ExtractionResult
+
+
+_current = ContextVar("extraction_run", default=None)
+_job = ContextVar("extraction_job", default=(0, 0))
+
+
+def validate_concurrency(value):
+    if type(value) is not int or value < 1:
+        raise ConfigurationError("max_concurrency must be a positive integer.")
+    return value
+
+
+class RequestTurn:
+    """A granted worker waits for the coordinator's durable reservation."""
+
+    def __init__(self, run):
+        self._run = run
+        self._submitted = Event()
+        self._call = None
+        self._response = Future()
+
+    def send(self, backend, request):
+        with self._run._lock:
+            if self._run._stopped:
+                raise KeyboardInterrupt
+            self._call = (backend, request)
+            self._submitted.set()
+        return self._response
+
+    def release(self):
+        self._submitted.set()
+
+    def serve(self, ready):
+        with self._run._lock:
+            if self._run._stopped:
+                ready.set_exception(KeyboardInterrupt())
+                return
+            self._run._granted.add(self)
+        ready.set_result(self)
+        self._submitted.wait()
+        with self._run._lock:
+            self._run._granted.discard(self)
+        if self._call is not None and self._response.set_running_or_notify_cancel():
+            backend, request = self._call
+            _complete(self._response, backend, request)
+
+
+def _complete(future, backend, request):
+    try:
+        response = backend.generate(request)
+    except BaseException as exc:
+        future.set_exception(exc)
+    else:
+        future.set_result(response)
+
+
+class ParallelRun:
+    def __init__(self, limit):
+        self.max_concurrency = validate_concurrency(limit)
+        self._pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="extract-request")
+        self._workers = 0
+        self._lock = Lock()
+        self._stopped = False
+        self._granted = set()
+        self._waiters = {}
+        self._turns = deque()
+        self._initial_share = None
+        self._first_requests = Counter()
+
+    def start_papers(self, job_count):
+        # Give every starting task a chance before one task fills the whole pool.
+        # The first returning request unlocks all spare capacity.
+        if job_count > 1:
+            self._initial_share = max(1, self.max_concurrency // job_count)
+
+    def submit_request(self, backend, request):
+        return self._enqueue(lambda future: _complete(future, backend, request))
+
+    def request_turn(self):
+        return self._enqueue(RequestTurn(self).serve)
+
+    def _enqueue(self, operation):
+        # Choose a job *before* assigning a free worker. One long paper cannot
+        # fill a FIFO pool with its backlog while other papers have ready work.
+        key = _job.get()
+        future = Future()
+        with self._lock:
+            if self._stopped:
+                raise KeyboardInterrupt
+            if key not in self._waiters:
+                self._waiters[key] = deque()
+                self._turns.append(key)
+            self._waiters[key].append((future, copy_context(), operation))
+            if self._workers < self.max_concurrency:
+                self._workers += 1
+                self._pool.submit(self._serve)
+        return future
+
+    def _serve(self):
+        while True:
+            with self._lock:
+                key = next((key for key in self._turns if self._initial_share is None
+                            or self._first_requests[key] < self._initial_share), None)
+                if key is None:
+                    self._workers -= 1
+                    return
+                self._turns.remove(key)
+                if self._initial_share is not None:
+                    self._first_requests[key] += 1
+                queue = self._waiters[key]
+                future, context, operation = queue.popleft()
+                if queue:
+                    self._turns.append(key)
+                else:
+                    del self._waiters[key]
+            if future.set_running_or_notify_cancel():
+                context.run(operation, future)
+            with self._lock:
+                if self._initial_share is not None:
+                    self._initial_share = None
+                    waiting = sum(len(queue) for queue in self._waiters.values())
+                    for _ in range(min(waiting, self.max_concurrency - self._workers)):
+                        self._workers += 1
+                        self._pool.submit(self._serve)
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            for turn in self._granted:
+                turn.release()
+            for queue in self._waiters.values():
+                for future, *_ in queue:
+                    future.cancel()
+                    # These cancelled futures will never be claimed by a worker.
+                    # Notify concurrent.futures.wait() just as a worker would.
+                    future.set_running_or_notify_cancel()
+            self._waiters.clear()
+            self._turns.clear()
+
+    def close(self):
+        # CLI handlers can translate Ctrl+C into an exit code inside the scope.
+        # Release a grant even if that handler consumed the exception.
+        self.stop()
+        self._pool.shutdown(wait=True)
+
+
+def current_run():
+    return _current.get()
+
+
+@contextmanager
+def run_scope(limit):
+    validate_concurrency(limit)
+    run = current_run()
+    if run is not None:
+        yield run
+        return
+    run = ParallelRun(limit)
+    token = _current.set(run)
+    try:
+        yield run
+    except BaseException:
+        run.stop()
+        raise
+    finally:
+        run.close()
+        _current.reset(token)
+
+
+def generate(backend, request):
+    run = current_run()
+    if run is None:
+        return backend.generate(request)
+    return run.submit_request(backend, request).result()
+
+
+def job_directory(root, document_index, task_index):
+    return Path(root) / f"document-{document_index + 1:04d}" / f"task-{task_index + 1:04d}"
+
+
+def run_jobs(document_count, task_count, max_concurrency, worker):
+    """Return results in input order. Admit another paper once all its tasks finish."""
+    with run_scope(max_concurrency) as run:
+        limit = run.max_concurrency
+        window = min(4, limit, document_count)
+        run.start_papers(min(limit, window * task_count))
+        next_document = window
+        ready = deque(range(window))
+        next_task = [0] * document_count
+        remaining = [task_count] * document_count
+        results = [None] * (document_count * task_count)
+        pending = {}
+
+        def invoke(document, task):
+            token = _job.set((document, task))
+            try:
+                return worker(document, task)
+            finally:
+                _job.reset(token)
+
+        pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="extract-task")
+        try:
+            while ready or pending:
+                while ready and len(pending) < limit:
+                    doc = ready.popleft()
+                    task = next_task[doc]
+                    next_task[doc] += 1
+                    if next_task[doc] < task_count:
+                        ready.append(doc)
+                    future = pool.submit(copy_context().run, invoke, doc, task)
+                    pending[future] = (doc, task)
+                finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    doc, task = pending.pop(future)
+                    results[doc * task_count + task] = future.result()
+                    remaining[doc] -= 1
+                    if remaining[doc] == 0 and next_document < document_count:
+                        ready.append(next_document)
+                        next_document += 1
+        except BaseException:
+            run.stop()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+    return results
+
+
+@dataclass(frozen=True)
+class ExtractionJobResult:
+    """Zero-based input indices; saved artifacts use the ordinary single-run format."""
+
+    document_index: int
+    task_index: int
+    status: str
+    result: ExtractionResult | None
+    output_dir: Path | None
+    error: str | None = None
+
+
+def parallel_inputs(extract_one):
+    @wraps(extract_one)
+    def extract(text, task=None, *, max_concurrency=None, **options):
+        from .backends import ReplayBackend
+        multi = isinstance(text, (list, tuple)) or isinstance(task, (list, tuple))
+        positional_replay = isinstance(options.get("backend"), ReplayBackend)
+        if not multi:
+            if max_concurrency is None:
+                return extract_one(text, task, **options)
+            limit = validate_concurrency(max_concurrency)
+            with run_scope(1 if positional_replay else limit):
+                return extract_one(text, task, **options)
+
+        documents = list(text) if isinstance(text, (list, tuple)) else [text]
+        tasks = list(task) if isinstance(task, (list, tuple)) else [task]
+        if not documents or not tasks:
+            raise ConfigurationError("Supply at least one document and one task.")
+        limit = validate_concurrency(4 if max_concurrency is None else max_concurrency)
+        if positional_replay:
+            limit = 1
+        backend = options.get("backend")
+        from .automatic import AutomaticBackend
+        routes = [route.backend for route in backend.routes.values()] if isinstance(backend, AutomaticBackend) else [backend]
+        if any(getattr(route, "_trace", None) is not None for route in routes):
+            raise ConfigurationError("A backend-owned trace covers one document/task. Use model selection for multi-run traces.")
+        if any(options.get(key) is not None for key in
+               ("trace", "resume_from", "recover_format_from", "analysis_resume_from")):
+            raise ConfigurationError("Supply an individual document and task for a prior checkpoint or an owned trace.")
+        root = options.pop("output_dir", None)
+        if root is not None:
+            from .run_output import prepare_run_directory
+            root = prepare_run_directory(root)
+
+        def worker(di, ti):
+            output = job_directory(root, di, ti) if root is not None else None
+            try:
+                result = extract_one(documents[di], tasks[ti], output_dir=output, **options)
+            except Exception as exc:
+                # Arbitrary backend exception messages can contain raw headers and credentials.
+                return ExtractionJobResult(di, ti, "failed", None, output, type(exc).__name__)
+            complete = (result.format_status == "complete"
+                        and (result.analysis is None or result.analysis.get("status") == "complete"))
+            status = "complete" if complete else "partial"
+            if result.format_status in {"failed_execution", "format_error"}:
+                status = "failed"
+            return ExtractionJobResult(di, ti, status, result, output)
+
+        return run_jobs(len(documents), len(tasks), limit, worker)
+
+    return extract

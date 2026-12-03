@@ -8,6 +8,7 @@ import json
 import re
 import os
 import sys
+import threading
 import warnings
 from datetime import datetime
 from importlib.resources import files
@@ -122,9 +123,11 @@ def _parser() -> argparse.ArgumentParser:
     d1.add_argument("--output", type=Path, help="Write archive JSON here instead of printing it")
 
     live = commands.add_parser("extract", help="Extract UTF-8 text or Markdown using a configured model")
-    live.add_argument("--input", type=Path, required=True, help="UTF-8 .txt or .md input")
-    live.add_argument("--task", type=Path, required=True,
-                      help="JSON with prompt_description, field_list and optional examples, or a legacy TaskSpec")
+    live.add_argument("--input", type=Path, action="append", required=True, help="UTF-8 .txt or .md input; repeat for several papers")
+    live.add_argument("--task", type=Path, action="append", required=True,
+                      help="Task JSON (field list or TaskSpec); repeat to run each target table on every input")
+    live.add_argument("--max-concurrency", type=int,
+                      help="Maximum simultaneous model requests across all inputs, tasks and chunks (default: single 1, multiple 4)")
     live.add_argument("--output", type=Path, help="Destination JSON; omitted: new outputs/<run>/ beside input (a sibling of inputs/ when applicable), with report and diagnostics")
     live.add_argument("--output-dir", type=Path,
                       help="Exact new or empty run directory for result.json, report.md and diagnostics; cannot combine with --output, --report or --log-dir")
@@ -170,7 +173,7 @@ def _parser() -> argparse.ArgumentParser:
     live.add_argument("--neighbor-chars", type=int, help="Maximum characters per neighboring paragraph side (default: 500)")
     live.add_argument("--mineru-content-list", type=Path, help="Optional MinerU content_list JSON mapped to the unchanged input")
     live.add_argument("--structure-hints", type=Path, help="Optional JSON table header_rows/row_header_columns hints")
-    live.add_argument("--max-model-calls", type=int, help="Total generation-call budget including retries and prior resumed calls (default: 3 x initial planned chunks)")
+    live.add_argument("--max-model-calls", type=int, help="Generation-call budget per input/task, including retries and prior resumed calls (default: 3 x initial planned chunks)")
     live.add_argument("--max-split-depth", type=int, default=3, help="Maximum subdivision depth for truncation or two verified prose JSON syntax errors (default: 3; 0 disables subdivision)")
     live.add_argument("--resume", type=Path, help="Previous run directory, diagnostics directory or execution/checkpoint.json; saves a new run")
     live.add_argument("--recover-format-from", type=Path, help="Revalidate both saved prose attempts from an exhausted legacy format failure in a fresh run; their calls count against the total budget")
@@ -310,6 +313,10 @@ def _resume_command(args: argparse.Namespace, checkpoint: Path) -> str:
         if name == "retry_analysis_jobs":
             for job_id in value:
                 command.extend(["--retry-analysis-job", job_id])
+            continue
+        if name in {"input", "task"} and isinstance(value, list):
+            for path in value:
+                command.extend(["--" + name, str(path.resolve())])
             continue
         if isinstance(value, bool):
             if value:
@@ -540,8 +547,94 @@ def _prepare_task(args, registry, environment, command_trace):
     return 0
 
 
+def _prompt_key(key_name: str) -> str:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            return getpass.getpass("API key (hidden): ")
+    except (EOFError, getpass.GetPassWarning):
+        raise ConfigurationError(f"No credential supplied; set {key_name} or enter a key in an interactive terminal.") from None
+
+
+def _multiple_extract(args, registry, limit: int) -> int:
+    from .parallel_runtime import job_directory, run_jobs
+
+    inputs, tasks = args.input, args.task
+    if any((args.output, args.report, args.log_dir)):
+        raise ConfigurationError("With multiple inputs or tasks, use --output-dir for separate run directories or omit it.")
+    if any((args.resume, args.recover_format_from, args.analysis_resume)):
+        raise ConfigurationError("To resume, select the one --input and --task belonging to the saved checkpoint.")
+    if len(inputs) > 1 and (args.mineru_content_list or args.structure_hints):
+        raise ConfigurationError("Source-specific structure sidecars require a single --input.")
+    root = prepare_run_directory(args.output_dir) if args.output_dir is not None else None
+    key_lock = threading.Lock()
+    entered_key = None
+
+    def prompt_once(key_name):
+        nonlocal entered_key
+        with key_lock:
+            if entered_key is None:
+                entered_key = _prompt_key(key_name)
+            return entered_key
+
+    def run_one(di, ti):
+        item = argparse.Namespace(**vars(args))
+        item.input, item.task = inputs[di], tasks[ti]
+        item.max_concurrency = limit
+        if root is not None:
+            item.output_dir = job_directory(root, di, ti)
+        plans = []
+        try:
+            code = _run_command(item, registry, plans=plans, prompt_key=prompt_once)
+        except Exception as exc:
+            # Third-party backends may include credentials in exception messages.
+            print(f"niceextract: input={item.input}  task={item.task} failed ({type(exc).__name__})",
+                  file=sys.stderr)
+            code = 1
+        row = {"input": str(item.input), "task": str(item.task), "exit_code": code,
+               "output_dir": str(item.output.parent) if item.output else None}
+        if plans:
+            row["plan"] = plans[0]
+        return row
+
+    results = run_jobs(len(inputs), len(tasks), limit, run_one)
+    if args.check:
+        print(json.dumps({"mode": "local_check", "network_calls": 0, "max_concurrency": limit,
+                          "job_count": len(results), "jobs": results}, ensure_ascii=False, indent=2))
+    codes = set()
+    for row in results:
+        code = row["exit_code"]
+        codes.add(code)
+        if code or (not args.check and args.progress != "quiet"):
+            print(f"input={row['input']}  task={row['task']}  exit={code}  output={row['output_dir']}", file=sys.stderr)
+    return next((code for code in (130, 1, 2, 4, 3) if code in codes), 0)
+
+
 def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command != "extract":
+        return _run_command(args, registry)
+    from .parallel_runtime import run_scope, validate_concurrency
+
+    try:
+        if args.max_concurrency is not None:
+            validate_concurrency(args.max_concurrency)
+        if len(args.input) > 1 or len(args.task) > 1:
+            return _multiple_extract(args, registry, args.max_concurrency or 4)
+        args.input, args.task = args.input[0], args.task[0]
+        if args.max_concurrency is not None:
+            with run_scope(args.max_concurrency):
+                return _run_command(args, registry)
+        return _run_command(args, registry)
+    except (ConfigurationError, OSError) as exc:
+        print(f"niceextract: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("niceextract: interrupted; inspect the individual run checkpoints before resuming.", file=sys.stderr)
+        return 130
+
+
+def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
     api_key = None
     trace = None
     progress = None
@@ -720,13 +813,7 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
             key_name = args.api_key_env or f"{connection_env_prefix(environment)}_API_KEY"
             api_key = environment.get(key_name)
             if api_key is None and not args.check and sys.stdin.isatty():
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("error", getpass.GetPassWarning)
-                        api_key = getpass.getpass("API key (hidden): ")
-                except (EOFError, getpass.GetPassWarning):
-                    raise ConfigurationError(f"No credential supplied; set {key_name} or enter a key in an interactive terminal.") from None
-            trace.add_secrets(api_key)
+                api_key = prompt_key(key_name)
             primary = ModelConnection(base_url=args.base_url, model=args.model,
                                       api_key=api_key if api_key is not None else "offline-check" if args.check else None,
                                       api_key_env=key_name)
@@ -931,8 +1018,12 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
             if args.table_subject is not None or dataset_options is not None:
                 plan["dataset"] = {"output": str(args.output.resolve().parent / "dataset"),
                                    "additional_model_calls": 0}
+            plan["max_concurrency"] = args.max_concurrency or 1
             trace.checked(plan)
-            print(json.dumps(trace._mask(plan), ensure_ascii=False, indent=2))
+            if plans is None:
+                print(json.dumps(trace._mask(plan), ensure_ascii=False, indent=2))
+            else:
+                plans.append(trace._mask(plan))
             return 0
         result = extract(document, task, backend=backend, source_name=args.input.name, trace=trace,
                          format_retries=config.format_retries, generation=config.generation,
@@ -946,6 +1037,8 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
                          analysis_max_steps=args.analysis_max_steps, analysis_input_budget=args.analysis_input_budget,
                          retry_analysis_jobs=args.retry_analysis_jobs, dataset_options=dataset_options)
         payload = result.model_dump(mode="json")
+        if result.chunk_failures:
+            payload["chunk_failures"] = trace._mask(payload["chunk_failures"])
         if (default_directory is not None
                 and args.report.resolve() == (default_directory / "report.md").resolve()):
             save_run_result(result, default_directory.resolve(), trace)
@@ -980,6 +1073,16 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
             if trace.directory is not None and args.progress != "quiet":
                 print(trace._mask_text(f"Run diagnostics: {trace.directory}"), file=sys.stderr)
                 print(trace._mask_text(f"Resume checkpoint: {trace.directory / 'execution/checkpoint.json'}"), file=sys.stderr)
+        if result.format_status in ("partial_execution", "failed_execution"):
+            failed_chunks = ", ".join(f"{item['chunk_id']} ({item['code']})" for item in result.chunk_failures)
+            failed_chunks = trace._mask_text(failed_chunks)
+            print(f"niceextract: {result.format_status}; unfinished chunks: {failed_chunks}. "
+                  "See result.json (chunk_failures) for source ranges. "
+                  "Recover this input/task with its own checkpoint; unknown outcomes cannot be resent.",
+                  file=sys.stderr)
+            if trace is not None and trace.directory is not None:
+                print(f"Checkpoint: {trace.directory / 'execution/checkpoint.json'}", file=sys.stderr)
+            return 4 if result.format_status == "partial_execution" else 2
         if result.format_status != "complete":
             print("niceextract: " + result.format_status + "; legal records saved; inspect table_results.rejections.", file=sys.stderr)
             return 2

@@ -16,6 +16,7 @@ from .analysis import (_backend_route, _checkpoint_path, _input_observations, _p
                        _strict_schema, validate_analysis_options)
 from .errors import BackendError, ConfigurationError
 from .execution import digest
+from .parallel_runtime import generate
 from .json_validation import load_json
 from .models import BackendResponse, ExtractionRequest, GenerationOptions
 from .verification_protocol import (FilingStep, UnifiedStep, VerificationValidationError, apply_decision,
@@ -901,7 +902,7 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
             event("call_reserved", job_id=job["job_id"], step=step_number, input_bytes=size)
             response = None
             try:
-                response = chosen.generate(request)
+                response = generate(chosen, request)
                 step.update(model=response.model, reported_model=response.reported_model,
                     request_id=response.request_id, usage=response.usage, http_attempts=response.attempts,
                     elapsed_seconds=response.elapsed_seconds, outcome_unknown=False,

@@ -20,6 +20,10 @@ def validate_automatic_provenance(extraction: ExtractionResult, leaves: set[str]
             raise ValueError("Automatic candidates must reference known final chunks")
     if any(table.chunk_id not in leaves for table in extraction.table_results):
         raise ValueError("Automatic table results must reference known final chunks")
+    failures = {item["chunk_id"]: item["code"] for item in extraction.chunk_failures}
+    if leaves.intersection(failures):
+        raise ValueError("A failed chunk cannot provide a successful automatic origin")
+    planned_leaves = leaves.union(failures)
     if run.backend != "automatic" or run.model is not None or not run.routes:
         raise ValueError("Automatic results must identify their models per chunk")
     config_keys = {"adapter", "model", "structured_output", "output_token_parameter", "generation"}
@@ -45,8 +49,9 @@ def validate_automatic_provenance(extraction: ExtractionResult, leaves: set[str]
     usage: dict[str, int] = {}
     chunk_calls: dict[str, int] = {}
     for attempt in attempts.values():
-        if (attempt.route_id not in run.routes or attempt.status in {"reserved", "responded"}
-                or not (any(key == attempt.chunk_id or key.startswith(attempt.chunk_id + ".") for key in leaves)
+        if (attempt.route_id not in run.routes
+                or (attempt.status in {"reserved", "responded"} and failures.get(attempt.chunk_id) != "outcome_unknown")
+                or not (any(key == attempt.chunk_id or key.startswith(attempt.chunk_id + ".") for key in planned_leaves)
                         or attempt.status == "failed" and attempt.chunk_id.endswith(".coverage")
                         and attempt.chunk_id.removesuffix(".coverage") in leaves)
                 or any(value < 0 for value in attempt.usage.values())):

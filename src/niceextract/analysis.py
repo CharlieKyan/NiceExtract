@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
+from .parallel_runtime import generate
 
 from .errors import BackendError, ConfigurationError
 from .execution import digest
@@ -612,7 +613,7 @@ def _build_legacy_analysis(text, result, *, table_subject, backend, generation=N
             event("call_reserved", job_id=job["job_id"])
         try:
             if response is None:
-                response = chosen.generate(request)
+                response = generate(chosen, request)
                 job.update(model=response.model, reported_model=response.reported_model,
                            request_id=response.request_id, usage=response.usage,
                            http_attempts=response.attempts, elapsed_seconds=response.elapsed_seconds,

@@ -52,6 +52,12 @@ class BackendError(NiceExtractError):
         # Describes the cause, not permission to make another paid request.
         self.retryable = retryable
 
+    @property
+    def confirmed_not_sent(self) -> bool:
+        diagnostic = self.http_diagnostics or {}
+        return (self.attempts <= 1 and self.code in {"timeout", "transport_error"} and self.retryable
+                and diagnostic.get("request_outcome") == "not_sent")
+
 
 class InvalidResponseError(BackendError):
     """A backend response is malformed, incomplete, or unsupported."""

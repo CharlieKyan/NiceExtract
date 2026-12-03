@@ -1,0 +1,16 @@
+{
+  "name": "grid_parameters",
+  "description": "Keep distinct grid designs, local refinements and simulation scenarios as separate records. Preserve reported counts and dimensions verbatim. A document-local primary key belongs to the output row. Leave it null during extraction when it is assigned downstream.",
+  "record_types": {
+    "grid_parameters": {
+      "fields": {
+        "grid_parameter_unique_id": {"type": "string", "description": "Output primary key assigned in original record order within a paper (GRID-001, GRID-002, ...). Never cite an invented key as paper evidence."},
+        "grid_parameter_basin_name": {"type": "string", "description": "Reported basin."},
+        "grid_parameter_block_name": {"type": "string", "description": "Reported block."},
+        "grid_type": {"type": "string", "description": "Reported grid type or refinement."},
+        "grid_dimensions": {"type": "string", "description": "Directional grid subdivisions or cell dimensions, retaining axes and units."},
+        "grid_count": {"type": "string", "description": "Reported total or directional cell counts."}
+      }
+    }
+  }
+}

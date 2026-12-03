@@ -298,6 +298,9 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
                         "relations": snapshot["relations"], "quarantined": snapshot["quarantined"]},
             "budget": {"assembly_calls": 0, "prior_analysis": snapshot.get("budget", {}),
                        "extraction_http_attempts": result["run"]["request_attempts"]}}
+    if result.get("chunk_failures"):
+        data["extraction_status"] = "failed" if result["format_status"] == "failed_execution" else "partial"
+        data["coverage_gaps"].extend({**gap, "kind": "unextracted_" + gap["kind"]} for gap in result["chunk_failures"])
     set_statistic_columns(data)
     if reader_view:
         from .dataset_annotations import finalize_annotations
