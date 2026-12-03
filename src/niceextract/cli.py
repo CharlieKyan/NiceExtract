@@ -19,7 +19,7 @@ from . import __version__, extract, load_task
 from .backends import OpenAICompatibleBackend, ReplayBackend
 from .responses_backend import DeepSeekResponsesBackend
 from .capabilities import check_structured_output
-from .config import resolve_backend_config
+from .config import load_profile, resolve_backend_config
 from .d1_examples import d1_example_names, load_d1_example
 from .diagnostics import RunTrace
 from .envconfig import connection_env_prefix, load_env_file
@@ -123,7 +123,13 @@ def _parser() -> argparse.ArgumentParser:
     d1.add_argument("--output", type=Path, help="Write archive JSON here instead of printing it")
 
     live = commands.add_parser("extract", help="Extract UTF-8 text or Markdown using a configured model")
-    live.add_argument("--input", type=Path, action="append", required=True, help="UTF-8 .txt or .md input; repeat for several papers")
+    live.add_argument("--input", type=Path, action="append", required=True, help="PDF, UTF-8 .txt/.md, or a directory; repeat for several inputs")
+    live.add_argument("--recursive", action="store_true", help="Include source files in subdirectories")
+    live.add_argument("--mineru-executable", type=Path, help="MinerU 3.4.4 executable in the PDF environment")
+    live.add_argument("--pdf-backend", choices=("pipeline", "hybrid-engine", "auto"), default="pipeline",
+                      help="Use the CPU pipeline by default; select hybrid-engine for GPU parsing")
+    live.add_argument("--ocr-language", default="ch", help="MinerU OCR language")
+    live.add_argument("--pdf-method", choices=("auto", "ocr", "txt"), default="auto")
     live.add_argument("--task", type=Path, action="append", required=True,
                       help="Task JSON (field list or TaskSpec); repeat to run each target table on every input")
     live.add_argument("--max-concurrency", type=int,
@@ -169,7 +175,7 @@ def _parser() -> argparse.ArgumentParser:
     live.add_argument("--context", choices=("none", "structure", "neighbors"),
                       help="New observation tasks include adjacent paragraphs; resume keeps the saved context policy")
     live.add_argument("--tables", choices=("auto", "text"), default="auto",
-                      help="Recognized complete tables use route A by default; text explicitly retains the older prose protocol")
+                      help="auto reads valid grids by cell and keeps damaged-table text for review; text reads the whole document as prose")
     live.add_argument("--neighbor-chars", type=int, help="Maximum characters per neighboring paragraph side (default: 500)")
     live.add_argument("--mineru-content-list", type=Path, help="Optional MinerU content_list JSON mapped to the unchanged input")
     live.add_argument("--structure-hints", type=Path, help="Optional JSON table header_rows/row_header_columns hints")
@@ -306,7 +312,7 @@ def _resume_command(args: argparse.Namespace, checkpoint: Path) -> str:
     import shlex
 
     command = [str(Path(sys.executable).resolve()), "-m", "niceextract", "extract"]
-    omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax", "check"}
+    omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax", "check", "input_origin"}
     for name, value in vars(args).items():
         if name in omitted or value is None:
             continue
@@ -392,6 +398,12 @@ def _show_analysis_retry(args: argparse.Namespace, trace: RunTrace | None, analy
           "within the saved cumulative analysis budget. Completed work is reused; pending jobs may also make calls.",
           file=sys.stderr)
     print(trace._mask_text(_resume_command(opted_in, checkpoint)), file=sys.stderr)
+
+
+def _incomplete_analysis_exit(args, trace, analysis):
+    print("niceextract: extraction saved; analysis incomplete; inspect analysis/analysis.md and diagnostics/analysis/checkpoint.json.", file=sys.stderr)
+    _show_analysis_retry(args, trace, analysis)
+    return 130 if any(job.get("error_code") == "interrupted" for job in analysis.get("jobs", [])) else 2
 
 
 def _show_resume(args: argparse.Namespace, trace: RunTrace | None,
@@ -556,8 +568,14 @@ def _prompt_key(key_name: str) -> str:
         raise ConfigurationError(f"No credential supplied; set {key_name} or enter a key in an interactive terminal.") from None
 
 
-def _multiple_extract(args, registry, limit: int) -> int:
+def _pdf_options(args):
+    return dict(executable=args.mineru_executable, backend=args.pdf_backend,
+                language=args.ocr_language, method=args.pdf_method, offline=args.check)
+
+
+def _multiple_extract(args, registry, limit: int, sources, batch_trace: RunTrace) -> int:
     from .parallel_runtime import job_directory, run_jobs
+    from .input_paths import load_source, write_batch, default_path_output, needs_attention
 
     inputs, tasks = args.input, args.task
     if any((args.output, args.report, args.log_dir)):
@@ -566,7 +584,18 @@ def _multiple_extract(args, registry, limit: int) -> int:
         raise ConfigurationError("To resume, select the one --input and --task belonging to the saved checkpoint.")
     if len(inputs) > 1 and (args.mineru_content_list or args.structure_hints):
         raise ConfigurationError("Source-specific structure sidecars require a single --input.")
-    root = prepare_run_directory(args.output_dir) if args.output_dir is not None else None
+    environment = load_env_file(args.env_file) if args.env_file else os.environ
+    batch_trace.add_env_secrets(environment, args.api_key_env, args.fallback_api_key_env)
+    if args.config is not None and args.profile is not None:
+        profile = load_profile(args.config, args.profile)
+        batch_trace.add_env_secrets(environment, profile.get("api_key_env"))
+    directory = args.output_dir
+    has_pdf = any(path.suffix.lower() == ".pdf" for path in inputs)
+    if (sources.folder or has_pdf) and directory is None:
+        directory = default_path_output(args.input_origin)
+    root = prepare_run_directory(directory) if directory is not None else None
+    if root is not None:
+        write_batch(root, sources, [], trace=batch_trace)
     key_lock = threading.Lock()
     entered_key = None
 
@@ -575,38 +604,74 @@ def _multiple_extract(args, registry, limit: int) -> int:
         with key_lock:
             if entered_key is None:
                 entered_key = _prompt_key(key_name)
+                batch_trace.add_secrets(entered_key)
             return entered_key
 
-    def run_one(di, ti):
+    def prepare(di):
+        if inputs[di].suffix.lower() == ".pdf":
+            return load_source(inputs[di], root / f"document-{di + 1:04d}" / "source", **_pdf_options(args))
+        return None
+
+    def run_one(di, ti, source=None):
         item = argparse.Namespace(**vars(args))
         item.input, item.task = inputs[di], tasks[ti]
         item.max_concurrency = limit
         if root is not None:
             item.output_dir = job_directory(root, di, ti)
         plans = []
+        errors = []
+        tables = []
+        document = None
+        if source is not None:
+            try:
+                document = source.result()
+            except (ConfigurationError, OSError, ValueError) as exc:
+                return {"input": str(item.input), "task": str(item.task), "exit_code": 1,
+                        "output_dir": None, "error": str(exc)}
+            except Exception as exc:
+                return {"input": str(item.input), "task": str(item.task), "exit_code": 1,
+                        "output_dir": None, "error": f"Source preparation: {type(exc).__name__}"}
         try:
-            code = _run_command(item, registry, plans=plans, prompt_key=prompt_once)
+            code = _run_command(item, registry, plans=plans, prompt_key=prompt_once,
+                                prepared=document, errors=errors, fallback_summary=tables,
+                                batch_trace=batch_trace, batch_environment=environment)
         except Exception as exc:
             # Third-party backends may include credentials in exception messages.
-            print(f"niceextract: input={item.input}  task={item.task} failed ({type(exc).__name__})",
-                  file=sys.stderr)
+            errors.append(type(exc).__name__)
             code = 1
         row = {"input": str(item.input), "task": str(item.task), "exit_code": code,
                "output_dir": str(item.output.parent) if item.output else None}
         if plans:
             row["plan"] = plans[0]
+        if tables:
+            row["table_fallbacks"] = tables
+        if code:
+            row["error"] = errors[0] if errors else {
+                2: "Extraction or analysis failed; see the saved diagnostics.",
+                3: "Review required; see the saved report.", 4: "Extraction incomplete; see the saved results.",
+                130: "Interrupted."
+            }.get(code, "Job failed; see the saved diagnostics.")
         return row
 
-    results = run_jobs(len(inputs), len(tasks), limit, run_one)
+    results = run_jobs(len(inputs), len(tasks), limit, run_one, prepare=prepare if has_pdf else None)
+    if root is not None:
+        write_batch(root, sources, [{k: v for k, v in row.items() if k != "plan"} for row in results], trace=batch_trace)
+    attention = batch_trace._mask(needs_attention(results))
     if args.check:
         print(json.dumps({"mode": "local_check", "network_calls": 0, "max_concurrency": limit,
-                          "job_count": len(results), "jobs": results}, ensure_ascii=False, indent=2))
-    codes = set()
-    for row in results:
-        code = row["exit_code"]
-        codes.add(code)
-        if code or (not args.check and args.progress != "quiet"):
-            print(f"input={row['input']}  task={row['task']}  exit={code}  output={row['output_dir']}", file=sys.stderr)
+                          "job_count": len(results), "jobs": batch_trace._mask(results),
+                          "needs_attention": attention,
+                          "skipped": batch_trace._mask(sources.skipped)}, ensure_ascii=False, indent=2))
+    elif args.progress != "quiet" and root is not None:
+        print(f"Batch: {len(results)} job(s), {len(attention)} need attention. "
+              f"See {batch_trace._mask_text(str(root / 'batch-inputs.json'))}", file=sys.stderr)
+    for row in attention:
+        print(f"input={row['input']}  task={row['task']}  exit={row['exit_code']}  output={row['output_dir']}", file=sys.stderr)
+        if row.get("error"):
+            print(row["error"], file=sys.stderr)
+        for table in row.get("table_fallbacks", []):
+            print(_table_fallback_message(table), file=sys.stderr)
+    codes = {row["exit_code"] for row in results}
     return next((code for code in (130, 1, 2, 4, 3) if code in codes), 0)
 
 
@@ -616,25 +681,39 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
         return _run_command(args, registry)
     from .parallel_runtime import run_scope, validate_concurrency
 
+    batch_trace = RunTrace(None)
+    batch_trace.add_env_secrets(os.environ, args.api_key_env, args.fallback_api_key_env)
     try:
+        from .input_paths import discover_inputs
+        args.input_origin = args.input[0]
+        sources = discover_inputs(args.input, args.recursive, exclude=args.output_dir)
+        args.input = sources.paths
+        if any(p.suffix.lower() == ".pdf" for p in args.input) and (args.mineru_content_list or args.structure_hints):
+            raise ConfigurationError("Automatic PDF conversion supplies its own structure; sidecars require a text input.")
         if args.max_concurrency is not None:
             validate_concurrency(args.max_concurrency)
-        if len(args.input) > 1 or len(args.task) > 1:
-            return _multiple_extract(args, registry, args.max_concurrency or 4)
+        if sources.folder or len(args.input) > 1 or len(args.task) > 1:
+            return _multiple_extract(args, registry, args.max_concurrency or 4, sources, batch_trace)
         args.input, args.task = args.input[0], args.task[0]
         if args.max_concurrency is not None:
             with run_scope(args.max_concurrency):
                 return _run_command(args, registry)
         return _run_command(args, registry)
     except (ConfigurationError, OSError) as exc:
-        print(f"niceextract: {exc}", file=sys.stderr)
+        print(batch_trace._mask_text(f"niceextract: {exc}"), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("niceextract: interrupted; inspect the individual run checkpoints before resuming.", file=sys.stderr)
         return 130
 
 
-def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
+def _table_fallback_message(table):
+    page = f" page={table['page']}" if table.get("page") is not None else ""
+    return f"{table['table_id']}{page}  {table['reason']}  route={table['route']}"
+
+
+def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared=None, errors=None,
+                 fallback_summary=None, batch_trace=None, batch_environment=None) -> int:
     api_key = None
     trace = None
     progress = None
@@ -768,7 +847,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
         key_names = (args.api_key_env, args.fallback_api_key_env)
         trace.add_env_secrets(os.environ, *key_names)
         trace.event("configuration", "started")
-        environment = load_env_file(args.env_file) if args.env_file else os.environ
+        environment = batch_environment if batch_environment is not None else (
+            load_env_file(args.env_file) if args.env_file else os.environ)
         trace.add_env_secrets(environment, *key_names)
         overrides = {name: getattr(args, name) for name in (
             "adapter", "base_url", "model", "api_key_env", "timeout", "read_timeout", "tls_mode", "max_attempts",
@@ -846,15 +926,23 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
             config = profile_config or resolve_backend_config(overrides=overrides, environment=environment)
             api_key = environment.get(config.api_key_env)
         trace.add_secrets(api_key)
+        if batch_trace is not None:
+            batch_trace.add_secrets(*trace._secrets)
         capability = check_structured_output(
             config.base_url, config.model, config.structured_output,
             provider_options=config.provider_options, adapter=config.adapter,
         )
-        if args.input.suffix.lower() not in {".txt", ".md"}:
-            raise ValueError("Input must be a UTF-8 .txt or .md file; convert PDFs externally first")
         if trace is not None:
             trace.event("document", "started")
-        text = args.input.read_bytes().decode("utf-8")
+        if args.input.suffix.lower() not in {".txt", ".md", ".pdf"}:
+            raise ValueError("Input must be a PDF or a UTF-8 .txt/.md file.")
+        if prepared is None and args.input.suffix.lower() == ".pdf":
+            from .input_paths import load_source
+            bundle_parent = default_directory or args.log_dir
+            destination = (bundle_parent / "source" if bundle_parent else
+                           args.output.with_name(args.output.name + ".source"))
+            prepared = load_source(args.input, destination, prior=prior, **_pdf_options(args))
+        text = prepared.text if prepared is not None else args.input.read_bytes().decode("utf-8")
         sidecars = {}
         for name in ("mineru_content_list", "structure_hints"):
             path = getattr(args, name)
@@ -872,11 +960,24 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
                                           replay=getattr(backend, "mode", None) == "replay")
         from .contextual_chunking import extraction_context
         context = extraction_context(task, resume_from=args.resume, mode=args.context, neighbor_chars=args.neighbor_chars)
-        structure = None
-        if context.mode != "none" or any(value is not None for value in sidecars.values()):
+        structure = prepared.structure if prepared is not None else None
+        if structure is None and (context.mode != "none" or any(value is not None for value in sidecars.values())):
             structure = build_structure(text, mineru_content=sidecars["mineru_content_list"],
                                         hints=sidecars["structure_hints"])
-        document = Document.from_text(text, source_name=args.input.name,
+        elif structure is None and args.tables == "auto":
+            detected = build_structure(text)
+            # A no-context run without tables historically has no structure in its checkpoint.
+            if detected.tables:
+                structure = detected
+        from .document_routing import table_fallbacks
+        tables_to_review = table_fallbacks(structure, args.tables)
+        trace.record_table_fallbacks(tables_to_review)
+        if fallback_summary is not None:
+            fallback_summary.extend(tables_to_review)
+        elif not args.check:
+            for table in tables_to_review:
+                print(_table_fallback_message(table), file=sys.stderr)
+        document = prepared or Document.from_text(text, source_name=args.input.name,
                                       representation="text/markdown" if args.input.suffix.lower() == ".md" else "text/plain",
                                       structure=structure)
         trace.write_json("task.json", task.model_dump(mode="json"))
@@ -953,7 +1054,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
                     "table_routing": {"mode": args.tables,
                                       "table_chunks": [key for key in session.leaves() if key in table_inputs],
                                       "table_count": len({value["table_id"] for value in table_inputs.values()}),
-                                      "processing_policy": "observe_only",
+                                      "processing_policy": "observe_only", "table_fallbacks": tables_to_review,
                                       "notice": "Known table length truncation may split row/cell ownership within the call budget and depth limit; unknown transport outcomes are not resent."},
                     "coverage": coverage_report(text, [session.chunks[key] for key in session.leaves()], max_chars=args.max_chunk_chars),
                     "structure_diagnostics": structure.diagnostics if structure is not None else [],
@@ -1036,9 +1137,6 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
                          max_analysis_calls=args.max_analysis_calls, analysis_resume_from=args.analysis_resume,
                          analysis_max_steps=args.analysis_max_steps, analysis_input_budget=args.analysis_input_budget,
                          retry_analysis_jobs=args.retry_analysis_jobs, dataset_options=dataset_options)
-        payload = result.model_dump(mode="json")
-        if result.chunk_failures:
-            payload["chunk_failures"] = trace._mask(payload["chunk_failures"])
         if (default_directory is not None
                 and args.report.resolve() == (default_directory / "report.md").resolve()):
             save_run_result(result, default_directory.resolve(), trace)
@@ -1048,6 +1146,12 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
         else:
             if trace is not None:
                 trace.event("output", "started")
+            payload = result.model_dump(mode="json")
+            # Explicit output preserves ordinary source quotations byte-for-byte.
+            # New review and failure receipts follow the diagnostic masking rule.
+            for field in ("chunk_failures", "table_fallbacks"):
+                if field in payload:
+                    payload[field] = trace._mask(payload[field])
             _write(payload, args.output, announce=False)
             if args.progress != "quiet":
                 print(trace._mask_text(f"Wrote {args.output}"), file=sys.stderr)
@@ -1081,7 +1185,13 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
                   "Recover this input/task with its own checkpoint; unknown outcomes cannot be resent.",
                   file=sys.stderr)
             if trace is not None and trace.directory is not None:
-                print(f"Checkpoint: {trace.directory / 'execution/checkpoint.json'}", file=sys.stderr)
+                print(trace._mask_text(f"Checkpoint: {trace.directory / 'execution/checkpoint.json'}"), file=sys.stderr)
+            from .models import only_table_fallback_failures
+            if (result.analysis and result.analysis["status"] != "complete" and
+                    only_table_fallback_failures(result.format_status, result.chunk_failures)):
+                from .analysis import only_analysis_review_remains
+                if not only_analysis_review_remains(result.analysis):
+                    return _incomplete_analysis_exit(args, trace, result.analysis)
             return 4 if result.format_status == "partial_execution" else 2
         if result.format_status != "complete":
             print("niceextract: " + result.format_status + "; legal records saved; inspect table_results.rejections.", file=sys.stderr)
@@ -1093,9 +1203,9 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
                       "Exit code 3 permits explicit batch continuation; it does not mean full acceptance. "
                       "Inspect analysis/analysis.md and analysis/review_groups.json.", file=sys.stderr)
                 return 3
-            print("niceextract: extraction saved; analysis incomplete; inspect analysis/analysis.md and diagnostics/analysis/checkpoint.json.", file=sys.stderr)
-            _show_analysis_retry(args, trace, result.analysis)
-            return 130 if any(job.get("error_code") == "interrupted" for job in result.analysis.get("jobs", [])) else 2
+            return _incomplete_analysis_exit(args, trace, result.analysis)
+        if result.table_fallbacks:
+            return 3
         return 0
     except KeyboardInterrupt as exc:
         if trace is not None:
@@ -1110,6 +1220,9 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key) -> int:
         if trace is not None:
             trace.fail(exc)
         message = trace._mask_text(str(exc)) if trace is not None else str(exc)
+        if errors is not None:
+            errors.append(message if isinstance(exc, (ConfigurationError, UnicodeDecodeError, OSError))
+                          else type(exc).__name__)
         print(f"niceextract: {message}", file=sys.stderr)
         if trace is not None and trace.directory is not None:
             print(trace._mask_text(f"Run diagnostics: {trace.directory}"), file=sys.stderr)

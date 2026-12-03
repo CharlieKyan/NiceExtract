@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "niceextract"
-version = "0.1.0a1"
+version = "0.1.0a4"
 description = "Extract observations from research text and tables into JSON with source-linked evidence."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,6 +22,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+# MinerU 3.4.4's OCR operators use six, which the package does not declare.
+pdf = ["mineru[pipeline,vlm]==3.4.4", "six>=1.16,<2"]
 dev = ["pytest>=8,<10", "build>=1,<2"]
 
 [project.scripts]

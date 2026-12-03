@@ -8,7 +8,7 @@
 niceextract extract --input examples/parallel/paper_a.md --input examples/parallel/paper_b.md --task examples/parallel/basin_layers.json --task examples/parallel/grid_parameters.json --model offline --base-url https://example.invalid/v1 --max-concurrency 4 --check
 ```
 
-Python 入口使用 `extract(text=[doc_a, doc_b], task=[task_a, task_b], max_concurrency=4, output_dir="run")`。返回列表按文档和任务的输入顺序排列，每项包括从零开始的 `document_index` 和 `task_index`、`status`、`result`、`output_dir` 和 `error`。单篇单任务返回一个 `ExtractionResult`。内置的按位置回放保持顺序，自定义并发后端应按请求分别返回答案。
+Python 入口使用 `extract(text=[doc_a, doc_b], task=[task_a, task_b], max_concurrency=4, output_dir="run")`。返回列表按文档和任务的输入顺序排列，每项包括从零开始的 `document_index` 和 `task_index`、`status`、`result`、`output_dir` 和 `error`。单篇单任务返回一个 `ExtractionResult`。内置的按位置回放保持顺序，自定义并发后端应按请求分别返回答案。并行时，调用者负责关闭自己传入的 HTTP transport，并保证它支持多线程请求。
 
 部分完成时查看相应任务的 `chunk_failures` 和诊断文件。恢复时指定原论文、任务、模型、该项的检查点和新的输出目录。结果未知的在途请求会保留已消耗的预算，等待核对。使用 `python scripts/parallel_acceptance.py` 可用合成文档和本机模拟 HTTP 对照串行和并行结果。
 

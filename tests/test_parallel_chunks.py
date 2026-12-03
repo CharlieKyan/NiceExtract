@@ -74,6 +74,33 @@ def test_raw_tables_and_prose_can_all_be_in_flight():
     assert [table.chunk_id for table in result.table_results] == ["table-0001", "table-0002"]
 
 
+def test_concurrent_clients_leave_caller_transport_open():
+    class SharedTransport(httpx.BaseTransport):
+        def __init__(self):
+            self.admitted = Barrier(2, timeout=5)
+            self.closed = False
+
+        def handle_request(self, request):
+            self.admitted.wait()
+            assert not self.closed
+            return httpx.Response(200, json={"choices": [{
+                "message": {"content": '{"records":[]}'}, "finish_reason": "stop",
+            }]})
+
+        def close(self):
+            self.closed = True
+
+    with SharedTransport() as transport:
+        backend = OpenAICompatibleBackend(base_url="https://synthetic.invalid/v1", model="synthetic",
+                                         transport=transport)
+        result = extract("Alpha label.\n\nBravo label.", TASK, backend=backend,
+                         max_chunk_chars=15, max_concurrency=2)
+        assert result.format_status == "complete"
+        assert result.run.response_count == 2
+        assert not transport.closed
+    assert transport.closed
+
+
 @pytest.mark.parametrize("workers", [1, 3])
 def test_failed_leaf_isolated_and_accounted_without_persistent_session(workers):
     def fail_one(key):

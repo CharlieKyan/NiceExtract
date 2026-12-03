@@ -161,7 +161,7 @@ def _prepare_citation_lookups(observations, index):
             continue
         if row["source_kind"] != "prose" or not re.search(r"\d", str(row["value"])):
             continue
-        checked = check_reading(index.text, row, owners=owners)
+        checked = check_reading(index.text, row, owners=owners, table_fallbacks=index.table_fallbacks)
         candidates = checked["citation_candidates"]
         if checked["citation_status"] != "unverified" or not candidates:
             continue
@@ -651,7 +651,7 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
     observations, quarantined = _input_observations(text, result, entries)
     _prepare_extraction_assignments(observations, label_field, result.task.row_subject == table_subject,
                                     statement_protocol=result.task.statement_protocol, source=text)
-    index = SourceIndex(text)
+    index = SourceIndex(text, table_fallbacks=result.table_fallbacks)
     if result.task.statement_protocol:
         _prepare_citation_lookups(observations, index)
     ordered = sorted((item for item in observations if item["binding_status"] != "as_extracted"),
@@ -682,7 +682,9 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
         "task": result.task.model_dump(mode="json"), "observations": observations,
         "quarantined": quarantined, "table_subject": table_subject,
         "backend": backend_hash, "route_id": route_id, "generation": generation.model_dump(mode="json"),
-        "max_steps": max_steps, "input_budget": input_budget})
+        "max_steps": max_steps, "input_budget": input_budget,
+        **({"review_only_ranges": [(t["start"], t["end"]) for t in result.table_fallbacks]}
+           if result.table_fallbacks else {})})
     objects, relations, cache, validations, rejected = [], [], {}, {}, {}
     requests = {}
     contexts, review_diagnostics = {}, {}

@@ -7,6 +7,7 @@ from .dataset_identity import literal_name
 from .dataset_resolution_table import reconcile_table_unit
 from .dataset_shared_settings import apply_shared_settings
 from .value_location import locate_value
+from .verification_sources import eligible_region
 
 
 _MODEL = re.compile(r"\b(?:model|simulation|simulated)\b|模型|仿真", re.I)
@@ -48,7 +49,7 @@ def _context_at_occurrence(doc, name, citations, roles):
                      and len(label.strip()) >= len(name) + 2 and label in role["quote"]]
         for label in sorted(qualified, key=len, reverse=True):
             for m in re.finditer(literal_name(label), doc.source):
-                if doc.scope(m.start()) in scopes:
+                if doc.scope(m.start()) in scopes and eligible_region(*m.span(), len(doc.source), doc.table_fallbacks):
                     return [role, {"start": m.start(), "end": m.end(), "quote": m[0]}]
     return []
 
@@ -97,9 +98,12 @@ def _label_and_decision(obj, name, proof):
             "evidence": [proof], "alias_names": list(dict.fromkeys((name, label, alternate)))}
 
 
-def _table_reference(source, start, mention, caption_pattern=_MODEL):
+def _table_reference(source, start, mention, caption_pattern=_MODEL, *, table_fallbacks=()):
     """Require the parameter paragraph to refer to this table, with a matching local caption."""
-    before = source[:start].rstrip()
+    region = eligible_region(mention["start"], start, len(source), table_fallbacks)
+    if region is None:
+        return None
+    before = source[region[0]:start].rstrip()
     lines = before.splitlines()
     captions = []
     for line in reversed(lines[-3:]):
@@ -121,7 +125,7 @@ def _table_reference(source, start, mention, caption_pattern=_MODEL):
     match = re.search(pattern, text, re.I)
     if not match:
         return None
-    left = before.rfind(matching)
+    left = region[0] + before.rfind(matching)
     return [
         {"start": mention["end"] + match.start(), "end": mention["end"] + match.end(), "quote": match[0]},
         {"start": left, "end": left + len(matching), "quote": matching},
@@ -216,7 +220,7 @@ def _reconcile_model_table(doc, resolved, assignments):
                      and cell["property"] == prop and obs.get("subject_id") in (None, obj["object_id"]))]
         if len(peers) == 1:
             prose, proof = peers[0]
-            ref = _table_reference(doc.source, cell["table_start"], proof)
+            ref = _table_reference(doc.source, cell["table_start"], proof, table_fallbacks=doc.table_fallbacks)
             if ref:
                 entry["corroborates"] = prose["observation_id"]
                 primary = resolved[prose["observation_id"]]
@@ -234,7 +238,7 @@ def _reconcile_model_table(doc, resolved, assignments):
         if not any(b["start"] == cell["parameter"]["start"] and b["end"] == cell["parameter"]["end"] for b in bindings):
             continue
         for proof in doc.entries(obj, "mention_evidence_ids"):
-            ref = _table_reference(doc.source, cell["table_start"], proof)
+            ref = _table_reference(doc.source, cell["table_start"], proof, table_fallbacks=doc.table_fallbacks)
             if (ref and _MODEL.search(obj["name"]) and any(proof["start"] <= b["start"] < b["end"] <= proof["end"]
                     and cell["property"] in b["quote"] for b in bindings)):
                 label = obj["name"].split("（", 1)[0].split("(", 1)[0].strip()

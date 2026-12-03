@@ -5,6 +5,7 @@ from decimal import Decimal
 import re
 
 from .dataset_statistics import value_statistic
+from .verification_sources import eligible_region
 
 
 _CAPTION = re.compile(r"^\s*(?:table|表)\s*([0-9]+)\b", re.I)
@@ -77,10 +78,11 @@ def _adjacent(left, right):
     return Decimal(left.get("upper_bound", left.get("max"))) == Decimal(right.get("lower_bound", right.get("min")))
 
 
-def table_measurement_uses(source, structure):
+def table_measurement_uses(source, structure, table_fallbacks=()):
     assignments = {}
     for table in structure.tables:
-        captions = _captions(source, table)
+        captions = [c for c in _captions(source, table)
+                    if eligible_region(c["start"], c["end"], len(source), table_fallbacks)]
         title = " ".join(c["quote"] for c in captions)
         if not title or _MIXED.search(title):
             continue

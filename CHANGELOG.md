@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0a4
+
+- Extract multiple papers and tasks in one run. A shared `--max-concurrency` limit covers model requests for prose, tables, retries and optional analysis. Each task keeps its own call budget and checkpoint.
+- The optional PDF integration uses local MinerU to convert papers to Markdown and maps source spans to physical PDF pages where it can verify the alignment. CPU is the default.
+- Malformed tables are read separately and returned for review. Other text and valid tables continue through extraction and dataset assembly.
+
 ## 0.1.0a1
 
 - The framework previously published as AttestExtract is now **NiceExtract**. The distribution, CLI command and Python package all use `niceextract`. Scripts can catch `niceextract.errors.NiceExtractError`. The original `NICEExtractError` spelling refers to the same exception class.

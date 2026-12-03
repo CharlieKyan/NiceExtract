@@ -20,7 +20,7 @@ from .automatic import ModelConnection
 from .dataset import assemble_dataset, query_dataset
 from .dataset_io import assemble_from_files, export_observations, save_dataset
 
-__version__ = "0.1.0a1"
+__version__ = "0.1.0a4"
 
 __all__ = [
     "__version__", "extract", "load_task", "ExtractionJobResult", "TaskSpec", "RecordSpec", "FieldSpec",

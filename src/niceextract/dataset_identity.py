@@ -4,6 +4,7 @@ from collections import defaultdict
 import re
 
 from .value_location import locate_value
+from .verification_sources import eligible_region
 
 def literal_name(name):
     """Match a source name without splitting a Latin identifier or modifying Unicode."""
@@ -23,8 +24,9 @@ def _span(source, left, right):
 class RegisteredDesignations:
     """Join source-supported mentions to an identity field's checked name/code definition."""
 
-    def __init__(self, source, snapshot, label_field):
+    def __init__(self, source, snapshot, label_field, table_fallbacks=()):
         self.source = source
+        self.table_fallbacks = table_fallbacks
         self.by_id = {}
         self.by_name = defaultdict(set)
         objects = {o["object_id"]: o for o in snapshot["objects"]}
@@ -86,7 +88,8 @@ class RegisteredDesignations:
                 return [anchor]
             # Within the defining paragraph a subsequent unqualified use of the
             # registered name can continue that definition.
-            if anchor["end"] <= start and re.match(literal_name(end["label"]), self.source[start:stop]):
+            if (anchor["end"] <= start and re.match(literal_name(end["label"]), self.source[start:stop])
+                    and eligible_region(anchor["start"], stop, len(self.source), self.table_fallbacks)):
                 continuation = self.source[anchor["end"]:stop]
                 definitions = re.findall(literal_name(label) + r"\s*[（(]([^()（）\n]+)[)）]", continuation)
                 if "\n" not in continuation and all(value == code for value in definitions):
@@ -101,8 +104,9 @@ class RegisteredDesignations:
             scope = obj.get("scope") or ""
             # The scope supplied by the verifier is a proposal. Require a second
             # source occurrence of this qualifier beside the identity definition.
-            paragraphs = list(re.finditer(r"\r?\n\s*\r?\n", self.source[:anchor["start"]]))
-            nearby_start = paragraphs[-2].end() if len(paragraphs) >= 2 else 0
+            left, _ = eligible_region(anchor["start"], anchor["end"], len(self.source), self.table_fallbacks)
+            paragraphs = list(re.compile(r"\r?\n\s*\r?\n").finditer(self.source, left, anchor["start"]))
+            nearby_start = paragraphs[-2].end() if len(paragraphs) >= 2 else left
             near = self.source[nearby_start:anchor["start"]]
             for joint in (value + label, value + " " + label, label + " " + value):
                 if joint in scope and joint in self.source[start:stop]:
@@ -171,7 +175,8 @@ def _division(doc, label, definition, values):
                          r"(?P<members>[\w、-]+)", definition["quote"])
     if not match:
         return None
-    before = max(doc.source.rfind(c, 0, definition["start"]) for c in "。！？；，\n") + 1
+    left, right = eligible_region(definition["start"], definition["end"], len(doc.source), doc.table_fallbacks)
+    before = max(left, 1 + max(doc.source.rfind(c, left, definition["start"]) for c in "。！？；，\n"))
     if re.search(r"并非|不是|未将|反对|否认|没有|假如|假设|假定|例如|是否|[“\"]",
                  doc.source[before:definition["end"]]):
         return None
@@ -179,7 +184,7 @@ def _division(doc, label, definition, values):
     members = re.split(r"[和与及、]", match["members"])
     if len(members) < 2 or len(set(members)) != len(members) or not all(members):
         return None
-    statement = re.match(r"[^。！？\n]{1,1000}", doc.source[definition["end"]:])
+    statement = re.match(r"[^。！？\n]{1,1000}", doc.source[definition["end"]:right])
     if not statement:
         return None
     tail = statement[0]
@@ -411,8 +416,9 @@ def source_bound_name(doc, item, spans, obj, bindings, uncertain):
                 continue
         after = b["end"]
         # Check the whole clause so a truncated binding cannot hide negation.
-        left = max(doc.source.rfind(c, 0, b["start"]) for c in "，,；;。!?！？\n") + 1
-        clause = re.match(r"[^，,；;。!?！？\n]*", doc.source[after:])
+        region = eligible_region(b["start"], after, len(doc.source), doc.table_fallbacks)
+        left = max(region[0], 1 + max(doc.source.rfind(c, region[0], b["start"]) for c in "，,；;。!?！？\n"))
+        clause = re.match(r"[^，,；;。!?！？\n]*", doc.source[after:region[1]])
         if doc.source[left:b["start"]].strip() or uncertain.search(doc.source[left:after] + clause[0]):
             continue
         if any(n != raw and n != name and n not in raw and n in rest

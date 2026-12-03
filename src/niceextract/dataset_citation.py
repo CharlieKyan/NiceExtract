@@ -8,6 +8,7 @@ from .dataset_resolution_table import TablePaths
 from .dataset_supplement_packs import _valid
 from .structure import build_structure
 from .value_location import _math_spelling, _NUMBER, _SUPERSCRIPTS, value_occurrences
+from .verification_sources import outside_fallback_tables
 
 
 _RANGE_TAIL = re.compile(r"\s*(?:\\?[~～]|–|—|-)\s*[+-]?\d+(?:\.\d+)?\s*")
@@ -92,14 +93,15 @@ def _report(status, reason, evidence=(), candidates=()):
             "citation_candidates": list(candidates)}
 
 
-def _sentence_spans(source):
+def _sentence_spans(source, table_fallbacks=()):
     covered, blocked = _protected_positions(source)
     boundaries = set(_sentence_ends(source, 0, len(source), covered, blocked))
     boundaries.update(m.end() for m in re.finditer(r"\r\n?|\n", source))
     left = 0
     for end in sorted(boundaries):
-        if end > left and source[left:end].strip():
-            yield _span(source, left, end)
+        for start, stop in outside_fallback_tables(left, end, table_fallbacks):
+            if source[start:stop].strip():
+                yield _span(source, start, stop)
         left = end
 
 
@@ -247,7 +249,7 @@ class TableCitations:
         return _report("unverified", "原表未能唯一核实对象、指标、数值和单位", candidates=candidates)
 
 
-def check_reading(source, obs, *, owners=(), allow_search=True, table_citations=None):
+def check_reading(source, obs, *, owners=(), allow_search=True, table_citations=None, table_fallbacks=()):
     """Prefer the cited value/cell. Repair only a unique, scoped, same-document occurrence."""
     value, unit = obs["value"], obs.get("unit")
     table = obs.get("table_context") or {}
@@ -256,6 +258,8 @@ def check_reading(source, obs, *, owners=(), allow_search=True, table_citations=
     if is_table:
         cell = table.get("value")
         cited = [cell] if cell and source[cell["start"]:cell["end"]] == cell["quote"] else []
+    if table_fallbacks:
+        cited = [s for s in cited if not any(s["start"] < t["end"] and t["start"] < s["end"] for t in table_fallbacks)]
     numeric = bool(re.search(r"\d", str(value)))
     hits = {}
     header = _table_unit(source, table, unit, obs)
@@ -269,6 +273,10 @@ def check_reading(source, obs, *, owners=(), allow_search=True, table_citations=
             following = source[reading["end"]:reading["end"] + 70]
             boundary = re.split(r"[\r\n。；;，,|<]", following, maxsplit=1)[0]
             end = span["end"] if is_table else max(span["end"], reading["end"] + len(boundary))
+            for region in table_fallbacks:
+                if reading["end"] <= region["start"] < end:
+                    end = region["start"]
+                    break
             # An inline unit belongs to its own cell, even if a different unit occurs in the heading.
             bare_cell = is_table and value_occurrences(source, value, span["start"], span["end"]) == [reading] and (
                 not source[reading["end"]:span["end"]].strip() and
@@ -299,7 +307,7 @@ def check_reading(source, obs, *, owners=(), allow_search=True, table_citations=
         return _report("unverified", "没有可唯一核对的原文位置")
     candidates, plausible = [], []
     rank = _citation_order(source, cited)
-    sentences = _sentence_spans(source)
+    sentences = _sentence_spans(source, table_fallbacks)
     for sentence in sorted(sentences, key=rank) if cited else sentences:
         text = sentence["quote"]
         # Tables carry separate cell and heading coordinates. A prose reread cannot borrow a cell.

@@ -10,6 +10,7 @@ from .dataset_field_fit import _requested_property
 from .dataset_resolution_table import table_type_lists
 from .dataset_resolution import _literal, _UNCERTAIN
 from .value_location import locate_value
+from .verification_sources import eligible_region
 
 
 def _display_name(obj, citations):
@@ -104,14 +105,15 @@ def _source_role(roles, name, citations):
 class ExtractionOwners:
     """Resolve a recorded assignment using its own source citations and existing verification."""
 
-    def __init__(self, source, snapshot, same_task, label_field=None):
+    def __init__(self, source, snapshot, same_task, label_field=None, *, table_fallbacks=()):
         self.source = source
+        self.table_fallbacks = table_fallbacks
         self.same_task = same_task
         self.row_subject = snapshot.get("table_subject") or ""
         self.definitions = snapshot.get("task", {}).get("fields", {})
         self.identity_definition = self.definitions.get(label_field, "")
-        self.designations = RegisteredDesignations(source, snapshot, label_field) if same_task else None
-        self.table_types = table_type_lists(source, snapshot["observations"])
+        self.designations = RegisteredDesignations(source, snapshot, label_field, table_fallbacks) if same_task else None
+        self.table_types = table_type_lists(source, snapshot["observations"], table_fallbacks)
         self.evidence = {e["evidence_id"]: e for e in snapshot["evidence"]}
         self.objects = {o["object_id"]: o for o in snapshot["objects"]}
         self.mentions = {k: [self.evidence[e] for e in o["mention_evidence_ids"]]
@@ -165,6 +167,7 @@ class ExtractionOwners:
             self.edges[e["source_id"]].append(e)
         protected, blocked = _protected_positions(source)
         self.ends = sorted({0, len(source), *_sentence_ends(source, 0, len(source), protected, blocked),
+                            *(t[k] for t in table_fallbacks for k in ("start", "end")),
                             *(m.end() for m in re.finditer(r"\n", source) if not protected[m.start()])})
 
     def _local(self, obs, name):
@@ -256,7 +259,8 @@ class ExtractionOwners:
                 continue
             scope_label = registered.removesuffix(local).strip(" -")
             if scope_label:
-                paragraph = re.split(r"\r?\n\s*\r?\n", self.source[:mention["start"]])[-1]
+                left, _ = eligible_region(mention["start"], mention["end"], len(self.source), self.table_fallbacks)
+                paragraph = re.split(r"\r?\n\s*\r?\n", self.source[left:mention["start"]])[-1]
                 if not re.search(_literal(scope_label), paragraph, re.I):
                     continue
             if any(k != bound and local in self.objects[k]["name"]
@@ -288,7 +292,10 @@ class ExtractionOwners:
                 for anchor in self.mentions[parent]:
                     if not (anchor["start"] <= proof["start"] < ref["end"] and label in anchor["quote"]):
                         continue
-                    passage = self.source[anchor["start"]:max(proof["end"], ref["end"])]
+                    end = max(proof["end"], ref["end"])
+                    if not eligible_region(anchor["start"], end, len(self.source), self.table_fallbacks):
+                        continue
+                    passage = self.source[anchor["start"]:end]
                     if re.search(r"\r?\n\s*\r?\n", passage):
                         continue
                     if any(o["is_table_subject"] and k != parent and any(
@@ -318,7 +325,10 @@ class ExtractionOwners:
             return None
         start = min(s["start"] for s in spans)
         end = max(s["end"] for s in spans)
-        section = self.source.rfind("\n#", 0, start)
+        region = eligible_region(start, end, len(self.source), self.table_fallbacks)
+        if region is None:
+            return None
+        section = self.source.rfind("\n#", region[0], start)
         if section < 0:
             return None
         body = self.source.find("\n", section + 1, start)

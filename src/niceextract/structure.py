@@ -12,9 +12,9 @@ import json
 import math
 import re
 
-from pydantic import Field
+from pydantic import Field, model_serializer
 
-from .models import ContractModel, SourceSpan
+from .models import ContractModel, PdfSource, SourceSpan
 
 
 class Heading(ContractModel):
@@ -52,6 +52,14 @@ class DocumentStructure(ContractModel):
     diagnostics: list[str] = Field(default_factory=list)
     # Hash of canonical JSON supplied as mineru_content, not of a PDF file.
     source_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    pdf_source: PdfSource | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_structure(self, handler):
+        result = handler(self)
+        if self.pdf_source is None:
+            result.pop("pdf_source", None)
+        return result
 
 
 def _lines(text: str) -> list[SourceSpan]:
@@ -506,6 +514,8 @@ def validate_structure(text: str, structure: DocumentStructure) -> None:
     """Reject stale/tampered offsets and cell geometry, without guessing semantics."""
     if structure.text_sha256 != hashlib.sha256(text.encode("utf-8")).hexdigest():
         raise ValueError("Document structure does not identify this exact text")
+    if structure.pdf_source and structure.pdf_source.locations and structure.pdf_source.locations[-1].end > len(text):
+        raise ValueError("PDF page intervals must lie within the document text")
     expected, _ = _parse_tables(text)
     if len(expected) != len(structure.tables):
         raise ValueError("Document structure must retain every parsed table")

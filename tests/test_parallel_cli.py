@@ -78,6 +78,40 @@ def test_bad_target_does_not_abort_other_job_plans(tmp_path, capsys):
     assert "mass.json" in streams.err and "first.txt" in streams.err and "second.txt" in streams.err
 
 
+def test_batch_check_masks_credentials_in_reported_paths(tmp_path, capsys, monkeypatch):
+    credential = "synthetic-batch-secret"
+    root = tmp_path / credential
+    root.mkdir()
+    args = arguments(root)
+    monkeypatch.setenv("NICEEXTRACT_API_KEY", credential)
+    assert cli.main(args + ["--check"]) == 0
+    streams = capsys.readouterr()
+    saved = (root / "run" / "batch-inputs.json").read_text(encoding="utf-8")
+    assert all(credential not in text for text in (streams.out, streams.err, saved))
+    assert len(json.loads(saved)["jobs"]) == 4
+
+
+def test_bad_tasks_in_batch_mask_selected_profile_credentials(tmp_path, capsys, monkeypatch):
+    credential = "synthetic-profile-batch-key"
+    monkeypatch.setenv("PROFILE_BATCH_TEST_KEY", credential)
+    root = tmp_path / credential
+    root.mkdir()
+    args = arguments(root)
+    # A profile supplies the connection instead of the explicit connection flags.
+    start = args.index("--base-url")
+    del args[start:start + 4]
+    for name in ("mass.json", "volume.json"):
+        (root / name).write_text("{}", encoding="utf-8")
+    config = root / "profile.toml"
+    config.write_text('[profiles.synthetic]\nbase_url="https://synthetic.invalid/v1"\n'
+                      'model="synthetic"\napi_key_env="PROFILE_BATCH_TEST_KEY"\n', encoding="utf-8")
+    assert cli.main([*args, "--check", "--config", str(config), "--profile", "synthetic"]) == 1
+    streams = capsys.readouterr()
+    saved = (root / "run" / "batch-inputs.json").read_text(encoding="utf-8")
+    assert all(credential not in text for text in (streams.out, streams.err, saved))
+    assert all(job["exit_code"] == 1 for job in json.loads(saved)["jobs"])
+
+
 def test_impossible_shared_output_is_rejected_before_running(tmp_path, capsys):
     args = arguments(tmp_path)
     assert cli.main(args + ["--output", str(tmp_path / "same.json"), "--check"]) == 1
@@ -96,10 +130,11 @@ def two_chunks(tmp_path):
 
 
 @pytest.mark.parametrize("policy", [[], ["--structured-output", "off"]], ids=["automatic", "fixed"])
-def test_partial_timeout_recovery_never_resends_an_unknown_request(tmp_path, monkeypatch, policy):
+def test_partial_timeout_recovery_never_resends_an_unknown_request(tmp_path, monkeypatch, capsys, policy):
     args = two_chunks(tmp_path) + policy
-    initial, resumed = tmp_path / "initial", tmp_path / "resumed"
-    monkeypatch.setenv("NICEEXTRACT_API_KEY", "synthetic-key")
+    credential = "synthetic-checkpoint-key"
+    initial, resumed = tmp_path / credential, tmp_path / "resumed"
+    monkeypatch.setenv("NICEEXTRACT_API_KEY", credential)
     monkeypatch.setenv("NICEEXTRACT_MODEL_CACHE_DIR", str(tmp_path / "synthetic-cache"))
     calls = []
 
@@ -116,6 +151,8 @@ def test_partial_timeout_recovery_never_resends_an_unknown_request(tmp_path, mon
     monkeypatch.setattr("niceextract.backends.OpenAICompatibleBackend",
                         lambda **kw: OpenAICompatibleBackend(**kw, transport=httpx.MockTransport(handler)))
     assert cli.main(args + ["--max-concurrency", "2", "--output-dir", str(initial)]) == 4
+    error_output = capsys.readouterr().err
+    assert "Checkpoint:" in error_output and credential not in error_output
     first = json.loads((initial / "result.json").read_bytes())
     assert first["candidates"][0]["fields"]["value"]["value"] == 8
     assert first["chunk_failures"][0]["chunk_id"] == "chunk-0002"

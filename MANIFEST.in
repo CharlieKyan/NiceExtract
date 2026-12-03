@@ -6,6 +6,9 @@ include scripts/d2_acceptance.py
 include scripts/model_selection_smoke.py
 include scripts/execution_smoke.py
 include scripts/parallel_acceptance.py
+include scripts/mineru_acceptance_benchmark.py
+include scripts/mineru_acceptance_fixture.py
+include scripts/mineru_acceptance_score.py
 recursive-include examples/parallel *.md *.json
 include scripts/format_recovery_smoke.py
 include scripts/structured_output_smoke.py

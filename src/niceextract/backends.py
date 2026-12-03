@@ -30,6 +30,16 @@ _RESERVED_OPTIONS = frozenset({
 })
 
 
+class _BorrowedTransport(httpx.BaseTransport):
+    """A request's client must not close a caller's shared transport."""
+
+    def __init__(self, transport: httpx.BaseTransport):
+        self._transport = transport
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._transport.handle_request(request)
+
+
 def _validate_provider_options(options: dict[str, Any] | None) -> dict[str, Any]:
     if options is None:
         return {}
@@ -316,9 +326,15 @@ class OpenAICompatibleBackend:
         self.effective_timeout = bounded_timeout(self.timeout, self.read_timeout)
         with self._tls_lock:
             self._select_tls(request, started)
+        transport = self._transport
+        if transport is not None:
+            from .parallel_runtime import current_run
+
+            if current_run() is not None:
+                transport = _BorrowedTransport(transport)
         with httpx.Client(
             timeout=self.effective_timeout,
-            transport=self._transport,
+            transport=transport,
             verify=tls_context(self.effective_tls_mode) if self.effective_tls_mode in ("auto", "1.2") else True,
             follow_redirects=False,
         ) as client:

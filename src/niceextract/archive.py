@@ -226,7 +226,7 @@ class ExtractionArchive(ContractModel):
 
     @model_validator(mode="after")
     def verify_links(self) -> ExtractionArchive:
-        if self.extraction.table_results:
+        if self.extraction.table_results or self.extraction.table_fallbacks:
             raise ValueError("Table results are observe-only and cannot enter the prose acceptance archive. Save the complete ExtractionResult JSON instead.")
         if self.extraction.schema_version == "0.5":
             from .automatic_provenance import validate_automatic_provenance
@@ -238,6 +238,9 @@ class ExtractionArchive(ContractModel):
             raise ValueError("Extraction document ID does not match")
         if source.name != self.document.source_name:
             raise ValueError("Extraction and document source names must agree")
+        pdf_source = self.document.structure.pdf_source if self.document.structure else None
+        if pdf_source != self.extraction.pdf_source:
+            raise ValueError("The archive must preserve the document's PDF page index.")
         candidates = {item.candidate_id: item for item in self.extraction.candidates}
         if len(candidates) != len(self.extraction.candidates):
             raise ValueError("Candidate IDs must be unique")
