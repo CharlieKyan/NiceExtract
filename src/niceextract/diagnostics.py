@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
+from functools import wraps
 import json
 import os
 from pathlib import Path
+from threading import RLock
 import time
 from typing import Any
 from uuid import uuid4
@@ -28,6 +30,15 @@ def redact_text(value: str, secrets: Iterable[str]) -> str:
     return value
 
 
+def _trace_write(method):
+    """Keep events and their progress callbacks ordered across request workers."""
+    @wraps(method)
+    def write(self, *args, **kwargs):
+        with self._write_lock:
+            return method(self, *args, **kwargs)
+    return write
+
+
 class RunTrace:
     """Write one run to an empty directory, masking explicitly supplied secrets.
 
@@ -47,6 +58,7 @@ class RunTrace:
         from . import __version__
 
         self.directory = Path(directory).resolve() if directory is not None else None
+        self._write_lock = RLock()
         self._secrets: set[str] = set()
         self.add_secrets(*secrets)
         self._progress = progress
@@ -71,6 +83,7 @@ class RunTrace:
         except FileExistsError:
             raise ConfigurationError("Log directory is already in use; choose a new directory.") from None
 
+    @_trace_write
     def add_secrets(self, *secrets: str) -> None:
         for secret in secrets:
             if isinstance(secret, str) and secret:
@@ -84,6 +97,7 @@ class RunTrace:
                  "QWEN_API_KEY", "DASHSCOPE_API_KEY", "VLM_API_KEY", *custom_names)
         self.add_secrets(*(environment[name] for name in names if isinstance(name, str) and name in environment))
 
+    @_trace_write
     def describe_artifact(self, relative: str, role: str) -> None:
         self._manifest["artifact_roles"][relative] = role
 
@@ -109,6 +123,7 @@ class RunTrace:
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
 
+    @_trace_write
     def write_text(self, relative: str, text: str) -> None:
         if self.directory is None:
             return
@@ -116,6 +131,7 @@ class RunTrace:
         if relative not in self._manifest["artifacts"]:
             self._manifest["artifacts"].append(relative)
 
+    @_trace_write
     def write_json(self, relative: str, payload: Any, *, atomic: bool = False) -> None:
         if self.directory is None:
             return
@@ -146,6 +162,7 @@ class RunTrace:
         if relative not in self._manifest["artifacts"]:
             self._manifest["artifacts"].append(relative)
 
+    @_trace_write
     def event(self, stage: str, event: str, **details: Any) -> None:
         self.stage = stage
         payload = self._mask({"timestamp": _now(), "stage": stage, "event": event, **details})
@@ -164,16 +181,24 @@ class RunTrace:
     def finish(self, result_payload: dict[str, Any], *, analysis: dict[str, Any] | None = None) -> None:
         self.write_json("result.json", result_payload)
         format_status = result_payload.get("format_status", "complete")
-        status = format_status if format_status in {"partial_format_error", "format_error"} else "succeeded"
+        status = "succeeded" if format_status == "complete" else format_status
+        failures = result_payload.get("chunk_failures", [])
+        if failures:
+            self._manifest.update(format_status=format_status, chunk_failures=failures)
         if analysis is not None:
             self._manifest["analysis_status"] = analysis["status"]
             self._manifest["analysis_semantic_status"] = "model_proposed"
             self._manifest["analysis_budget"] = analysis.get("budget", {})
             if analysis["status"] != "complete":
                 status = "analysis_incomplete"
-                from .analysis import is_review_only_partial
+                from .analysis import is_review_only_partial, only_analysis_review_remains
+                from .models import only_table_fallback_failures
                 if format_status == "complete" and is_review_only_partial(analysis):
                     status = "analysis_review_required"
+                elif only_table_fallback_failures(format_status, failures) and only_analysis_review_remains(analysis):
+                    status = format_status
+        if result_payload.get("table_fallbacks") and status == "succeeded":
+            status = "table_review_required"
         self._manifest.update(
             status=status, finished_at=_now(),
             package_version=result_payload.get("package_version"), run=result_payload.get("run"),
@@ -184,6 +209,11 @@ class RunTrace:
                    table_candidates=sum(len(table.get("candidates", [])) for table in tables),
                    quarantined_records=sum(len(table.get("rejections", [])) for table in tables))
         self.write_json("manifest.json", self._manifest)
+
+    def record_table_fallbacks(self, tables: list[dict]) -> None:
+        if tables and "table_fallbacks" not in self._manifest:
+            self._manifest["table_fallbacks"] = tables
+            self.write_json("manifest.json", self._manifest)
 
     def checked(self, plan: dict[str, Any]) -> None:
         """A local check is neither extraction success nor model acceptance."""

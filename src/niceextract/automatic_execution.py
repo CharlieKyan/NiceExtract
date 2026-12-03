@@ -282,6 +282,7 @@ class _AttemptSession:
             if previous.status in {"reserved", "responded"}:
                 previous.status, previous.error_code = "failed", "interrupted"
                 previous.outcome_unknown = not previous.response_received
+        session.mark_reservation(chunk_id)
         node.calls += 1
         state.calls_used += 1
         node.status, node.error_code = "in_flight", None
@@ -318,12 +319,14 @@ class _AttemptSession:
             self.current.http_attempts = exc.attempts
             self.session.state.request_attempts += exc.attempts
         self.current.status, self.current.error_code = "failed", exc.code
-        self.current.outcome_unknown = bool(exc.attempts and exc.code in {"timeout", "transport_error"})
+        self.current.outcome_unknown = bool(exc.attempts and exc.code in {"timeout", "transport_error"}
+                                            and not exc.confirmed_not_sent)
         self.session.save()
 
     def reject_format(self, chunk_id: str, feedback: list[dict]) -> None:
         if self.current is None:
             raise ConfigurationError("Automatic validation has no reserved call.")
+        self.session.state.nodes[chunk_id].parallel_unconfirmed = False
         self.current.status, self.current.error_code = "rejected", "invalid_response"
         self.session.state.format_feedbacks[chunk_id] = [_FormatFeedback.model_validate(item) for item in feedback]
         self.session.state.nodes[chunk_id].status = "failed"
@@ -349,7 +352,7 @@ def prepare_automatic_execution(text: str, task: TaskSpec, backend: Any, generat
                                 structure=None, table_mode: str = "text", retry_tables: bool = False) -> AutomaticExecutionSession:
     if retry_tables:
         raise ConfigurationError("Targeted table retry currently supports fixed backend checkpoints only; automatic multi-route checkpoints cannot be migrated or retried this way.")
-    from .document_routing import ROUTING_REVISION, routing_structure
+    from .document_routing import routing_revision, routing_structure
     routed = routing_structure(text, table_mode, structure)
     if routed is not None:
         structure = routed
@@ -368,7 +371,7 @@ def prepare_automatic_execution(text: str, task: TaskSpec, backend: Any, generat
         from .execution import SIMPLE_TASK_REVISION
         identity["simple_task_revision"] = SIMPLE_TASK_REVISION
     if routed is not None:
-        identity["table_routing"] = {"mode": "auto", "revision": ROUTING_REVISION}
+        identity["table_routing"] = {"mode": "auto", "revision": routing_revision(routed)}
     table_migration = None
     if routed is not None and resume_from is not None:
         from .table_window_migration import TableWindowMigration

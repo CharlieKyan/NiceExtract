@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 from typing_extensions import NotRequired, TypedDict
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_serializer
 
 from .diagnostics import RunTrace
 from .errors import BackendError, ConfigurationError, InvalidResponseError
@@ -72,6 +72,21 @@ class _Node(ContractModel):
     table_retry_pending: bool = False
     table_retries_reserved: int = Field(default=0, ge=0, le=1)
     table_original_hash: str | None = None
+    # A missing receipt after a concurrent submission is never proof of non-delivery.
+    parallel_unconfirmed: bool = False
+    parallel_not_sent: bool = False
+    coverage_failure: bool = False
+
+    @model_serializer(mode="wrap")
+    def _serialize_node(self, handler):
+        payload = handler(self)
+        if not self.parallel_unconfirmed:
+            payload.pop("parallel_unconfirmed", None)
+        if not self.parallel_not_sent:
+            payload.pop("parallel_not_sent", None)
+        if not self.coverage_failure:
+            payload.pop("coverage_failure", None)
+        return payload
 
 
 class _ProseSyntaxSplit(TypedDict):
@@ -250,6 +265,12 @@ class ExecutionSession:
                     raise ValueError("chunk tree")
                 if node.status in {"completed", "split", "in_flight"} and node.calls < 1:
                     raise ValueError("missing call reservation")
+                if node.parallel_unconfirmed and (not node.calls or node.status not in {"in_flight", "failed"}):
+                    raise ValueError("invalid unresolved parallel reservation")
+                if node.coverage_failure and (not key.endswith(".coverage") or node.status != "failed"):
+                    raise ValueError("invalid coverage failure")
+                if node.parallel_not_sent and (node.parallel_unconfirmed or not node.calls or node.status != "failed"):
+                    raise ValueError("invalid transport non-delivery receipt")
                 if (node.format_failures > node.calls or
                         node.format_failures > 1 + node.format_retries_reserved or
                         node.format_retries_reserved and (not node.format_failures or node.calls < 2) or
@@ -408,10 +429,22 @@ class ExecutionSession:
 
     def reject_format(self, chunk_id: str, feedback: list[dict]) -> None:
         node = self.state.nodes[chunk_id]
+        node.parallel_unconfirmed = False
         node.format_failures += 1
         node.format_feedback = [_FormatFeedback.model_validate(item) for item in feedback]
         node.status, node.error_code = "failed", "invalid_response"
         self.save()
+
+    def mark_reservation(self, chunk_id: str) -> None:
+        from .parallel_runtime import current_run
+        node = self.state.nodes[chunk_id]
+        if node.parallel_unconfirmed:
+            raise BackendError("The earlier model call has no confirmed outcome. Its reservation remains consumed.",
+                               attempts=0, code="outcome_unknown")
+        # A review-only table request may fail without stopping a serial run.
+        # Use the same locked reservation if its transport outcome is unknown.
+        node.parallel_unconfirmed = current_run() is not None or chunk_id.startswith("fallback-")
+        node.parallel_not_sent = False
 
     def reserve(self, chunk_id: str, *, format_attempt: int = 1) -> None:
         node = self.state.nodes[chunk_id]
@@ -423,6 +456,7 @@ class ExecutionSession:
             self.event("budget_exhausted", **self.summary())
             raise BackendError("Model-call budget exhausted. Completed chunks are retained; resume with a larger explicit total --max-model-calls budget.",
                                attempts=0, code="call_budget_exhausted")
+        self.mark_reservation(chunk_id)
         self.state.calls_used += 1
         node.calls += 1
         if node.table_retry_pending:
@@ -452,6 +486,13 @@ class ExecutionSession:
 
     def failed(self, chunk_id: str, exc: Exception) -> None:
         node = self.state.nodes[chunk_id]
+        if node.parallel_unconfirmed and isinstance(exc, BackendError) and exc.confirmed_not_sent:
+            node.parallel_not_sent = True
+            node.parallel_unconfirmed = False
+        if (isinstance(exc, InvalidResponseError) or isinstance(exc, BackendError)
+                and (exc.status_code is not None or exc.code == "truncated_response"
+                     or exc.attempts == 0 and exc.code != "outcome_unknown")):
+            node.parallel_unconfirmed = False
         node.status = "failed"
         node.error_code = exc.code if isinstance(exc, BackendError) else "execution_error"
         self.save()
@@ -464,6 +505,7 @@ class ExecutionSession:
         self._write_cache(chunk_id, response)
         self.cached[chunk_id] = response
         node = self.state.nodes[chunk_id]
+        node.parallel_unconfirmed = False
         node.cache_hash = digest(response.model_dump(mode="json"))
         node.status, node.error_code = "completed", None
         self.save()
@@ -527,7 +569,7 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
             raise ConfigurationError("Choose either format recovery into a fresh run or ordinary resume.")
         if trace is not None and trace.directory is not None:
             check_resume_paths(recover_format_from, [trace.directory])
-    from .document_routing import ROUTING_REVISION, routing_structure
+    from .document_routing import routing_revision, routing_structure
     routed = routing_structure(text, table_mode, structure)
     if routed is not None:
         structure = routed
@@ -557,7 +599,7 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
     if task.input_materials is not None:
         identity["simple_task_revision"] = SIMPLE_TASK_REVISION
     if routed is not None:
-        identity["table_routing"] = {"mode": "auto", "revision": ROUTING_REVISION}
+        identity["table_routing"] = {"mode": "auto", "revision": routing_revision(routed)}
     transport = {key: getattr(backend, key, None) for key in (
         "timeout", "read_timeout", "tls_mode", "max_attempts")} if builtin else {}
     legacy_compatibility = None

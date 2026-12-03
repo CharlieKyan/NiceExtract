@@ -16,6 +16,7 @@ from .analysis import (_backend_route, _checkpoint_path, _input_observations, _p
                        _strict_schema, validate_analysis_options)
 from .errors import BackendError, ConfigurationError
 from .execution import digest
+from .parallel_runtime import generate
 from .json_validation import load_json
 from .models import BackendResponse, ExtractionRequest, GenerationOptions
 from .verification_protocol import (FilingStep, UnifiedStep, VerificationValidationError, apply_decision,
@@ -160,7 +161,7 @@ def _prepare_citation_lookups(observations, index):
             continue
         if row["source_kind"] != "prose" or not re.search(r"\d", str(row["value"])):
             continue
-        checked = check_reading(index.text, row, owners=owners)
+        checked = check_reading(index.text, row, owners=owners, table_fallbacks=index.table_fallbacks)
         candidates = checked["citation_candidates"]
         if checked["citation_status"] != "unverified" or not candidates:
             continue
@@ -650,7 +651,7 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
     observations, quarantined = _input_observations(text, result, entries)
     _prepare_extraction_assignments(observations, label_field, result.task.row_subject == table_subject,
                                     statement_protocol=result.task.statement_protocol, source=text)
-    index = SourceIndex(text)
+    index = SourceIndex(text, table_fallbacks=result.table_fallbacks)
     if result.task.statement_protocol:
         _prepare_citation_lookups(observations, index)
     ordered = sorted((item for item in observations if item["binding_status"] != "as_extracted"),
@@ -681,7 +682,9 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
         "task": result.task.model_dump(mode="json"), "observations": observations,
         "quarantined": quarantined, "table_subject": table_subject,
         "backend": backend_hash, "route_id": route_id, "generation": generation.model_dump(mode="json"),
-        "max_steps": max_steps, "input_budget": input_budget})
+        "max_steps": max_steps, "input_budget": input_budget,
+        **({"review_only_ranges": [(t["start"], t["end"]) for t in result.table_fallbacks]}
+           if result.table_fallbacks else {})})
     objects, relations, cache, validations, rejected = [], [], {}, {}, {}
     requests = {}
     contexts, review_diagnostics = {}, {}
@@ -901,7 +904,7 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
             event("call_reserved", job_id=job["job_id"], step=step_number, input_bytes=size)
             response = None
             try:
-                response = chosen.generate(request)
+                response = generate(chosen, request)
                 step.update(model=response.model, reported_model=response.reported_model,
                     request_id=response.request_id, usage=response.usage, http_attempts=response.attempts,
                     elapsed_seconds=response.elapsed_seconds, outcome_unknown=False,

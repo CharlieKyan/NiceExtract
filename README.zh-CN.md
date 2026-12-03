@@ -21,6 +21,8 @@ niceextract demo --output result.json
 
 打开当前文件夹中的 `result.json`。演示用科研片段和采购需求两份合成材料回放预设回答。科研示例里，样品 A 在 25 °C 和 50 °C 下的压力都是 12 bar，结果中的两条候选各自保留了对应温度和原句。[示例原文](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/src/niceextract/examples/ccus.txt) · [科研示例 JSON](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/examples/ccus-result.json)
 
+要使用 GitHub 版本的并行抽取，可执行 `python -m pip install "niceextract @ git+https://github.com/CharlieKyan/NiceExtract.git@v0.1.0a4"` 安装 [v0.1.0a4](https://github.com/CharlieKyan/NiceExtract/tree/v0.1.0a4)。
+
 如果已经下载了 wheel，可以在安装包所在目录运行 `python -m pip install ./niceextract-0.1.0a1-py3-none-any.whl`。发布页也提供源码分发包和 SHA-256 校验清单。[发布附件](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a1)
 
 ## 为什么选择 NiceExtract？
@@ -54,7 +56,7 @@ LangExtract 可以在文档中高亮抽取到的文本。在它的 v1.7.2 数据
 
 ## 抽取自己的文档
 
-在同一目录准备两个文件。`paper.md` 放这次要处理的原文，保存为 UTF-8 文本或 Markdown。`task.json` 保存本研究的抽取规则，换一篇论文时也可以继续用。如果从 PDF 开始，请先转换，并核对需要的表格是否保留为 Markdown 或 HTML 表格。[表格抽取指南](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/docs/TABLE_EXTRACTION.md)
+在同一目录准备两个文件。`paper.md` 放这次要处理的原文，保存为 UTF-8 文本或 Markdown。`task.json` 保存本研究的抽取规则，换一篇论文时也可以继续用。GitHub 版本可安装可选的本地 MinerU 集成，直接读 PDF。可重复提供 `--input` 或传入目录，一次处理多篇论文。参见 [PDF 与目录输入](docs/pdf-input.md) 和[并行抽取](docs/EXECUTION.md#并行抽取多篇论文和多个任务)。[表格抽取指南](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/docs/TABLE_EXTRACTION.md)
 
 ### 定义任务与编写标准示例
 

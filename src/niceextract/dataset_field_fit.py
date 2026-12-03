@@ -328,7 +328,7 @@ def checked_field_fit(definition, item, fit, fact_evidence):
             "reported_property": prop, "requested_property": requested}
 
 
-def _table_label(source, header, prop):
+def _table_label(source, header, prop, table_fallbacks):
     """A literal heading or its explicit property/symbol definition before this local table."""
     if not prop:
         return None
@@ -339,7 +339,8 @@ def _table_label(source, header, prop):
         return None
     # Stop at a previous table or section. A symbol can have other meanings elsewhere.
     start = header["start"]
-    preceding = source[max(0, start - 3500):start]
+    lower = max([0, start - 3500, *(t["end"] for t in table_fallbacks if t["end"] <= start)])
+    preceding = source[lower:start]
     boundary = max((m.end() for m in re.finditer(r"</table>|^#{1,6}[ \t].*$", preceding, re.I | re.M)), default=0)
     before = preceding[boundary:].split("<table", 1)[0]
     prefix = r"(?<![A-Za-z])" if prop.isascii() else ""
@@ -352,11 +353,11 @@ def _table_label(source, header, prop):
     clause = re.split(r"[，,。;；.!?\n]", before[:match.start()])[-1]
     if re.search(r"\b(?:not|except|unlike)\b|并非|不是|不代表", clause, re.I):
         return None
-    left = max(0, start - 3500) + boundary + match.start()
+    left = lower + boundary + match.start()
     return {"start": left, "end": left + len(match[0]), "quote": match[0]}
 
 
-def check_competing_cell_fields(source, observations, fields, identities):
+def check_competing_cell_fields(source, observations, fields, identities, table_fallbacks=()):
     """One located value occurrence with competing field meanings needs a source discriminator."""
     groups = defaultdict(list)
     for obs in observations:
@@ -375,7 +376,7 @@ def check_competing_cell_fields(source, observations, fields, identities):
             field = obs["field"]
             prop = _requested_property(fields[field])
             for header in obs["table_context"].get("headers", []):
-                matched = _table_label(source, header, prop)
+                matched = _table_label(source, header, prop, table_fallbacks)
                 if matched:
                     proof[field] = [header] if matched == header else [header, matched]
         for obs in members:

@@ -47,6 +47,23 @@ def _map_spans(local: list[SourceSpan], parent: DocumentChunk) -> list[SourceSpa
     return mapped
 
 
+def fallback_text_spans(text: str, span: SourceSpan, max_chars: int) -> list[SourceSpan]:
+    """Split a damaged grid as plain text without repeating or inventing headers."""
+    if span.end - span.start <= max_chars:
+        return [span]
+    from .chunking import _protected_positions, _text_units
+    part = text[span.start:span.end]
+    covered, blocked = _protected_positions(part)
+    chunks = []
+    start = 0
+    for (unit,) in _text_units(part, 0, len(part), max_chars, covered, blocked):
+        if unit.end - start > max_chars and start < unit.start:
+            chunks.append(SourceSpan(start=span.start + start, end=span.start + unit.start))
+            start = unit.start
+    chunks.append(SourceSpan(start=span.start + start, end=span.end))
+    return chunks
+
+
 def split_chunk(text: str, parent: DocumentChunk, *, min_chars: int,
                 target_chars: int | None = None, structure=None) -> list[DocumentChunk]:
     """Use the shared sentence/table splitter and require strictly smaller children.
@@ -57,6 +74,19 @@ def split_chunk(text: str, parent: DocumentChunk, *, min_chars: int,
     from .document_routing import is_table_chunk
     if is_table_chunk(parent):
         return []
+    if parent.chunk_id.startswith("fallback-"):
+        # Fallback chunks own contiguous raw text and carry no borrowed context.
+        span, = parent.body_segments
+        size = span.end - span.start
+        if size <= min_chars:
+            return []
+        target = max(min_chars, target_chars if target_chars is not None else math.ceil(size / 2))
+        spans = fallback_text_spans(text, span, target)
+        if len(spans) == 1:
+            return []
+        return [DocumentChunk(chunk_id=f"{parent.chunk_id}.{index}", text=text[p.start:p.end],
+                              segments=[p], body_segments=[p], context_policy=parent.context_policy)
+                for index, p in enumerate(spans, 1)]
     if parent.context_policy is not None:
         from .contextual_chunking import structured_chunks, enrich_chunk, merge_spans
         from .structure import build_structure

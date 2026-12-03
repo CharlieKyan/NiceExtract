@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
+from .parallel_runtime import generate
 
 from .errors import BackendError, ConfigurationError
 from .execution import digest
@@ -33,8 +34,13 @@ def is_review_only_partial(data: dict) -> bool:
     This is not scientific acceptance and never covers pending jobs, exhausted
     limits, failed requests or incomplete extraction. Do not trust a saved flag.
     """
+    return isinstance(data, dict) and data.get("source_format_status") == "complete" and only_analysis_review_remains(data)
+
+
+def only_analysis_review_remains(data: dict) -> bool:
+    """Whether all verification jobs finished and all unresolved proposals were quarantined."""
     if (not isinstance(data, dict) or data.get("analysis_version") not in ("0.3", "0.4")
-            or data.get("status") != "partial" or data.get("source_format_status") != "complete"):
+            or data.get("status") != "partial"):
         return False
     jobs, groups = data.get("jobs"), data.get("review_groups")
     if not isinstance(jobs, list) or not jobs or not isinstance(groups, list) or not groups:
@@ -612,7 +618,7 @@ def _build_legacy_analysis(text, result, *, table_subject, backend, generation=N
             event("call_reserved", job_id=job["job_id"])
         try:
             if response is None:
-                response = chosen.generate(request)
+                response = generate(chosen, request)
                 job.update(model=response.model, reported_model=response.reported_model,
                            request_id=response.request_id, usage=response.usage,
                            http_attempts=response.attempts, elapsed_seconds=response.elapsed_seconds,
@@ -695,6 +701,8 @@ def build_analysis(text, result, *, table_subject, backend, generation=None, tra
         except (KeyError, TypeError, ValueError, OSError):
             raise ConfigurationError("Analysis checkpoint is damaged; no model request was sent.") from None
         if legacy:
+            if result.table_fallbacks:
+                raise ConfigurationError("Legacy whole-document analysis cannot resume with review-only table ranges.")
             if retry_failed_jobs:
                 raise ConfigurationError("Legacy whole-document analysis cannot retry bounded verification jobs.")
             if max_steps != 4 or input_budget != 48000:

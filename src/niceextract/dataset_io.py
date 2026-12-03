@@ -64,12 +64,18 @@ def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_
     if type(raw_only) is not bool or raw_only and analysis_path is not None:
         raise ValueError("raw_only must be a boolean and cannot select an analysis_path when enabled.")
     analysis = None
-    if not raw_only:
-        analysis = _read_json_object(Path(analysis_path) if analysis_path is not None
-                                     else run_dir / "analysis" / "analysis.json")
+    archived = Path(analysis_path) if analysis_path is not None else run_dir / "analysis" / "analysis.json"
+    failures = result.get("chunk_failures", [])
+    # A failed review-only reread can coexist with completed verification of the
+    # ordinary evidence. Raw-only runs may have no saved verification at all.
+    fallback_only = (failures and result.get("format_status") == "partial_execution"
+                     and all(f.get("kind") == "table_fallback" for f in failures) and archived.is_file())
+    if not raw_only and (analysis_path is not None or (not failures or fallback_only)):
+        analysis = _read_json_object(archived)
         if analysis_path is None and result_path is None:
             from .verification_replay import revalidate_archived_relations
-            analysis = revalidate_archived_relations(source, analysis, run_dir / "diagnostics" / "analysis")
+            analysis = revalidate_archived_relations(source, analysis, run_dir / "diagnostics" / "analysis",
+                                                     table_fallbacks=result.get("table_fallbacks", ()))
     manifest = run_dir / "diagnostics" / "manifest.json"
     if not raw_only and analysis_path is None and result_path is None and manifest.is_file():
         version = _read_json_object(manifest).get("package_version", "")
@@ -235,6 +241,8 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
     try:
         _json_file(stage / "dataset.json", data)
         _json_file(stage / "lineage.json", data["lineage"])
+        partial = data.get("extraction_status") in {"partial", "failed"}
+        main = "main.partial" if partial else "main"
         status_column = data.get("status_column")
         if status_column:
             statistics = [col for mapping in data.get("statistic_columns", {}).values() for col in mapping.values()]
@@ -243,9 +251,9 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
                 columns.append(field)
                 columns.extend(data.get("annotation_columns", {}).get(field, {}).values())
             columns.extend([*data.get("context_columns", {}).values(), status_column])
-            _csv_file(stage / "main.csv", columns, _main_rows(data, status_column))
+            _csv_file(stage / f"{main}.csv", columns, _main_rows(data, status_column))
         else:
-            _csv_file(stage / "main.csv", data["schema"], data["rows"])
+            _csv_file(stage / f"{main}.csv", data["schema"], data["rows"])
         # Keep the first columns immediately usable, including when the export is empty.
         columns = ["observation_id", "entity", "direct_subject", "direct_subject_status", "target_subject",
                    "field", "value", "unit", "conditions", "statistic", "purpose", "delivery", "source_record"]
@@ -261,7 +269,7 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
         _csv_file(stage / "observations.csv", columns, details)
         stage.rename(target)
     except BaseException:
-        for name in ("dataset.json", "lineage.json", "main.csv", "observations.csv"):
+        for name in ("dataset.json", "lineage.json", "main.csv", "main.partial.csv", "observations.csv"):
             (stage / name).unlink(missing_ok=True)
         stage.rmdir()
         raise

@@ -21,6 +21,8 @@ niceextract demo --output result.json
 
 Open `result.json` in the current folder. The demo replays fixed responses for a research excerpt and a purchase request. In the research example, sample A has the same pressure, 12 bar, at 25 °C and 50 °C. Each candidate keeps its temperature and source sentence. [Source passage](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/src/niceextract/examples/ccus.txt) · [Saved research example](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/examples/ccus-result.json)
 
+To use the newer GitHub build with parallel extraction, install `niceextract` from the [v0.1.0a4 tag](https://github.com/CharlieKyan/NiceExtract/tree/v0.1.0a4) with `python -m pip install "niceextract @ git+https://github.com/CharlieKyan/NiceExtract.git@v0.1.0a4"`.
+
 If you already downloaded the wheel, run `python -m pip install ./niceextract-0.1.0a1-py3-none-any.whl` in its download folder. The release also includes the source distribution and SHA-256 checksums. [Release files](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a1)
 
 ## Why NiceExtract?
@@ -54,7 +56,7 @@ These synthetic examples show how the choice of task changes what you extract. Y
 
 ## Use your own documents
 
-Keep two files side by side. `paper.md` contains the document you want to process, saved as UTF-8 text or Markdown. `task.json` describes what to collect and can be reused across papers. If you start from a PDF, convert it first and check that the tables you need are preserved as Markdown or HTML tables. [Table extraction guide (in Chinese)](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/docs/TABLE_EXTRACTION.md)
+Keep two files side by side. `paper.md` contains the document you want to process, saved as UTF-8 text or Markdown. `task.json` describes what to collect and can be reused across papers. For the GitHub version, install the optional local MinerU integration to accept PDFs directly. Repeat `--input` or pass a directory to process several papers in one run. See [PDF and directory input](docs/pdf-input.md) and [parallel extraction](docs/EXECUTION.md#并行抽取多篇论文和多个任务). [Table extraction guide (in Chinese)](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/docs/TABLE_EXTRACTION.md)
 
 ### Define a task and label examples
 

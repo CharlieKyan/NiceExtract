@@ -16,5 +16,6 @@ def test_table_entry_acceptance_script(tmp_path):
     assert summary['passed'] and summary['real_model_calls'] == summary['network_attempts'] == 0
     assert summary['record_count'] == 3 and summary['table_count'] == 2 and summary['isolated_records'] == 1
     assert summary['resume_new_calls'] == 2 and summary['completed_resume_new_calls'] == 0
-    assert summary['synthetic_backend_generate_calls'] == 4 and summary['cli_exit_status'] == 2
+    assert summary['synthetic_backend_generate_calls'] == 7 and summary['cli_exit_status'] == 2
+    assert summary['batch_review_jobs'] == 1
     assert summary['historical_artifacts_unchanged']

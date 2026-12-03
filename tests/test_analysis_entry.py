@@ -317,3 +317,44 @@ def test_cli_review_continuation_never_overrides_incomplete_extraction(
     manifest = json.loads((output / "diagnostics/manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == manifest_status and manifest["analysis_status"] == "partial"
     assert ("Exit code 3" in capsys.readouterr().err) is (expected_code == 3)
+
+
+@pytest.mark.parametrize("unfinished,code,status", [
+    ("review_required", 4, "partial_execution"),
+    ("transport_error", 2, "analysis_incomplete"),
+    ("interrupted", 130, "analysis_incomplete"),
+])
+def test_failed_fallback_and_verification_report_both_outcomes(tmp_path, monkeypatch, unfinished, code, status):
+    import httpx
+    from niceextract import analysis_export
+    from niceextract.errors import BackendError
+
+    class BrokenTableBackend(Backend):
+        def generate(self, request):
+            if request.chunk_id.startswith("fallback-"):
+                raise BackendError("Synthetic timeout", attempts=1, code="timeout")
+            return super().generate(request)
+
+    text = TEXT + "\n\n| A | B |\n| --- | --- |\n| 1 | 2 | 3 |"
+    result = extract(text, TASK, backend=BrokenTableBackend())
+    assert result.format_status == "partial_execution"
+    analysis = review_only_analysis()
+    analysis["source_format_status"] = result.format_status
+    if unfinished != "review_required":
+        analysis["jobs"][1].update(status="failed", error_code=unfinished)
+    result.analysis = analysis
+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: pytest.fail("Unexpected network"))
+    monkeypatch.setattr(cli, "extract", lambda *a, **k: result)
+    monkeypatch.setattr(analysis_export, "save_analysis", lambda *a, **k: None)
+    monkeypatch.setenv("NICEEXTRACT_API_KEY", "synthetic-check-key")
+    source, task, output = tmp_path / "source.md", tmp_path / "task.json", tmp_path / "run"
+    source.write_bytes(text.encode())
+    task.write_text(json.dumps(TASK), encoding="utf-8")
+    assert cli.main(["extract", "--input", str(source), "--task", str(task),
+                     "--base-url", "https://synthetic.invalid/v1", "--model", "synthetic-model",
+                     "--structured-output", "json_object", "--output-dir", str(output), "--progress", "quiet"]) == code
+    manifest = json.loads((output / "diagnostics/manifest.json").read_bytes())
+    assert manifest["status"] == status and manifest["analysis_status"] == "partial"
+    assert manifest["format_status"] == "partial_execution"
+    assert manifest["chunk_failures"] == result.chunk_failures
+    assert json.loads((output / "result.json").read_bytes())["chunk_failures"] == result.chunk_failures

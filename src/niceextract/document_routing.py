@@ -13,8 +13,43 @@ from .structure import build_structure, validate_structure
 ROUTING_REVISION = "dev33-table-windows-1"
 
 
+def routing_revision(structure):
+    if any(not table.cells for table in structure.tables):
+        return "table-grid-text-fallback-v1"
+    return ROUTING_REVISION
+
+
+def table_fallbacks(structure, table_mode):
+    """Describe text-routed tables with original source coordinates and one-based pages."""
+    if structure is None or table_mode != "auto":
+        return []
+    summaries = []
+    for table in structure.tables:
+        if table.cells:
+            continue
+        prefix = table.table_id + ":"
+        reason = next((item[len(prefix):] for item in structure.diagnostics if item.startswith(prefix)),
+                      "invalid_cell_grid")
+        if prefix + "unclosed_html_table" in structure.diagnostics:
+            # The opening offset is known; the parser conservatively owns the rest
+            # of the document. Do not imply that EOF was a verified table boundary.
+            reason = "unclosed_html_table_to_eof"
+        page = table.page_idx + 1 if table.page_idx is not None else None
+        if page is None and structure.pdf_source is not None:
+            page = structure.pdf_source.page_for(table.span.start, table.span.end)
+        summaries.append(dict(table_id=table.table_id, start=table.span.start, end=table.span.end,
+                              page=page, reason=reason, route="text_review"))
+    return summaries
+
+
 def is_table_chunk(chunk: DocumentChunk) -> bool:
     return re.fullmatch(r"table-[0-9]{4,}(?:\.[12])*", chunk.chunk_id) is not None
+
+
+def fallback_table_id(chunk_id: str) -> str | None:
+    if chunk_id.startswith("fallback-"):
+        return "table-" + chunk_id.partition(".")[0].removeprefix("fallback-")
+    return None
 
 
 def routing_structure(text: str, table_mode: str, structure=None):
@@ -27,11 +62,6 @@ def routing_structure(text: str, table_mode: str, structure=None):
     validate_structure(text, detected)
     if not detected.tables:
         return None
-    for table in detected.tables:
-        if not table.cells:
-            raise ConfigurationError(
-                f"Table {table.table_id} has no valid cell grid; automatic table routing cannot proceed. "
-                "Inspect the structure diagnostics and original input before running extraction.")
     return detected
 
 
@@ -64,6 +94,11 @@ def table_input_for_chunk(text: str, chunk: DocumentChunk, structure=None) -> di
                 "ref": f"{segment.role}-{span.start}", "kind": segment.role,
                 "quote": text[span.start:span.end], "start": span.start, "end": span.end,
             })
+    # A supplied caption/footnote may itself point inside a different, damaged table.
+    damaged = [t.span for t in detected.tables if not t.cells]
+    if damaged:
+        table_input["entries"] = [entry for entry in table_input["entries"] if not any(
+            entry["start"] < span.end and span.start < entry["end"] for span in damaged)]
     if window:
         from .table_windows import add_table_window
         return add_table_window(table_input, chunk)
@@ -73,7 +108,7 @@ def table_input_for_chunk(text: str, chunk: DocumentChunk, structure=None) -> di
 def plan_routed_chunks(text, task, generation, options, *, max_chars, table_rows_per_chunk,
                        context, structure) -> list[DocumentChunk]:
     """Keep each table atomic; use the existing planner for the remaining prose."""
-    from .planning import plan_chunks
+    from .planning import fallback_text_spans, plan_chunks
 
     context = context or ContextOptions()
     parts = []
@@ -91,41 +126,52 @@ def plan_routed_chunks(text, task, generation, options, *, max_chars, table_rows
                                  for span in chunk.segments]))
 
     cursor = 0
-    for index, table in enumerate(structure.tables, 1):
+    for table in structure.tables:
         prose(cursor, table.span.start)
-        parts.append((index, [table.span]))
+        if table.cells:
+            parts.append((table.table_id, [table.span]))
+        else:
+            spans = fallback_text_spans(text, table.span, max_chars)
+            root_id = table.table_id.replace("table-", "fallback-", 1)
+            for index, span in enumerate(spans, 1):
+                key = root_id if len(spans) == 1 else f"{root_id}.{index}"
+                parts.append((key, [span]))
         cursor = table.span.end
     prose(cursor, len(text))
 
     # Whitespace belongs to a neighboring owned range, never to an extra model call.
     packed, leading = [], []
-    for table_index, spans in parts:
+    for key, spans in parts:
         if not any(text[span.start:span.end].strip() for span in spans):
             if packed:
-                previous_index, previous_spans = packed[-1]
-                packed[-1] = (previous_index, merge_spans([*previous_spans, *spans]))
+                previous_key, previous_spans = packed[-1]
+                packed[-1] = (previous_key, merge_spans([*previous_spans, *spans]))
             else:
                 leading.extend(spans)
             continue
-        packed.append((table_index, merge_spans([*leading, *spans])))
+        packed.append((key, merge_spans([*leading, *spans])))
         leading = []
 
     result = []
     prose_index = 0
-    for table_index, spans in packed:
-        if table_index is None:
+    for key, spans in packed:
+        if key is None:
             prose_index += 1
             chunk_id = f"prose-{prose_index:04d}"
             policy = context
+        elif key.startswith("fallback-"):
+            # Isolate the original text. Adjacent tables supply no headers or evidence.
+            chunk_id = key
+            policy = ContextOptions()
         else:
-            chunk_id = f"table-{table_index:04d}"
+            chunk_id = key
             # These are the same mandatory heading/caption/footnote sources as A's input.
             policy = (context if task.statement_protocol == "source-v2" and context.mode == "neighbors"
                       else ContextOptions(mode="structure"))
         base = DocumentChunk(chunk_id=chunk_id, text="".join(text[s.start:s.end] for s in spans),
                              segments=spans, body_segments=spans)
         chunk = enrich_chunk(text, base, structure, policy)
-        if table_index is None and any(
+        if key is None and any(
                 segment.start < table.span.end and table.span.start < segment.end
                 for segment in chunk.segments for table in structure.tables):
             raise ConfigurationError("Prose routing leaked a table source range.")

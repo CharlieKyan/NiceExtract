@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from threading import RLock, local
 from typing import Any, Literal
 
 import httpx
@@ -27,6 +28,16 @@ _RESERVED_OPTIONS = frozenset({
     "tools", "tool_choice", "functions", "function_call", "max_tokens",
     "max_completion_tokens", "temperature", "api_key", "authorization", "headers", "base_url",
 })
+
+
+class _BorrowedTransport(httpx.BaseTransport):
+    """A request's client must not close a caller's shared transport."""
+
+    def __init__(self, transport: httpx.BaseTransport):
+        self._transport = transport
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._transport.handle_request(request)
 
 
 def _validate_provider_options(options: dict[str, Any] | None) -> dict[str, Any]:
@@ -158,6 +169,8 @@ class OpenAICompatibleBackend:
         self._transport = transport
         self._sleep = sleep_fn
         self._trace = trace
+        self._request_state = local()
+        self._tls_lock = RLock()
         self.effective_tls_mode: str | None = None
         self.probe_requests = 0
         self.last_probe_requests = 0
@@ -165,6 +178,30 @@ class OpenAICompatibleBackend:
         self._tls_selection: tuple[tuple, str] | None = None
         if trace is not None and api_key:
             trace.add_secrets(api_key, api_key.strip())
+
+    @property
+    def last_connection_observations(self):
+        return getattr(self._request_state, "observations", [])
+
+    @last_connection_observations.setter
+    def last_connection_observations(self, value):
+        self._request_state.observations = value
+
+    @property
+    def last_probe_requests(self):
+        return getattr(self._request_state, "probe_count", 0)
+
+    @last_probe_requests.setter
+    def last_probe_requests(self, value):
+        self._request_state.probe_count = value
+
+    @property
+    def effective_tls_mode(self):
+        return getattr(self._request_state, "tls_mode", None)
+
+    @effective_tls_mode.setter
+    def effective_tls_mode(self, value):
+        self._request_state.tls_mode = value
 
     def __repr__(self) -> str:
         return (
@@ -287,10 +324,17 @@ class OpenAICompatibleBackend:
             headers["Authorization"] = f"Bearer {self._api_key}"
         started = time.perf_counter()
         self.effective_timeout = bounded_timeout(self.timeout, self.read_timeout)
-        self._select_tls(request, started)
+        with self._tls_lock:
+            self._select_tls(request, started)
+        transport = self._transport
+        if transport is not None:
+            from .parallel_runtime import current_run
+
+            if current_run() is not None:
+                transport = _BorrowedTransport(transport)
         with httpx.Client(
             timeout=self.effective_timeout,
-            transport=self._transport,
+            transport=transport,
             verify=tls_context(self.effective_tls_mode) if self.effective_tls_mode in ("auto", "1.2") else True,
             follow_redirects=False,
         ) as client:
@@ -428,7 +472,8 @@ class OpenAICompatibleBackend:
     def _transport_failure(self, exc: Exception, request: ExtractionRequest,
                            attempt: int, *, started: float, preflight: bool = False,
                            observation: dict[str, Any] | None = None) -> tuple[dict[str, Any], str | None]:
-        self._tls_selection = None
+        with self._tls_lock:
+            self._tls_selection = None
         diagnostic = transport_details(exc, tls_mode=self.tls_mode, attempt=attempt)
         active_timeout = httpx.Timeout(5.0) if preflight else self.effective_timeout
         diagnostic.update(custom_transport=self._transport is not None,

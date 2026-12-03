@@ -92,7 +92,7 @@ def apply_shared_settings(doc, resolved, spans, model_rows, allows_settings, tab
     groups = _member_groups(doc, spans, model_rows)
     if not groups:
         return
-    inventories = table_type_lists(doc.source, doc.observations)
+    inventories = table_type_lists(doc.source, doc.observations, doc.table_fallbacks)
     attributed = defaultdict(set)
     for other in doc.observations:
         attributed[other["record_type"]].update((other.get("subject_id"), other.get("entity")))
@@ -121,7 +121,8 @@ def apply_shared_settings(doc, resolved, spans, model_rows, allows_settings, tab
                     and proof["end"] <= inventory["start"] and not _SEP.search(category)
                     and not re.search(r"-free\b|without|or\b|除外|或|不足|缺失", category, re.I)):
                 continue
-            references = table_reference(doc.source, path["table_start"], proof, _SETTING_TABLE)
+            references = table_reference(doc.source, path["table_start"], proof, _SETTING_TABLE,
+                                         table_fallbacks=doc.table_fallbacks)
             if not references or _OTHER_TABLE_USE.search(references[-1]["quote"]):
                 continue
             reference = doc.sentence(references[0]["start"], references[0]["end"])

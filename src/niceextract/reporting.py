@@ -10,7 +10,7 @@ import re
 import string
 
 from .diagnostics import redact_text
-from .models import EvidenceRef, ExtractionResult
+from .models import EvidenceRef, ExtractionResult, PdfSource
 from .evidence import is_missing
 from .expert_review import render_review_index
 
@@ -28,9 +28,14 @@ def _cell(value: str, secrets: Iterable[str]) -> str:
     return text.replace("\n", "<br>")
 
 
-def _location(evidence: EvidenceRef) -> str:
+def _pdf_page(pdf: PdfSource | None, start: int, end: int) -> str:
+    page = pdf.page_for(start, end) if pdf is not None else None
+    return f"（PDF 第 {page} 页）" if page is not None else ""
+
+
+def _location(evidence: EvidenceRef, pdf: PdfSource | None = None) -> str:
     if evidence.status in {"matched", "normalized"} and evidence.start is not None and evidence.end is not None:
-        return f"[{evidence.start}, {evidence.end})"
+        return f"[{evidence.start}, {evidence.end})" + _pdf_page(pdf, evidence.start, evidence.end)
     if evidence.source_matches:
         locations = "; ".join(f"[{match.span.start}, {match.span.end})" for match in evidence.source_matches[:5])
         if len(evidence.source_matches) > 5:
@@ -91,6 +96,24 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
         "字段状态：reported＝已报告；not_reported＝未报告；not_applicable＝任务声明不适用；required_missing＝必要信息缺失。", "",
         "关联检查仅覆盖任务配置的相同比较值，尚未实现完整的不同值矛盾检测；没有关联不表示没有冲突。", "",
     ]
+    if result.pdf_source is not None:
+        lines += [f"原始 PDF 共 {result.pdf_source.page_count} 页，SHA-256 为 {cell(result.pdf_source.sha256)}。",
+                  "引文位置对应转换后的 Markdown；可核对的物理页码从第 1 页起算。", ""]
+    if result.table_fallbacks:
+        entries = ["## 表格转为文本复核", "",
+                   "请对照原表核对表头、数值和单位。各表的待复核候选和原文引句保存在 "
+                   "`result.json` 的 `table_fallbacks[].candidates` 中。", ""]
+        for table in result.table_fallbacks:
+            page = f"第 {table['page']} 页，" if table.get("page") is not None else ""
+            entries.append(f"- {cell(table['table_id'])}　{page}原文字符 [{table['start']}, {table['end']})，"
+                           f"{cell(table['reason'])}，待复核候选 {len(table.get('candidates', []))} 条。")
+        lines[2:2] = [*entries, ""]
+    if result.chunk_failures:
+        missing = ["## 抽取未完成", "", "以下任务未取得可用结果，位置使用原文字符偏移。", ""]
+        for failure in result.chunk_failures:
+            spans = ", ".join(f"[{s['start']}, {s['end']})" for s in failure["body_segments"])
+            missing.append(f"- {cell(failure['chunk_id'])}　{spans}　{cell(failure['code'])}")
+        lines[2:2] = [*missing, ""]
     if result.table_results:
         rereads = sum(table.chunk_id.endswith(".coverage") for table in result.table_results)
         windows = sum(table.chunk_id != table.table_id for table in result.table_results) - rereads
@@ -174,7 +197,7 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
         ]
         for name, field in candidate.fields.items():
             value = json.dumps(field.value, ensure_ascii=False, allow_nan=False)
-            cells = (name, value, field.evidence.quote, field.evidence.status, _location(field.evidence),
+            cells = (name, value, field.evidence.quote, field.evidence.status, _location(field.evidence, result.pdf_source),
                      candidate.field_status.get(name, "未记录（旧结果）"))
             lines.append("| " + " | ".join(cell(item) for item in cells) + " |")
         lines.append("")
@@ -205,7 +228,7 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
             if measurement.unit_context is not None:
                 fragments.append(("表头上下文（不代表列关联通过）", measurement.unit_context))
             for role, evidence in fragments:
-                cells = (role, evidence.quote, evidence.status, _location(evidence))
+                cells = (role, evidence.quote, evidence.status, _location(evidence, result.pdf_source))
                 lines.append("| " + " | ".join(cell(item) for item in cells) + " |")
             lines.append("")
             for role, evidence in fragments:
@@ -221,7 +244,7 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
                 components.extend((f"单位 {index}", unit) for index, unit in enumerate(binding.units, 1))
                 for role, evidence in components:
                     lines.append("| " + " | ".join(cell(item) for item in
-                                                  (role, evidence.quote, _location(evidence))) + " |")
+                                                  (role, evidence.quote, _location(evidence, result.pdf_source))) + " |")
                 if measurement.unit.status == "ambiguous":
                     lines.append("")
                     lines.append("单位字符串存在多个原文位置；上述绑定说明它们与范围端点的关系，未合并或猜选位置。")
@@ -245,10 +268,12 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
 
 def _table_result_lines(result: ExtractionResult, cell) -> list[str]:
     from .table_reporting import table_check_label
+    from .table_routes import _resolve
     lines = ["## 表格抽取结果", "",
              "定位成功说明引用在原文中；字面检查核对数字或单位是否完整。局部位置规则只检查同行、同列等关系，"
              "不证明对象、共享单位或累计成员的科学归属。科学核验未运行。", ""]
     for table in result.table_results:
+        entries = {entry["ref"]: entry for entry in table.evidence["table_input"]["entries"]}
         window = table.chunk_id != table.table_id
         label = "定向补读" if table.chunk_id.endswith(".coverage") else "窗口"
         title = (f"原表 {cell(table.table_id)} · {label} {cell(table.chunk_id)}" if window else cell(table.table_id))
@@ -273,7 +298,18 @@ def _table_result_lines(result: ExtractionResult, cell) -> list[str]:
                       "| --- | --- | --- | --- | --- | --- |"]
             for name, binding in record["fields"].items():
                 checks = record["field_checks"][name]
-                quotes = "; ".join(s["ref"] + ": " + s["quote"] for s in binding["sources"])
+                cited = []
+                for selection in binding["sources"]:
+                    citation = selection["ref"] + ": " + selection["quote"]
+                    if result.pdf_source is not None:
+                        try:
+                            located = _resolve(selection, entries)
+                        except ValueError:
+                            pass  # Keep unresolved model quotes visible without assigning a page.
+                        else:
+                            citation += _pdf_page(result.pdf_source, located["selected_start"], located["selected_end"])
+                    cited.append(citation)
+                quotes = "; ".join(cited)
                 values = (name, json.dumps(binding["value"], ensure_ascii=False), quotes,
                           table_check_label(checks["quote_location"]), table_check_label(checks["literal_check"]),
                           table_check_label(checks["relation_check"]))
@@ -290,7 +326,8 @@ def _table_result_lines(result: ExtractionResult, cell) -> list[str]:
         lines += ["#### 表格原文索引", "", "以下是模型实际收到的原格、标题、表题和脚注；位置相对完整输入论文。", "",
                   "| 编号 | 类型 | 原文位置 | 原文 |", "| --- | --- | --- | --- |"]
         for entry in table.evidence["table_input"]["entries"]:
-            values = (entry["ref"], entry["kind"], f"[{entry['start']}, {entry['end']})", entry["quote"])
+            location = f"[{entry['start']}, {entry['end']})" + _pdf_page(result.pdf_source, entry["start"], entry["end"])
+            values = (entry["ref"], entry["kind"], location, entry["quote"])
             lines.append("| " + " | ".join(cell(value) for value in values) + " |")
         lines.append("")
     return lines

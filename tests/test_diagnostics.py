@@ -240,7 +240,7 @@ def test_cli_trace_masks_all_configured_keys_before_saving_the_task(tmp_path, mo
                  "--api-key-env", "FIXTURE_PRIMARY_KEY", "--fallback-base-url", "https://backup.example/v1",
                  "--fallback-model", "backup-model", "--fallback-api-key-env", "FIXTURE_BACKUP_KEY"]
         # Fail after configuration, while retaining the diagnostic trail.
-        source = source.with_suffix(".pdf")
+        source = source.with_suffix(".bin")
         source.write_bytes(b"Synthetic unsupported input.")
     env_file.write_text("".join(f"{name}={value}\n" for name, value in env.items()), encoding="utf-8")
     task.write_text(json.dumps({**TASK, "description": " ".join(keys)}), encoding="utf-8")

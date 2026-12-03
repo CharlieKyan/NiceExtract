@@ -1,5 +1,17 @@
 # 分块、调用预算与恢复
 
+## 并行抽取多篇论文和多个任务
+
+重复提供 `--input` 或 `--task`，每篇论文运行所有指定任务。正文块、原始表格、重试和已启用的分析共享 `--max-concurrency` 个模型请求位。每项任务的累计调用预算独立计算。批次默认上限为 4。单篇单任务可以显式开启并行，设为 1 可以串行执行。
+
+```text
+niceextract extract --input examples/parallel/paper_a.md --input examples/parallel/paper_b.md --task examples/parallel/basin_layers.json --task examples/parallel/grid_parameters.json --model offline --base-url https://example.invalid/v1 --max-concurrency 4 --check
+```
+
+Python 入口使用 `extract(text=[doc_a, doc_b], task=[task_a, task_b], max_concurrency=4, output_dir="run")`。返回列表按文档和任务的输入顺序排列，每项包括从零开始的 `document_index` 和 `task_index`、`status`、`result`、`output_dir` 和 `error`。单篇单任务返回一个 `ExtractionResult`。内置的按位置回放保持顺序，自定义并发后端应按请求分别返回答案。并行时，调用者负责关闭自己传入的 HTTP transport，并保证它支持多线程请求。
+
+部分完成时查看相应任务的 `chunk_failures` 和诊断文件。恢复时指定原论文、任务、模型、该项的检查点和新的输出目录。结果未知的在途请求会保留已消耗的预算，等待核对。使用 `python scripts/parallel_acceptance.py` 可用合成文档和本机模拟 HTTP 对照串行和并行结果。
+
 dev33补齐自动表格路线的已知截断细分与恢复：原表按物理行／单元格二分，每个子窗口只负责自己的观测，完整原表仍是共享上下文。父块与子块共同计费、共同受预算限制，旧成功块不重发。详见[表格恢复边界](TABLE_EXTRACTION.md#预算格式错误与恢复)。这不会判断观测的科学含义或把对象标签归并成数据库实体。
 
 以下正文规划机制沿用dev20。当前普通Python模型入口默认启用执行管理；固定后端默认预算为初始块数三倍，自动适配入口为N＋2。表格初始仍为整表，只有明确长度截断才启用窗口；正文的最小字符数不阻止短而密集的表格按单元格细分。

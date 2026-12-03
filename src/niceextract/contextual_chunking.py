@@ -133,6 +133,13 @@ def enrich_chunk(text: str, chunk: DocumentChunk, structure, context: ContextOpt
                         diagnostics.append(role + "_exceeds_sentence_budget")
                     else:
                         add(role, selected)
+    # A PDF sidecar may assign a heading/caption inside a damaged table to a
+    # different chunk. It cannot supply evidence on the normal table/prose route.
+    if extras and chunk.chunk_id.startswith(("prose-", "table-")):
+        damaged = [table.span for table in structure.tables if not table.cells]
+        if damaged:
+            extras = [item for item in extras if not any(
+                item.span.start < span.end and span.start < item.span.end for span in damaged)]
     # Keep scope boundaries: merging a context/body seam could validate a quote
     # that the model was never shown as a single passage.
     points = sorted({point for span in [*body, *(item.span for item in extras)]

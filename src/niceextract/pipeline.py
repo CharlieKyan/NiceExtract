@@ -14,12 +14,14 @@ from typing import Any, get_args
 from pydantic import Field, PrivateAttr, StrictStr, ValidationError
 
 from .chunking import chunk_document
+from .chunk_dispatch import dispatch_chunks, run_inline
 from .contextual_chunking import coverage_report
 from .errors import BackendError, ConfigurationError, InvalidResponseError, TaskValidationError
 from .diagnostics import RunTrace
 from .automatic import AutomaticBackend, ModelConnection, build_automatic_backend
 from .documents import Document
 from .execution import ExecutionSession, check_resume_paths, prepare_execution
+from .parallel_runtime import ExtractionJobResult, current_run, parallel_inputs
 from .identity import can_ground_fields, grounded_candidate_id
 from .evidence import ground_quote as _ground_quote, check_measurement, is_missing, link_candidates, rule_matches
 from .json_validation import JSONValidationError, load_json as _load_json
@@ -34,7 +36,7 @@ from .models import (
     BackendResponse, Candidate, CheckResult, ContextOptions, ContextPassage, ContractModel, DocumentChunk, EvidenceRef,
     ExtractionBackend, ExtractionRequest, ExtractionResult, FieldValue, NameHandling, RowRelationProposal,
     ExecutionOptions, GenerationOptions, MeasurementInput, OutputProtocol, ReviewItem, RunInfo, Scalar, SourceInfo, TaskSpec,
-    TableExtractionResult, StatementBasis, ReportedUse, ModelValueRole,
+    TableExtractionResult, StatementBasis, ReportedUse, ModelValueRole, only_table_fallback_failures,
 )
 
 
@@ -399,7 +401,8 @@ def _validated_response(
     generation: GenerationOptions,
     session: ExecutionSession | None = None,
     table_input: dict | None = None,
-) -> tuple[_RawResponse | dict, list[BackendResponse]]:
+    call_counts: dict | None = None,
+):
     """Regenerate only locally rejected output, keeping each attempt auditable."""
     output_protocol = output_protocol_for_backend(backend)
     request = _request(task, chunk, generation, output_protocol)
@@ -443,8 +446,15 @@ def _validated_response(
                 trace.describe_artifact(f"prompts/{stem}.{suffix}", role)
         # HTTP, envelope, refusal and truncation failures do not trigger a format retry.
         try:
-            response = backend.generate(request)
+            response = yield backend, request
         except BackendError as exc:
+            if call_counts is not None:
+                call_counts["attempts"] += exc.attempts
+                metadata = getattr(exc, "response_metadata", None)
+                if metadata is not None:
+                    call_counts["responses"] += 1
+                    for name, count in (metadata.get("usage") or {}).items():
+                        call_counts["usage"][name] = call_counts["usage"].get(name, 0) + count
             if session is not None:
                 session.backend_failed(exc)
             if trace is not None and format_attempt > 1:
@@ -454,6 +464,11 @@ def _validated_response(
                 trace.stage = failed_stage
             raise
         responses.append(response)
+        if call_counts is not None:
+            call_counts["attempts"] += response.attempts
+            call_counts["responses"] += 1
+            for name, count in response.usage.items():
+                call_counts["usage"][name] = call_counts["usage"].get(name, 0) + count
         if session is not None:
             session.observe(response)
         if trace is not None:
@@ -592,14 +607,14 @@ def _validate_cached_responses(task: TaskSpec, session: ExecutionSession, table_
 
 def _validated_automatic_response(task: TaskSpec, chunk: DocumentChunk,
                                   backend: AutomaticBackend, trace: RunTrace | None,
-                                  session, table_input: dict | None = None) -> tuple[_RawResponse | dict, list[BackendResponse]]:
+                                  session, table_input: dict | None = None):
     """Schedule each compatibility attempt through the shared execution ledger."""
     while True:
         route = session.route_for(chunk.chunk_id)
         attempt = session.attempt_session(chunk.chunk_id, route.route_id)
         try:
-            return _validated_response(task, chunk, route.backend, trace, 0,
-                                       route.generation, attempt, table_input=table_input)
+            return (yield from _validated_response(task, chunk, route.backend, trace, 0,
+                                                   route.generation, attempt, table_input=table_input))
         except BackendError as exc:
             if not session.advance(chunk.chunk_id, route.route_id, exc,
                                    allow_retry=table_input is None or not isinstance(exc, InvalidResponseError)):
@@ -608,25 +623,54 @@ def _validated_automatic_response(task: TaskSpec, chunk: DocumentChunk,
 
 def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: ExtractionBackend,
                           trace: RunTrace | None, format_retries: int, generation: GenerationOptions,
-                          session: ExecutionSession | None, table_inputs: dict | None = None,
-                          coverage_checks: dict | None = None, resume_analysis: bool = False):
-    table_inputs = table_inputs or {}
+                          session: ExecutionSession | None, table_inputs: dict,
+                          coverage_checks: dict, chunk_failures: list, call_counts: dict | None,
+                          resume_analysis: bool = False):
+    from .backends import ReplayBackend
+    from .document_routing import fallback_table_id
+    positional_replay = isinstance(backend, ReplayBackend)
+    by_id = {chunk.chunk_id: chunk for chunk in chunks}
+
+    def record_failure(key, exc):
+        chunk = session.chunks[key] if session is not None else by_id[key]
+        receipt = {"chunk_id": key, "kind": "table" if key.removesuffix(".coverage") in table_inputs else "prose",
+                   "code": exc.code, "body_segments": [span.model_dump() for span in
+                                                        (chunk.body_segments or chunk.segments)]}
+        if table_id := fallback_table_id(key):
+            receipt.update(kind="table_fallback", table_id=table_id)
+        chunk_failures.append(receipt)
+        if trace is not None:
+            trace.event("extraction", "chunk_failed", **receipt)
+
     if session is None:
-        for chunk in chunks:
+        def read_plain(key):
+            chunk = by_id[key]
             if trace is not None:
                 trace.write_json(f"chunks/{chunk.chunk_id}.json", chunk.model_dump(mode="json"))
-            raw, responses = _validated_response(task, chunk, backend, trace, format_retries, generation,
-                                                 table_input=table_inputs.get(chunk.chunk_id))
-            yield chunk, raw, responses
+            raw, responses = yield from _validated_response(task, chunk, backend, trace, format_retries, generation,
+                                                           table_input=table_inputs.get(key), call_counts=call_counts)
+            return (chunk, raw, responses), ()
+
+        yield from dispatch_chunks(by_id, read_plain, record_failure, positional_replay=positional_replay,
+                                   isolate_inline=fallback_table_id)
         return
     # Validate ALL reused content before making any new call, even when an
     # earlier pending leaf precedes a damaged cached leaf in document order.
     checked = _validate_cached_responses(task, session, table_inputs)
     session.event("started", **session.summary())
-    queue = session.leaves()
-    while queue:
-        key = queue.pop(0)
+
+    def read_leaf(key):
         chunk = session.chunks[key]
+        node = session.state.nodes[key]
+        if node.parallel_unconfirmed:
+            record_failure(key, BackendError("A previous submission has no confirmed outcome.",
+                                             attempts=0, code="outcome_unknown"))
+            return None, ()
+        if (fallback_table_id(key) and node.status == "failed" and node.calls and not node.parallel_not_sent
+                and node.error_code not in {"truncated_response", "call_budget_exhausted"}):
+            record_failure(key, BackendError("Retaining the previous review-only table failure.",
+                                             attempts=0, code=node.error_code))
+            return None, ()
         if trace is not None:
             trace.write_json(f"chunks/{chunk.chunk_id}.json", chunk.model_dump(mode="json"))
         if key in checked:
@@ -634,8 +678,7 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
             session.event("reused", chunk_id=key)
             if key in getattr(session, "format_recoveries", {}):
                 chunk = DocumentChunk.model_validate(session.format_recoveries[key]["source_chunk"])
-            yield chunk, checked[key], [session.cached[key]]
-            continue
+            return (chunk, checked[key], [session.cached[key]]), ()
         try:
             # A saved truncation has already spent its call. Resume the split,
             # including when the truncated call was a format regeneration.
@@ -644,25 +687,25 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
                     trace.stage = "model_response"
                 raise InvalidResponseError("Resume the saved truncated chunk by subdivision when possible.",
                                            attempts=0, code="truncated_response")
-            if key in table_inputs and session.state.nodes[key].calls and not session.table_retry_allowed(key):
+            if (key in table_inputs and session.state.nodes[key].calls and not session.table_retry_allowed(key)
+                    and not session.state.nodes[key].parallel_not_sent):
                 raise InvalidResponseError("This table already has a failed or interrupted reservation. Inspect its saved response; resume will not resend it.",
                                            attempts=0, code="table_call_already_reserved")
             if isinstance(backend, AutomaticBackend):
-                raw, responses = _validated_automatic_response(task, chunk, backend, trace, session,
-                                                               table_input=table_inputs.get(key))
+                raw, responses = yield from _validated_automatic_response(task, chunk, backend, trace, session,
+                                                                         table_input=table_inputs.get(key))
             else:
-                raw, responses = _validated_response(task, chunk, backend, trace, format_retries, generation, session,
-                                                     table_input=table_inputs.get(key))
+                raw, responses = yield from _validated_response(task, chunk, backend, trace, format_retries,
+                                                               generation, session, table_input=table_inputs.get(key))
         except Exception as exc:
             failed_stage = trace.stage if trace is not None else None
             session.failed(key, exc)
             if (not isinstance(backend, AutomaticBackend) and task.statement_protocol == "source-v2"
-                    and isinstance(exc, InvalidResponseError) and key not in table_inputs):
+                    and isinstance(exc, InvalidResponseError) and key not in table_inputs and not fallback_table_id(key)):
                 from .prose_syntax_retry import split_verified_syntax_failure
                 children = split_verified_syntax_failure(session, key)
                 if children:
-                    queue[0:0] = children
-                    continue
+                    return None, children
             if isinstance(exc, BackendError) and exc.code == "truncated_response":
                 children = session.subdivide(key)
                 if children:
@@ -673,30 +716,34 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
                                 session.text, session.chunks[child_id], session.structure)
                             if trace is not None:
                                 trace.write_json(f"tables/{child_id}/input.json", table_inputs[child_id])
-                    queue[0:0] = children
-                    continue
+                    return None, children
                 if trace is not None:
                     trace.stage = failed_stage
             saved_stage = trace.stage if trace is not None else None
-            session.event("stopped", **session.summary())
+            if not fallback_table_id(key):
+                session.event("stopped", **session.summary())
             if trace is not None:
                 trace.stage = saved_stage
             raise
-        yield chunk, raw, responses
+        return (chunk, raw, responses), ()
+
+    yield from dispatch_chunks(session.leaves(), read_leaf, record_failure, positional_replay=positional_replay,
+                               isolate_inline=fallback_table_id)
     if table_inputs and task.input_materials and coverage_checks is not None:
         yield from _reread_table_gaps(task, session, checked, table_inputs, backend, trace, generation,
-                                      coverage_checks, resume_analysis)
+                                      coverage_checks, resume_analysis, record_failure)
     session.save()
     session.event("finished", **session.summary())
 
 
-def _reread_table_gaps(task, session, checked, table_inputs, backend, trace, generation, checks, resume_analysis):
+def _reread_table_gaps(task, session, checked, table_inputs, backend, trace, generation,
+                       checks, resume_analysis, record_failure):
     from .table_coverage import coverage_targets, filter_reread, remaining_targets
     from .table_windows import filter_window_records
 
     for parent in session.leaves():
         table = table_inputs.get(parent)
-        if not table or session.retry_tables:
+        if not table or session.retry_tables or parent not in session.cached:
             continue
         first = checked.get(parent)
         if first is None:
@@ -709,6 +756,10 @@ def _reread_table_gaps(task, session, checked, table_inputs, backend, trace, gen
         node = session.state.nodes.get(key)
         if key not in checked and node and node.calls:
             check["status"] = node.error_code or "interrupted"
+            if node.parallel_unconfirmed or node.coverage_failure:
+                record_failure(key, BackendError("The coverage reread has no confirmed outcome.",
+                                                 attempts=0, code="outcome_unknown" if node.parallel_unconfirmed
+                                                 else check["status"]))
             session.finish_interrupted_coverage(key, check["status"])
             continue
         if key not in checked and session.state.calls_used >= session.state.max_model_calls:
@@ -733,11 +784,17 @@ def _reread_table_gaps(task, session, checked, table_inputs, backend, trace, gen
                 route = session.route_for(key)
                 adapter, ledger, options = route.backend, session.attempt_session(key, route.route_id), route.generation
             try:
-                parsed, responses = _validated_response(task, chunk, adapter, trace, 0, options, ledger, table_input=local)
+                parsed, responses = run_inline(_validated_response(task, chunk, adapter, trace, 0, options,
+                                                                  ledger, table_input=local))
             except BackendError as exc:
+                if current_run() is not None and not isinstance(exc, InvalidResponseError):
+                    session.state.nodes[key].coverage_failure = True
+                session.failed(key, exc)
                 session.finish_interrupted_coverage(key, exc.code)
                 if not isinstance(exc, InvalidResponseError):
-                    raise
+                    if current_run() is None:
+                        raise
+                    record_failure(key, exc)
                 check["status"] = exc.code
                 continue
         parsed, repeats = filter_reread(parsed, targets, first, table)
@@ -889,10 +946,18 @@ def configure_observation_task(task, *, row_subject=None, dataset_row_subject=No
                                    "row_relation_protocol": relation_protocol if relations else None})
 
 
+@parallel_inputs
 def extract(
-    text: str | Document,
-    task: TaskSpec | dict[str, Any] | None = None,
+    text: str | Document | list[str | Document] | None = None,
+    task: TaskSpec | dict[str, Any] | list[TaskSpec | dict[str, Any]] | None = None,
     *,
+    input_path: str | Path | None = None,
+    recursive: bool = False,
+    mineru_executable: str | Path | None = None,
+    pdf_backend: str = "pipeline",
+    ocr_language: str = "ch",
+    pdf_method: str = "auto",
+    max_concurrency: int | None = None,
     prompt_description: str | None = None,
     field_list: dict[str, str] | None = None,
     field_types: dict | None = None,
@@ -932,8 +997,13 @@ def extract(
     analysis_resume_from: str | Path | None = None,
     retry_analysis_jobs: list[str] | None = None,
     dataset_options: dict | None = None,
-) -> ExtractionResult:
+) -> ExtractionResult | list[ExtractionJobResult]:
     """Extract candidates. Matching evidence does not establish factual validity.
+
+    Lists run each document/task combination and return job results in input order.
+    input_path accepts one PDF, Markdown, UTF-8 text file or directory.
+    Folders return ordered job results. Set recursive=True to include subdirectories.
+    max_concurrency limits all simultaneous model calls in this invocation.
 
     Supply either ``task`` or ``prompt_description`` and a complete ``field_list``
     mapping target names to definitions. Optional annotated ``examples`` guide
@@ -1003,6 +1073,22 @@ def extract(
             raise ConfigurationError("Pass output_dir/progress or a caller-owned trace, not both.")
         if progress is not None and progress not in ("normal", "quiet", "verbose"):
             raise ConfigurationError("progress must be normal, quiet or verbose.")
+        if input_path is not None:
+            from .input_paths import default_path_output, load_source
+            from .run_output import prepare_run_directory
+            path = Path(input_path)
+            source_directory = None
+            if path.suffix.lower() == ".pdf":
+                if trace is None:
+                    output_dir = output_dir or default_path_output(path)
+                    directory = prepare_run_directory(output_dir, resume_from=prior)
+                    source_directory = directory / "source"
+                elif trace.directory is not None:
+                    source_directory = trace.directory / "source"
+                else:
+                    raise ConfigurationError("PDF conversion with a caller-owned trace requires a trace directory.")
+            text = load_source(path, source_directory, prior=prior, executable=mineru_executable,
+                               backend=pdf_backend, language=ocr_language, method=pdf_method)
         task = resolve_task(task, prompt_description=prompt_description,
                             field_list=field_list, examples=examples, field_types=field_types)
         from .field_planning import inherited_preparation, account_preparation, missing_types, prepare_types
@@ -1071,7 +1157,7 @@ def extract(
             from .progress import ConsoleProgress
             from .run_output import prepare_run_directory
 
-            if output_dir is not None:
+            if output_dir is not None and directory is None:
                 directory = prepare_run_directory(output_dir, resume_from=prior)
             console = ConsoleProgress(progress or "normal")
             trace = RunTrace(directory / "diagnostics" if directory is not None else None,
@@ -1123,7 +1209,9 @@ def extract(
             table_mode=table_mode, retry_tables=retry_tables, retry_prose_syntax=retry_prose_syntax, execution_summary=execution_summary,
             resume_analysis=resume_analysis, recover_format_from=recover_format_from,
         )
-        if table_subject is not None:
+        can_verify = (not result.chunk_failures or
+                      only_table_fallback_failures(result.format_status, result.chunk_failures))
+        if table_subject is not None and can_verify:
             from .analysis import build_analysis
 
             # Preserve successful extraction even if analysis is interrupted.
@@ -1146,7 +1234,7 @@ def extract(
                 format_retries=format_retries, retry_failed_jobs=retry_analysis_jobs,
             )
         have_observations = result.analysis is not None and "observations" in result.analysis
-        if have_observations or dataset_options is not None:
+        if have_observations or dataset_options is not None or (table_subject is not None and result.chunk_failures):
             from .dataset import assemble_dataset
             source = text.text if isinstance(text, Document) else text
             result.dataset = assemble_dataset(source, result.model_dump(mode="json"),
@@ -1264,7 +1352,12 @@ def _extract(
         raise TypeError("text must be a string or Document")
     context = context or ContextOptions()
     from .structure import build_structure
+    from .document_routing import fallback_table_id, table_fallbacks
     structure = document.structure or build_structure(text)
+    fallback_metadata = table_fallbacks(structure, table_mode)
+    if trace is not None and fallback_metadata:
+        trace.record_table_fallbacks(fallback_metadata)
+    fallback_tables = {item["table_id"]: dict(item, candidates=[]) for item in fallback_metadata}
     chunk_structure = structure if document.structure is not None or context.mode != "none" else None
     routed_tables = table_mode == "auto" and bool(structure.tables)
     if routed_tables:
@@ -1343,9 +1436,20 @@ def _extract(
     usage: dict[str, int] = {}
     model: str | None = None
     coverage_checks = {}
-    for chunk, raw, responses in _responses_for_chunks(spec, chunks, backend, trace, format_retries, generation, session,
-                                                       table_inputs=table_inputs, coverage_checks=coverage_checks,
-                                                       resume_analysis=resume_analysis):
+    chunk_failures = []
+    call_counts = {"attempts": 0, "responses": 0, "usage": {}} if session is None else None
+    processed = _responses_for_chunks(spec, chunks, backend, trace, format_retries, generation, session,
+                                      table_inputs=table_inputs, coverage_checks=coverage_checks,
+                                      chunk_failures=chunk_failures, call_counts=call_counts, resume_analysis=resume_analysis)
+    if current_run() is not None:
+        # Retries are requested last. Keep candidate IDs and deduplication in source
+        # order, including on the next resume when every response may be cached.
+        completed = list(processed)
+        keys = session.leaves() if session is not None else [chunk.chunk_id for chunk in chunks]
+        order = {key: index for index, key in enumerate(keys)}
+        processed = sorted(completed, key=lambda item: order.get(item[0].chunk_id, len(order)))
+        chunk_failures.sort(key=lambda item: order.get(item["chunk_id"], len(order)))
+    for chunk, raw, responses in processed:
         response_count += len(responses)
         for response in responses:
             request_attempts += response.attempts
@@ -1367,6 +1471,7 @@ def _extract(
                 trace.event("table", "completed", chunk_id=chunk.chunk_id, status=table_result.status,
                             candidate_count=len(table_result.candidates), rejected_count=len(table_result.rejections))
             continue
+        fallback = fallback_tables.get(fallback_table_id(chunk.chunk_id))
         for ordinal, record in enumerate(raw.records):
             if trace is not None:
                 trace.event("validation", "record_started", chunk_id=chunk.chunk_id, ordinal=ordinal)
@@ -1480,7 +1585,7 @@ def _extract(
                 shown = [*chunk.body_segments, *(item.span for item in chunk.context_segments)]
             receipts = locate_relation(record._open_relation or record.row_relation, (
                 (None, segment.start, text[segment.start:segment.end]) for segment in shown))
-            if can_dedup and identifier in dedup:
+            if fallback is None and can_dedup and identifier in dedup:
                 prior = dedup[identifier]
                 if prior.statement_basis != record.statement_basis:
                     prior.statement_basis = "unknown"
@@ -1520,6 +1625,11 @@ def _extract(
                 source_context=[ContextPassage(role=item.role, span=item.span, quote=text[item.span.start:item.span.end])
                                 for item in chunk.context_segments],
             )
+            if fallback is not None:
+                candidate.needs_review = True
+                candidate.checks.append(CheckResult(code="valid_table_grid", passed=False))
+                fallback["candidates"].append(candidate.model_dump(mode="json"))
+                continue
             candidates.append(candidate)
             if can_dedup:
                 dedup[identifier] = candidate
@@ -1551,6 +1661,12 @@ def _extract(
         final_chunks = [session.chunks[key] for key in session.leaves()]
         final_coverage = coverage_report(text, final_chunks, max_chars=max_chunk_chars)
         if trace is not None:
+            if chunk_failures:
+                from .contextual_chunking import merge_spans
+                processed_spans = merge_spans([span for chunk in final_chunks if chunk.chunk_id in session.cached
+                                               for span in (chunk.body_segments or chunk.segments)])
+                final_coverage["processed_body_characters"] = sum(s.end - s.start for s in processed_spans)
+                final_coverage["chunk_failures"] = chunk_failures
             trace.write_json("coverage.json", {"stage": "final", **final_coverage})
         response_count = session.state.response_count
         request_attempts = session.state.request_attempts
@@ -1560,16 +1676,26 @@ def _extract(
     table_errors = any(table.rejections for table in table_results)
     format_status = ("partial_format_error" if candidates or any(table.candidates for table in table_results)
                      else "format_error") if table_errors else "complete"
+    if chunk_failures:
+        format_status = "partial_execution" if response_count else "failed_execution"
+        if session is not None and not session.cached:
+            format_status = "failed_execution"
+    if call_counts is not None:
+        request_attempts = call_counts["attempts"]
+        response_count = call_counts["responses"]
+        usage = call_counts["usage"]
     if execution_summary is not None:
         execution_summary["calls_reserved"] = session.state.calls_used if session is not None else request_attempts
     return ExtractionResult(
         schema_version="0.6" if table_results else "0.5" if automatic else "0.4", task=spec,
         source=SourceInfo(name=source_name, sha256=source_hash, character_count=len(text), document_id=document.document_id),
+        pdf_source=structure.pdf_source,
         candidates=candidates, review=review, links=link_candidates(candidates, spec),
-        table_results=table_results, format_status=format_status,
+        table_results=table_results, table_fallbacks=list(fallback_tables.values()), format_status=format_status,
+        chunk_failures=chunk_failures,
         run=RunInfo(
             backend=backend.name, mode=mode, output_protocol=output_protocol,
-            chunk_count=(len(session.cached) if session else len(chunks)), response_count=response_count,
+            chunk_count=(len(session.cached) if session else len(chunks) - len(chunk_failures)), response_count=response_count,
             candidate_count=len(candidates) + sum(len(table.candidates) for table in table_results), request_attempts=request_attempts,
             model=None if automatic else model, usage=usage, elapsed_seconds=time.perf_counter() - started,
             **provenance,

@@ -55,7 +55,11 @@ class SyntheticBackend:
     def generate(self, request):
         self.calls.append(request.chunk_id)
         payload = json.loads(request.messages[-1]['content'])
-        if 'table' not in payload:
+        if request.chunk_id.startswith('fallback-'):
+            assert 'table' not in payload and '99 g' in payload['source']
+            content = {'records': [{'record_type': 'mass', 'values': {'value': '99'},
+                                    'quotes': {'value': '99 g'}}]}
+        elif 'table' not in payload:
             assert '<table>' not in payload['source'] and '| Sample |' not in payload['source']
             content = PROSE
         else:
@@ -143,11 +147,29 @@ def accept(root: Path) -> dict:
     cli_result = json.loads((cli_root / 'result.json').read_text(encoding='utf-8'))
     assert status == 2 and cli_result['format_status'] == 'partial_format_error'
     assert len(cli_backend.calls) == 1
+
+    papers = root / 'papers'
+    papers.mkdir()
+    papers.joinpath('healthy.md').write_text(HTML, encoding='utf-8')
+    ragged = '<table><tr><td>X</td><td>99 g</td></tr><tr><td>Y</td></tr></table>'
+    papers.joinpath('mixed.md').write_text(ragged + '\n\n' + HTML, encoding='utf-8')
+    batch = root / 'batch'
+    batch_status = cli.main(['extract', '--input', str(papers), '--task', str(root / 'task.json'),
+        '--base-url', 'https://synthetic.invalid/v1', '--model', 'synthetic', '--adapter', 'synthetic',
+        '--output-dir', str(batch), '--progress', 'quiet'], registry=registry)
+    manifest = json.loads((batch / 'batch-inputs.json').read_bytes())
+    assert batch_status == 3 and [job['exit_code'] for job in manifest['jobs']] == [0, 3]
+    [warning] = manifest['needs_attention']
+    assert Path(warning['input']).name == 'mixed.md'
+    mixed = json.loads((Path(warning['output_dir']) / 'result.json').read_bytes())
+    assert not mixed['candidates'] and mixed['table_results'][0]['table_id'] == 'table-0002'
+    [fallback] = mixed['table_fallbacks']
+    assert fallback['table_id'] == 'table-0001' and fallback['candidates'][0]['fields']['value']['value'] == '99'
     return {'record_count': 3, 'prose_records': 1, 'table_records': 2, 'table_count': 2,
             'isolated_records': 1, 'initial_budget_calls': 1, 'resume_new_calls': resume_calls,
             'completed_resume_new_calls': 0, 'cli_exit_status': status, 'cli_synthetic_calls': 1,
             'synthetic_backend_generate_calls': len(backend.calls) + len(cli_backend.calls),
-            'historical_artifacts_unchanged': True}
+            'batch_review_jobs': len(manifest['needs_attention']), 'historical_artifacts_unchanged': True}
 
 
 def main() -> int:
