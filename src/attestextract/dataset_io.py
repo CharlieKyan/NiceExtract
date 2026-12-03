@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
 from .dataset_annotations import display_annotations
+from .dataset_statistics import STATISTIC_LABELS, statistic_series
 from .errors import ConfigurationError
+from .evidence import is_missing
 from .measurement_syntax import _range_match
 from .storage import _reject_constant, _unique_object
 
@@ -129,7 +132,7 @@ def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_
         options["_filing_trace"] = run_dir / "diagnostics"
     data = assemble_dataset(source, result, analysis, **options)
     if output_dir is not None:
-        save_dataset(data, output_dir)
+        save_dataset(data, output_dir, document=result["source"].get("name"))
     return data
 
 
@@ -278,8 +281,100 @@ def _main_rows(data, status_column):
                status_column: "｜".join(dict.fromkeys(annotations))}
 
 
-def save_dataset(data: dict, directory: str | Path) -> Path:
-    """Publish both CSV views and JSON provenance together to a fresh directory."""
+def _annotation_items(value, readings, entity, *, series):
+    items = []
+    uses = {_USE_LABELS.get(obs.get("measurement_use")) or _USE_LABELS.get(obs.get("purpose")) for obs in readings}
+    for obs in readings:
+        subject = obs.get("formal_subject") or {}
+        direct = subject.get("direct_label") or obs.get("reviewed_direct_name")
+        direct = direct or (obs.get("direct") or {}).get("label")
+        is_child = direct != entity or subject.get("id") != subject.get("direct_id")
+        use = _USE_LABELS.get(obs.get("measurement_use")) or _USE_LABELS.get(obs.get("purpose"))
+        statistic = obs.get("statistic")
+        if statistic in (None, "unknown", "unspecified", "value", "point"):
+            statistic = STATISTIC_LABELS.get(obs.get("statistic_kind"))
+        else:
+            statistic = STATISTIC_LABELS.get(statistic, statistic)
+        item = {"value": obs["value"] if series else value}
+        for key, detail in (("unit", obs.get("numeric_unit") or obs.get("unit")),
+                            ("conditions", obs.get("conditions")), ("statistic", statistic),
+                            ("direct_entity", direct if is_child else None),
+                            ("direct_scope", subject.get("direct_scope") if is_child
+                             and subject.get("direct_scope") != subject.get("scope") else None),
+                            ("use", use if len(uses) > 1 or use != _USE_LABELS["measured"] else None)):
+            if not is_missing(detail) and not (key == "direct_scope" and _cell_reference(detail)):
+                item[key] = detail
+        if item not in items:
+            items.append(item)
+    if len(items) > 1 and not series:
+        return [{"value": value, "contexts": [{k: v for k, v in item.items() if k != "value"} for item in items]}]
+    return items or [{"value": value}]
+
+
+def _cell_reference(value):
+    return isinstance(value, str) and re.fullmatch(r"table-\d+-r\d+-c\d+", value)
+
+
+def dataset_annotation(data: dict, *, document: str | None = None) -> dict:
+    """Show the current main rows in order, with only their recorded field qualifiers."""
+    from .dataset_subject_rows import schema_rows
+
+    by_id = {o["observation_id"]: o for o in data["observations"]}
+    label = data.get("subject_label_field")
+    proofs = data["lineage"].get("rows", [])
+    registered = {o["object_id"] for o in data["lineage"].get("objects", ()) if o.get("object_id")}
+    scopes, unscoped_ids = {}, {}
+    for proof in proofs:
+        subject, scope = proof.get("subject_label"), proof.get("scope")
+        if isinstance(subject, str):
+            if isinstance(scope, str) and scope.strip() and not _cell_reference(scope):
+                scopes.setdefault(subject, set()).add(scope)
+            elif proof.get("subject_id") in registered:
+                unscoped_ids.setdefault(subject, set()).add(proof["subject_id"])
+    rows = data["rows"]
+    if data.get("status_column") and (data.get("subject_organization") or data.get("formal_projection")):
+        rows = schema_rows(data)
+    records = []
+    for index, row in enumerate(rows):
+        proof = proofs[index] if index < len(proofs) else {}
+        entity = row.get(label) if label else proof.get("subject_label")
+        record = {"entity": entity}
+        scope = proof.get("scope")
+        if (isinstance(entity, str) and entity == proof.get("subject_label")
+                and isinstance(scope, str) and scope in scopes.get(entity, ())):
+            # A bare mention of the same name does not identify a second object.
+            subject_id = proof.get("subject_id")
+            if len(scopes[entity]) > 1 or (subject_id in registered and unscoped_ids.get(entity, set()) - {subject_id}):
+                record["scope"] = scope
+        if not data.get("formal_projection") and proof.get("status"):
+            record["status"] = proof["status"]
+        fields = {}
+        for field in data["schema"]:
+            value = row.get(field)
+            if field == label or is_missing(value):
+                continue
+            readings = [by_id[oid] for oid in proof.get("cells", {}).get(field, ())
+                        if oid in by_id and by_id[oid].get("field") == field]
+            # Older main tables can combine a range and mean in one cell.
+            # Only expand a series that the existing table actually published.
+            series = len(readings) > 1 and statistic_series(readings) == value
+            if len(readings) > 1 and not series:
+                raw = data["rows"][index][field]
+                readings = [obs for obs in readings if type(obs.get("value")) is type(raw) and obs["value"] == raw]
+            fields[field] = _annotation_items(value, readings, entity, series=series)
+        records.append({**record, "fields": fields})
+    view = {"document": document or data.get("document_id"), "verification": "未人工核实"}
+    if label:
+        view["subject_field"] = label
+    if data.get("extraction_status") in {"partial", "failed"}:
+        view["extraction_status"] = data["extraction_status"]
+    if (data.get("jev_review") or {}).get("errors"):
+        view["review_status"] = "partial"
+    return {**view, "records": records}
+
+
+def save_dataset(data: dict, directory: str | Path, *, document: str | None = None) -> Path:
+    """Publish the readable rows, CSV views and JSON provenance together to a fresh directory."""
     target = Path(directory).absolute()
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"Dataset destination already exists: {target}. Choose a new directory.")
@@ -291,6 +386,9 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
         _json_file(stage / "dataset.json", data)
         _json_file(stage / "lineage.json", data["lineage"])
         partial = data.get("extraction_status") in {"partial", "failed"}
+        view = dataset_annotation(data, document=document)
+        name = "annotation.partial.json" if partial or "review_status" in view else "annotation.json"
+        _json_file(stage / name, view)
         main = "main.partial" if partial else "main"
         status_column = data.get("status_column")
         if status_column:
@@ -326,7 +424,7 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
         _csv_file(stage / "observations.csv", columns, details)
         stage.rename(target)
     except BaseException:
-        for name in ("dataset.json", "lineage.json", "main.csv", "main.annotated.csv",
+        for name in ("dataset.json", "lineage.json", "annotation.json", "annotation.partial.json", "main.csv", "main.annotated.csv",
                      "main.partial.csv", "main.partial.annotated.csv", "observations.csv"):
             (stage / name).unlink(missing_ok=True)
         stage.rmdir()

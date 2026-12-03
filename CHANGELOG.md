@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0.dev68
+
+- Dataset exports include a compact `annotation.json` beside the main CSV. Each record represents one table row and shows the subject and its populated fields, with units and measurement conditions when available. Partial extractions use `annotation.partial.json`. [Reading a main table](docs/dataset-assembly.md#按列清单生成正式主表)
+
 ## 0.1.0.dev67
 
 - Formal rows reuse the verified location of a reading across Markdown range escapes and check qualified percentages at their printed measurement or header. A different experiment can supply a separate, source-linked reading.

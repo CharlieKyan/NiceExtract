@@ -61,6 +61,7 @@ result = extract(input_path="papers/", task=task, backend=backend, output_dir="r
 
 | 要查什么 | 去哪里看 |
 | --- | --- |
+| 想直接读每个主体有什么数据 | 打开 `run/dataset/annotation.json`。每条记录对应主表一行，先看 `entity` 知道是谁，再看 `fields` 里的非空属性。两个同名样品在不同条件下测得的结果仍分行。部分抽取写入 `annotation.partial.json`。运行根目录的 `run/annotation.json` 展示首轮抽取候选。 |
 | 可以直接分析的行 | `main.csv` 按原列序输出。一个主体有一项文字、数值、范围或限值就可成行。抽取部分完成时文件名带 `.partial`。 |
 | 为什么两个相同的设备名分行 | `lineage.json` 的 `rows` 按 CSV 的行序保存测量对象、条件和单元格观测编号。同一行需要共同测量的依据。原文报告两次测试时可保留两行。 |
 | 一个格子为什么属于这台设备 | `rows[].cell_routes` 列出原文位置、引用的观测编号和采用的 JEV 作业编号。`main.annotated.csv` 在对应字段旁显示归属方式。 |
@@ -137,7 +138,7 @@ dev49 提供独立的封闭选择复核入口。先用普通用户命令抽取�
 attestextract review-dataset --input source.md --dataset run/dataset --checkpoint /path/to/Intern-Decision-4B --output-dir final
 ```
 
-打开 `final/main.csv` 查看最终表，在 `final/observations.csv` 或 `final/dataset.json` 中按观测 ID 对照原文、模型选择和交付状态。完整答复、候选集和分数保存在 `dataset.json` 的 `jev_review.items` 中。分数表示模型在本次候选集中的偏好；科研准确率需要与原文、标注独立核对。运行默认使用 CUDA，可传 `--device cpu`。开发所用模型的权重、推理脚本和依赖信息可查阅[模型发布页](https://huggingface.co/internlm/Intern-Decision-4B)。
+打开 `final/annotation.json` 逐行阅读复核后的主表。需要筛选或计算时，可用 `final/main.csv`。同一行在 `lineage.json` 中给出各属性的观测编号，可凭编号在 `final/observations.csv` 或 `final/dataset.json` 里对照原文、模型选择和交付状态。完整答复、候选集和分数保存在 `dataset.json` 的 `jev_review.items` 中。分数表示模型在本次候选集中的偏好；科研准确率需要与原文、标注独立核对。运行默认使用 CUDA，可传 `--device cpu`。开发所用模型的权重、推理脚本和依赖信息可查阅[模型发布页](https://huggingface.co/internlm/Intern-Decision-4B)。
 
 中断后重复命令，默认从输出目录旁的同名 `.sqlite` 文件复用已完成的选择。发生逐项验证错误时，程序将可用结果保存到独立的 `.partial-*` 目录，返回状态码 2。要对照两个完整结果，另选输出目录并通过 `--ledger` 指向同一账本。需要回退时直接打开先前的 `run/dataset/main.csv`；代码基线保留在固定标签 `v0.1.0.dev48`。
 

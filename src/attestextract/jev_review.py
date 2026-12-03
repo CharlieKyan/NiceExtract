@@ -92,7 +92,7 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
         report.update(baseline_rows=len(data["rows"]), final_rows=len(final["rows"]))
         final["jev_review"] = report
         destination = target.with_name(target.name + ".partial-" + uuid4().hex[:8]) if report["errors"] else target
-        save_dataset(final, destination)
+        save_dataset(final, destination, document=source_path.name)
         return destination, report
     if trial_axes:
         raise ValueError("Trial evidence axes require a formal projection.")
@@ -176,5 +176,5 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
                            "subject_checks": len(first_pass), "field_checks": len(field_checks),
                            "items": records}
     destination = target.with_name(target.name + ".partial-" + uuid4().hex[:8]) if failures else target
-    save_dataset(final, destination)
+    save_dataset(final, destination, document=source_path.name)
     return destination, final["jev_review"]

@@ -73,6 +73,20 @@ class _StationBackend:
         return BackendResponse(text=json.dumps(response), model=self.name)
 
 
+def test_readable_filename_uses_the_same_redaction_as_result(tmp_path):
+    from attestextract.diagnostics import RunTrace
+    from attestextract.run_output import save_run_result
+
+    secret = "synthetic-title-marker"
+    result = extract("Station α recorded 3.70 m.", prompt_description="Extract readings",
+        field_list={"signal": "Reported signal height"}, backend=_StationBackend(), source_name=secret + ".txt",
+        dataset_options={"row_subject": "station"}, progress="quiet")
+    save_run_result(result, tmp_path, RunTrace(None, secrets=[secret]))
+    document = json.loads((tmp_path / "dataset" / "annotation.json").read_bytes())["document"]
+    assert document == json.loads((tmp_path / "result.json").read_bytes())["source"]["name"]
+    assert secret not in document
+
+
 def test_new_run_rebuilds_from_disk_offline_preserving_crlf(tmp_path, monkeypatch, capsys):
     import httpx
 
@@ -90,6 +104,11 @@ def test_new_run_rebuilds_from_disk_offline_preserving_crlf(tmp_path, monkeypatc
         backend_identity="synthetic-io-v1", table_subject="stations", dataset_options={"subject_label_field": "station"},
         output_dir=run, progress="quiet")
     assert backend.calls == 2
+    candidate = json.loads((run / "annotation.json").read_bytes())
+    readable = json.loads((run / "dataset" / "annotation.json").read_bytes())
+    assert candidate["document"] == readable["document"] == source.name
+    assert "quarantined" in candidate and "quarantined" not in readable
+    assert len(readable["records"]) == len(result.dataset["rows"])
     assert "dataset" not in result.model_dump(mode="json")
     obs, = result.dataset["observations"]
     assert (obs["entity"], obs["value"]) == ("Station α", "3.70")

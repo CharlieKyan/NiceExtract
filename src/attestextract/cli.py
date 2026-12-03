@@ -491,6 +491,14 @@ def _offline_decisions(args: argparse.Namespace) -> int:
     return code
 
 
+def _show_readable_table(directory):
+    for name in ("annotation.json", "annotation.partial.json"):
+        path = directory / name
+        if path.is_file():
+            print("Readable main table:", path)
+            return
+
+
 def _dataset_summary(dataset: dict) -> str:
     rows = dataset["lineage"]["rows"]
     confirmed = sum(row["delivery"] == "confirmed" for row in rows)
@@ -764,6 +772,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             dataset = assemble_from_files(args.input, args.run_dir, result_path=args.result,
                 analysis_path=args.analysis, output_dir=args.output_dir, raw_only=args.raw_only, **options)
             print(f"Wrote {len(dataset['rows'])} rows and {len(dataset['observations'])} observations to {args.output_dir}")
+            _show_readable_table(args.output_dir)
             print(_dataset_summary(dataset))
             return 0
         if args.command == "supplement-dataset":
@@ -786,6 +795,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                 raise ConfigurationError(f"Local Jev review stopped; completed ledger entries can be reused: {exc}") from exc
             print(f"Wrote {output} | rows {report['baseline_rows']} -> {report['final_rows']} | scored {report['scored']}/{report['queued']} | "
                   f"cached {report['cached']} | errors {report['errors']}")
+            _show_readable_table(output)
             return 2 if report["errors"] else 0
         if args.command == "export-review":
             return _export_review(args)
@@ -1176,7 +1186,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                 save_analysis(result.analysis, args.output.resolve().parent / "analysis", secrets=trace._secrets)
             if result.dataset is not None:
                 from .dataset_io import save_dataset
-                save_dataset(trace._mask(result.dataset), args.output.resolve().parent / "dataset")
+                save_dataset(trace._mask(result.dataset), args.output.resolve().parent / "dataset",
+                             document=trace._mask(result.source.name))
                 if args.progress != "quiet":
                     print(_dataset_summary(result.dataset), file=sys.stderr)
             if trace is not None:
