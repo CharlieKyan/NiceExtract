@@ -20,8 +20,8 @@ from .value_location import locate_value
 def validate_dataset_options(schema, *, identity_fields=(), row_subject=None, field_policies=None,
                              subject_label_field=None, organize_subjects=None, fixed_fields=(),
                              row_policy="legacy", context_fields=()):
-    if row_policy not in ("legacy", "formal"):
-        raise ValueError("row_policy must be legacy or formal.")
+    if row_policy not in ("legacy", "formal", "research"):
+        raise ValueError("row_policy must be legacy, formal or research.")
     if (not isinstance(context_fields, (tuple, list))
             or any(not isinstance(f, str) or f not in schema for f in context_fields)
             or len(set(context_fields)) != len(context_fields) or subject_label_field in context_fields):
@@ -338,10 +338,31 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
         data = organize_dataset(data, source, decisions=subject_decisions, fixed_fields=fixed_fields)
     elif subject_decisions:
         raise ValueError("Subject decisions require subject organization.")
+    if row_policy != "legacy":
+        if row_policy == "research" and analysis is not None and analysis.get("status"):
+            data["source_analysis_status"] = analysis["status"]
+        return project_rows(data, source, row_policy=row_policy, subject_label_field=subject_label_field,
+                            context_fields=context_fields)
+    return data
+
+
+def project_rows(dataset, source, *, row_policy, **options):
+    """Reapply the stored row policy to the same source observations."""
+    if row_policy == "research":
+        from .dataset_research import project_research_rows
+        if options.get("subject_label_field") is None:
+            label = "原文对象"
+            reserved = {*dataset["schema"], *dataset.get("context_columns", {}).values(), dataset.get("status_column")}
+            while label in reserved:
+                label += "_"
+            dataset = {**dataset, "schema": [*dataset["schema"], label], "generated_subject_field": label,
+                       "field_definitions": {**dataset["field_definitions"], label: "The object bearing the reported reading."}}
+            options["subject_label_field"] = label
+        return project_research_rows(dataset, source, **options)
     if row_policy == "formal":
         from .dataset_formal import project_formal_rows
-        return project_formal_rows(data, source, subject_label_field=subject_label_field, context_fields=context_fields)
-    return data
+        return project_formal_rows(dataset, source, **options)
+    raise ValueError(f"Unsupported row projection: {row_policy!r}")
 
 
 def _confirmed_corroborations(observations):
@@ -354,7 +375,7 @@ def _confirmed_corroborations(observations):
 def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpose=None,
                   association_only=False, statistic_kind=None, measurement_use=None,
                   statement_basis=None, citation_status=None, include_pending=None, subject_match="exact",
-                  include_descendants=None, self_only=False):
+                  include_descendants=None, self_only=False, attribution_basis=None, display_citation_status=None):
     """Browse published observations once by either endpoint, with optional provenance filters."""
     if association_only and subject is None:
         raise ValueError("An association-only query needs a subject label or ID.")
@@ -362,7 +383,8 @@ def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpo
             isinstance(subject, str) and subject.strip()):
         raise ValueError("subject_match must be exact, or contains with a nonempty subject.")
     if include_pending is None:
-        include_pending = "annotation_columns" in dataset and "formal_projection" not in dataset
+        include_pending = "research_projection" in dataset or (
+            "annotation_columns" in dataset and "formal_projection" not in dataset)
     if include_descendants is None:
         include_descendants = bool(subject is not None and dataset.get("statement_protocol") == "source-v2")
     from .dataset_hierarchy import SubjectHierarchy, filed_endpoints
@@ -372,9 +394,28 @@ def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpo
             raise ValueError("Browsing descendants requires a subject name or ID.")
         hierarchy = SubjectHierarchy(dataset, subject, subject_match)
     found = []
+    notes = defaultdict(list)
+    if "research_projection" in dataset:
+        for proof in dataset["lineage"]["rows"]:
+            for note in proof.get("research_notes", ()):
+                owners = proof["cells"].get(note["field"], ()) if note["reason"] == "formula_reuse" else [note["observation_id"]]
+                for oid in owners:
+                    if note not in notes[oid]:
+                        notes[oid].append(note)
     for obs in dataset["observations"]:
-        if obs.get("corroborates") or obs.get("formal_duplicate_of"):
+        if observation_notes := notes.get(obs.get("observation_id")):
+            obs = {**obs, "research_notes": observation_notes}
+        if obs.get("corroborates") or obs.get("formal_duplicate_of") or obs.get("research_duplicate_of"):
             continue
+        if obs.get("research_status") == "note_only" and not (exploratory or association_only):
+            continue
+        if attribution_basis is not None or display_citation_status is not None:
+            subject_record = obs.get("research_subject") or obs.get("formal_subject") or {}
+            basis = subject_record.get("basis") or (obs.get("target") or {}).get("statement_basis", "unknown")
+            located = "located" if subject_record.get("evidence") and obs.get("row_ids") else obs.get("citation_status")
+            if attribution_basis is not None and basis != attribution_basis or (
+                    display_citation_status is not None and located != display_citation_status):
+                continue
         if field is not None and obs["field"] != field or purpose is not None and obs["purpose"] != purpose:
             continue
         if statistic_kind is not None and obs.get("statistic_kind") != statistic_kind:
@@ -414,7 +455,7 @@ def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpo
         labels = {v for endpoint in endpoints if endpoint.get("status") == "supported"
                   for v in (endpoint.get("label"), *endpoint.get("alias_names", []))
                   if isinstance(v, str)}
-        if include_pending and obs.get("row_ids"):
+        if include_pending and obs.get("row_ids") and not formal:
             for endpoint in (obs["direct"], *obs.get("filing_subjects", [obs["target"]]),
                              obs.get("reviewed_filing_subject", {})):
                 endpoint_ids.add(endpoint.get("id"))

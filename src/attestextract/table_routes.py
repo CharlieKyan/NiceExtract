@@ -19,7 +19,7 @@ from pydantic import Field, ValidationError, model_serializer, model_validator
 from .models import (ContractModel, ExtractionRequest, GenerationOptions, NameHandling, ReportedUse,
                      RowRelationProposal, Scalar, StatementBasis, TaskSpec, ModelValueRole, ModelPropertyScope)
 from .evidence import is_missing
-from .prompting import (NAME_HANDLING_INSTRUCTIONS, SIMPLE_OBSERVATION_INSTRUCTIONS, VALUE_ROLE_INSTRUCTIONS,
+from .prompting import (name_handling_instructions, SIMPLE_OBSERVATION_INSTRUCTIONS, VALUE_FIRST_INSTRUCTIONS, VALUE_ROLE_INSTRUCTIONS,
                         name_handling_schema, value_role_property, PROPERTY_SCOPE_INSTRUCTIONS, property_scope_schema)
 from .row_relations import (INSTRUCTIONS as RELATION_INSTRUCTIONS, OPEN_RELATION_INSTRUCTIONS, SOURCE_RELATION_INSTRUCTIONS,
                             STATEMENT_INSTRUCTIONS, legacy_relation_mismatch, read_open_relation,
@@ -304,7 +304,12 @@ def _build_table_request(task: dict, table_input: dict, *, chunk_id: str,
     if spec.input_materials is not None:
         instructions += SIMPLE_OBSERVATION_INSTRUCTIONS
         if spec.statement_protocol == "source-v2":
+            instructions += VALUE_FIRST_INSTRUCTIONS
             instructions += (
+                "Read each value cell through its own row and column headers, including merged headings "
+                "and footnote exceptions. Use the owner's original label and its applicable cell reference "
+                "even when the same label occurs in another row. Preserve distinct occasions and roles "
+                "when one object has several values; retain shared settings at their stated scope. "
                 "Check what each field definition asks the value itself to describe. A column heading can name "
                 "a material, category, component or condition while the number underneath measures its amount. "
                 "A bare amount cannot answer a request for the category name. Use the label's own cell as anchor "
@@ -326,7 +331,7 @@ def _build_table_request(task: dict, table_input: dict, *, chunk_id: str,
                     if spec.subject_layout:
                         record["property_scope"] = "unknown"
         if spec.row_subject:
-            instructions += NAME_HANDLING_INSTRUCTIONS
+            instructions += name_handling_instructions(spec)
             if "format_example" in payload:
                 for record in payload["format_example"]["response"]["records"]:
                     record["name_handling"] = "as_reported"

@@ -27,6 +27,11 @@ class Rereading(ContractModel):
     field_applicability: Literal["included", "excluded", "uncertain"] | None = None
     statement_basis: StatementBasis
     reported_use: ReportedUse = "unspecified"
+    source_property: str | None = None
+    conditions: str | None = None
+    review_job_id: str | None = None
+    review_provider_id: str | None = None
+    condition_uncertain: bool = False
     reason: str = Field(min_length=1)
     quote: str = Field(min_length=1)
     start: int = Field(ge=0)
@@ -58,11 +63,18 @@ def apply_reading_review(source, details, review, fields, policies):
         ref = {"fields": ["value", "entity", "unit"], "quote": entry.quote, "location_status": "matched",
                "span": {"start": entry.start, "end": entry.end}}
         if entry.observation_id is None:
+            if entry.source_property:
+                from .dataset_statement_review import supported_statement
+                if not supported_statement(entry.field, fields[entry.field], entry.entity, entry.value,
+                                           entry.source_property, entry.quote, entry.conditions, details):
+                    continue
             same = [o for o in details if o["field"] == entry.field and o.get("entity") == entry.entity
                     and o["value"] == entry.value and o.get("unit") == entry.unit and
                     any((s.get("span") or {}).get("start", len(source)) < entry.end and
                         (s.get("span") or {}).get("end", 0) > entry.start for s in o["source_evidence"])]
             if same:
+                if entry.source_property:
+                    continue
                 raise ValueError("Rereading duplicates a frozen reading; supply its observation_id.")
             oid = "reread-" + digest([review.source_sha256, entry.field, entry.entity, entry.value,
                                       entry.unit, entry.start, entry.end])[:24]
@@ -77,6 +89,14 @@ def apply_reading_review(source, details, review, fields, policies):
                    "conditions": None, "statistic": None, "purpose": "unspecified", "statistic_parts": {},
                    "statistic_kind": None, "filing_subjects": [direct], "value_located": False}
             details.append(obs)
+            for key in ("source_property", "conditions"):
+                term = getattr(entry, key)
+                if term:
+                    if term not in entry.quote:
+                        raise ValueError("The reread property and conditions must occur in the submitted quote.")
+                    obs[key] = term
+            if entry.source_property:
+                obs["value_role"] = "description" if entry.unit is None and isinstance(entry.value, str) else "quantity"
         else:
             oid = entry.observation_id
             obs = existing.get(oid)
@@ -91,6 +111,11 @@ def apply_reading_review(source, details, review, fields, policies):
                                  "previous_basis": obs.get("statement_basis", "unknown"),
                                  "previous_target": obs.get("target"), "previous_use": obs.get("measurement_use"),
                                  "suggested_target": entry.target, "row_applicability": entry.row_applicability}
+        if entry.review_job_id is not None:
+            obs["reading_review"]["job_id"] = entry.review_job_id
+            obs["reading_review"]["provider_id"] = entry.review_provider_id
+        if entry.condition_uncertain:
+            obs["reading_review"]["condition_uncertain"] = True
         if entry.field_applicability is not None:
             obs["reading_review"]["field_applicability"] = entry.field_applicability
         obs.setdefault("reading_reviews", []).append(obs["reading_review"])

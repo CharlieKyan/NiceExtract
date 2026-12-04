@@ -2,7 +2,7 @@
 
 看主表请打开 `run/dataset/annotation.json`，本地 JEV 复核后打开最终输出目录里的 `annotation.json`。每条记录先写主体，再列有值的属性，保留单位和测量条件。运行根目录里的同名文件可查看首轮抽取候选。[主表文件说明](docs/dataset-assembly.md#按列清单生成正式主表)
 
-dev66 可以从 `{"columns": ["设备名称", "温度", "压力"]}` 开始抽取。需要按不同实验分行时，可用 `row_definition` 补一句。先运行 `describe_rows(task)` 即可离线查看主体列。正式主表只含用户要的列，每个有值的格子都能回查读数和归属依据。暂时分不清属于哪台设备的温度仍可在明细里找到。[列清单、主表与本地复核用法](docs/dataset-assembly.md#按列清单生成正式主表)
+用 `{"columns": ["设备名称", "温度", "压力"]}` 即可声明所需字段，也可用 `row_definition` 说明一行代表什么。科研主表先列用户字段，随后列出读数条件、必要的归属说明和出处。运行 `describe_rows(task)` 可以预览主体列。配置 `row_policy="formal"` 可继续生成旧版严格主表。[列清单、主表与本地复核用法](docs/dataset-assembly.md#按列清单生成正式主表)
 
 dev65 会单独处理网格损坏的表，继续抽取其余表格和正文。批次完成后查看 `batch-inputs.json` 的 `needs_attention`，可按文档、表号和页码找到需要复核的内容。[逐表兜底与批量复核](docs/pdf-input.md)
 

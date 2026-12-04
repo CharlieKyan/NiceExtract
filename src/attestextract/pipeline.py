@@ -1178,8 +1178,9 @@ def extract(
             trace = RunTrace(directory / "diagnostics" if directory is not None else None,
                              secrets=[api_key] if api_key else [], on_event=console)
             owns_trace = True
-        if trace is not None and (dataset_options or {}).get("row_policy") == "formal":
-            trace.write_json("row-contract.json", {"protocol": "formal-v1", "options": dataset_options,
+        if trace is not None and (dataset_options or {}).get("row_policy") in ("formal", "research"):
+            protocol = dataset_options["row_policy"] + "-v1"
+            trace.write_json("row-contract.json", {"protocol": protocol, "options": dataset_options,
                                                    "analysis_requested": table_subject is not None}, atomic=True)
         if backend is None:
             backend, options = _selected_backend(

@@ -42,11 +42,13 @@ def unorganized_dataset(dataset):
 def organize_dataset(dataset, source, *, decisions=None, fixed_fields=None):
     """Return a separate, schema-only subject view of a single source-linked dataset."""
     if "formal_projection" in dataset:
-        from .dataset_formal import pre_formal_dataset, project_formal_rows
+        from .dataset import project_rows
+        from .dataset_formal import pre_formal_dataset
         contract = dataset["formal_projection"]
         organized = organize_dataset(pre_formal_dataset(dataset), source, decisions=decisions, fixed_fields=fixed_fields)
-        return project_formal_rows(organized, source, subject_label_field=contract["subject_label_field"],
-                                   context_fields=contract["context_fields"], decisions=contract["decisions"])
+        return project_rows(organized, source, row_policy=contract.get("row_policy", "formal"),
+                            subject_label_field=contract["subject_label_field"],
+                            context_fields=contract["context_fields"], decisions=contract["decisions"])
     previous = dataset.get("subject_organization", {})
     if decisions is None:
         decisions = previous.get("decisions", [])

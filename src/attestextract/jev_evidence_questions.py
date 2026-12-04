@@ -18,11 +18,14 @@ from .value_location import locate_value
 from .verification_sources import eligible_region
 
 
-PROTOCOL = "jev-evidence-questions-v2.2"
-DISPATCH_REVISION = "evidence-dispatch-v3"
+PROTOCOL = "jev-evidence-questions-v2.3"
+DISPATCH_REVISION = "evidence-dispatch-v4"
 AXES = ("direct_owner", "row_subject", "field_fit", "same_measurement", "shared_scope")
 _ASK = {
-    "direct_owner": "Which individual directly bears this particular measured or reported value? A mentioned parent, comparator, or nearby name alone does not establish ownership.",
+    "direct_owner": ("Read the original clause or table path at value_locations. Which object bears this exact "
+                     "reading there? Compare all offered names against the source, distinguishing settings, "
+                     "responses and comparators. Choose outside when the source assigns the value elsewhere, "
+                     "or uncertain when it does not distinguish the owners."),
     "row_subject": "Which requested row subject is explicitly connected to this reading? Trace the unique identifier through cited definitions or table headers. Keep the measured object and its level distinct from the filing subject.",
     "field_fit": "Does this literal reading answer the requested field definition? Check the measured property, unit, denominator, statistic and conditions. A related value or a component measurement cannot establish an overall average.",
     "same_measurement": "Do these two reports describe the same individual measurement occasion? Matching labels or values are insufficient. Compare the instance, sample, time, conditions and table row or column.",
@@ -206,6 +209,12 @@ def _packet(data, source, obs, axis, refs, anchors, options, *, other=None, depe
             k: {"name": o["label"], "id": o["target_id"], "scope": o["scope"],
                 "references": [evidence_ids[s["start"], s["end"]] for s in o["evidence"]]}
             for k, o in sorted(options.items())}
+        if axis == "direct_owner":
+            # Decide who bears this occurrence before asking where to file it.
+            # A proposed field (e.g. outlet pressure) can itself suggest the wrong owner.
+            state = {"reading": {k: obs[k] for k in ("value", "unit") if obs.get(k) is not None},
+                     "value_locations": readings, "evidence": labelled,
+                     "subject_candidates": state["subject_candidates"]}
     for measured, path_name in ((obs, "cell_path"), (other, "other_cell_path")):
         table = (measured or {}).get("table_context")
         if not table:
@@ -224,9 +233,11 @@ def _packet(data, source, obs, axis, refs, anchors, options, *, other=None, depe
     if len(serialized.encode("utf8")) > 6400:
         guards.append("evidence_exceeds_prompt_limit")
     qid = "q_" + digest([PROTOCOL, data["source_sha256"], axis, oid, other_id, dependency, list(evidence_ids.values()),
-                         sorted(options), state["field_definition"]])[:24]
+                         sorted(options), data["field_definitions"][obs["field"]]])[:24]
     criteria = {k: o["description"] for k, o in sorted(options.items())}
     criteria.update(_NO_ANSWER)
+    if axis == "direct_owner":
+        criteria["outside"] = "The excerpt attributes this reading to an object outside the offered names."
     request = {"state": serialized, "questions": {"disposition": {
         "type": "choice", "instructions": _ASK[axis], "criteria": criteria}}}
     return {"observation_id": oid, "other_observation_id": other_id, "axis": axis, "question_id": qid,
@@ -279,8 +290,12 @@ def _individual_questions(data, source, obs, refs, anchors, index, axes, doubts)
             options = _endpoints(source, obs, "row_subject", refs, index)
             yield _packet(data, source, obs, "row_subject", refs, anchors, options)
     fit = (obs.get("fit") or {}).get("status")
-    if ("field_fit" in axes and reason not in {"row_subject_unresolved", "relation_unresolved", "direct_owner_unresolved"}
-            and fit != "contradicted" and (fit != "supported" or reason == "field_fit_unresolved")):
+    research_use = ("research_projection" in data and obs.get("row_ids") and
+                    (obs.get("field_type_status") == "review" or
+                     obs.get("measurement_use") in {"process_setting", "derived_setting", "model_input"}))
+    unresolved_field = (reason not in {"row_subject_unresolved", "relation_unresolved", "direct_owner_unresolved"}
+                        and (fit != "supported" or reason == "field_fit_unresolved"))
+    if "field_fit" in axes and fit != "contradicted" and (research_use or unresolved_field):
         options = {k: {"choice": k, "description": v} for k, v in _OUTCOMES["field_fit"].items()}
         yield _packet(data, source, obs, "field_fit", refs, anchors, options)
 

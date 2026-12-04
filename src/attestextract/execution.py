@@ -29,6 +29,9 @@ from .responses_backend import DeepSeekResponsesBackend as _ResponsesBackend
 ENGINE_REVISION = "dev19-extraction-1"
 SIMPLE_TASK_REVISION = "scoped-observations-1"
 
+def simple_task_revision(task):
+    return "value-first-observations-2" if task.statement_protocol == "source-v2" else SIMPLE_TASK_REVISION
+
 
 def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
@@ -675,7 +678,7 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
                           "context": (context or ContextOptions()).model_dump(),
                           "structure": structure.model_dump(mode="json") if structure is not None else None}
     if task.input_materials is not None:
-        identity["simple_task_revision"] = SIMPLE_TASK_REVISION
+        identity["simple_task_revision"] = simple_task_revision(task)
     if routed is not None:
         identity["table_routing"] = {"mode": "auto", "revision": routing_revision(routed)}
     transport = {key: getattr(backend, key, None) for key in (

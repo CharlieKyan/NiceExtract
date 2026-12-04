@@ -88,9 +88,15 @@ def _reserve(db, job, provider, maximum):
 
 
 def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
+    qualitative = pack["kind"] == "qualitative_statements"
+    if qualitative:
+        from .dataset_statement_review import INSTRUCTIONS, Statements, checked_statements
+        instructions, schema = INSTRUCTIONS, Statements.model_json_schema()
+    else:
+        instructions, schema = _INSTRUCTIONS, Review.model_json_schema()
     request = ExtractionRequest(chunk_id=job, messages=[
-        {"role": "system", "content": _INSTRUCTIONS + "\nResponse schema: " + _json(Review.model_json_schema())},
-        {"role": "user", "content": _json(pack)}], output_schema=Review.model_json_schema())
+        {"role": "system", "content": instructions + "\nResponse schema: " + _json(schema)},
+        {"role": "user", "content": _json(pack)}], output_schema=schema)
     usage, calls = {}, 1
     try:
         raw = backend.generate(request)
@@ -99,6 +105,14 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
         can_retry = (isinstance(exc, BackendError) and exc.retryable
                      and (exc.http_diagnostics or {}).get("request_outcome") != "unknown")
         state, detail = ("failed" if can_retry else "uncertain"), type(exc).__name__
+        if isinstance(exc, BackendError):
+            diagnostics = exc.http_diagnostics or {}
+            detail = {"reason": "BackendError", "code": exc.code, "http_status": exc.status_code}
+            for name in ("phase", "request_outcome", "model_post_attempts"):
+                if name in diagnostics:
+                    detail[name] = diagnostics[name]
+            if diagnostics.get("request_outcome") == "not_sent":
+                state = "failed"
     else:
         try:
             response = BackendResponse.model_validate(raw)
@@ -106,7 +120,8 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
             usage = {redact_text(key, secrets): value for key, value in usage.items()}
             if calls != 1:
                 raise ValueError("backend_hidden_retry")
-            detail = validate_response(source, pack, response.text, conflicts)
+            detail = checked_statements(source, pack, response.text) if qualitative else validate_response(
+                source, pack, response.text, conflicts)
             serialized = _json(detail)
             if redact_text(serialized, secrets) != serialized:
                 # Reject instead of masking decision text, which could make an exact citation
@@ -120,13 +135,16 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
     with db:
         if isinstance(detail, str):
             detail = redact_text(detail, secrets)
+        elif isinstance(detail, dict):
+            detail = {k: redact_text(v, secrets) if isinstance(v, str) else v for k, v in detail.items()}
         db.execute("UPDATE attempts SET state=?, detail=?, usage=?, calls=? WHERE id=?",
                    (state, _json(detail), _json(usage), calls, reservation))
     if calls > 1:
         raise ValueError("Supplement backend violated its single-attempt contract; actual attempts are recorded.")
 
 
-def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, backend=None, secrets=()) -> dict:
+def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, backend=None, secrets=(),
+                   statements=False) -> dict:
     """Review difficult relations and source gaps; return a separate model-attributed sidecar.
 
     The SQLite ledger is specific to one document. The cap counts every dispatch across
@@ -157,8 +175,14 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
     usage = Counter()
     document_id = dataset["document_id"]
     with closing(_open_ledger(ledger_path, digest([document_id, source_hash]))) as db:
-        for pack in review_packs(dataset, source):
-            job = "supplement-" + digest([PROTOCOL_VERSION, pack, sorted(sorted(c) for c in conflicts)])[:32]
+        if statements:
+            from .dataset_statement_review import statement_packs
+            packs = statement_packs(dataset, source)
+        else:
+            packs = review_packs(dataset, source)
+        for pack in packs:
+            protocol = "statement-review-json-v2" if statements else PROTOCOL_VERSION
+            job = "supplement-" + digest([protocol, pack, sorted(sorted(c) for c in conflicts)])[:32]
             jobs.append(job)
             serialized = _json(pack)
             if redact_text(serialized, secrets) != serialized:
@@ -184,8 +208,9 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
             decisions.extend({**entry, "job_id": job, "attempt": number, "provider_id": adapter}
                              for entry in json.loads(payload))
         else:
+            failure = json.loads(payload) if payload else "reserved_without_confirmed_outcome"
             failures.append({"job_id": job, "attempt": number, "state": state, "provider_id": adapter,
-                             "reason": json.loads(payload) if payload else "reserved_without_confirmed_outcome"})
+                             **(failure if isinstance(failure, dict) else {"reason": failure})})
     for job in jobs:
         if latest.get(job) != "complete":
             pending.append({"job_id": job, "reason": "packet_size_limit" if job in oversized

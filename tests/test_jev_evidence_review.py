@@ -132,6 +132,32 @@ def test_identical_names_keep_their_own_scopes_and_model_evidence_ids():
     assert all(o["references"] for o in options.values())
 
 
+def test_owner_reviews_value_occurrence_with_source_named_competitor_before_filing():
+    source = "The inlet held 12 kPa while the outlet reached 7 kPa."
+    packet_data = dataset()
+    packet_data["source_sha256"] = sha256(source.encode()).hexdigest()
+    obs = packet_data["observations"][0]
+    packet_data["observations"] = [obs]
+    proof = span(source, source)
+    obs.update(entity="inlet", value="12", unit="kPa", source_evidence=[
+        {"fields": ["entity"], "quote": "inlet", "span": span("inlet", source)},
+        {"fields": ["value"], "quote": source, "span": proof}],
+        evidence=[proof], direct={"id": "out", "label": "outlet", "status": "supported",
+                                  "basis": "model_proposed", "evidence": [proof]})
+    questions = prepare_questions(packet_data, source, subject_label_field="station", axes=["direct_owner"])
+    question, = questions
+    state = json.loads(question["request"]["state"])
+    assert not question["guards"]
+    assert {o["name"] for o in state["subject_candidates"].values()} == {"inlet", "outlet"}
+    assert state["reading"] == {"value": "12", "unit": "kPa"}
+    assert {r["quote"] for r in state["value_locations"]} == {"12"}
+    assert "subject_definition" not in state and "field_definition" not in state
+    # The extraction's entity label by itself is insufficient to offer an alternative.
+    obs["source_evidence"][0]["span"] = None
+    question, = prepare_questions(packet_data, source, subject_label_field="station", axes=["direct_owner"])
+    assert {o["label"] for o in question["options"].values()} == {"outlet"}
+
+
 def test_a_contradicted_endpoint_cannot_reappear_as_a_positive_option_via_another_route():
     d = dataset()
     obs = d["observations"][0]
@@ -227,8 +253,21 @@ def test_qualified_object_property_can_be_reviewed_even_when_already_displayed(q
 def test_empty_dispatch_receipt_records_selection_revision_separately_from_the_prompt():
     d = dataset()
     report = review_evidence_rows(d, TEXT, subject_label_field="station", observation_ids=[])
-    assert report["queued"] == 0 and report["dispatch_revision"] == "evidence-dispatch-v3"
-    assert report["protocol"] == "jev-evidence-questions-v2.2"
+    assert report["queued"] == 0 and report["dispatch_revision"] == "evidence-dispatch-v4"
+    assert report["protocol"] == "jev-evidence-questions-v2.3"
+
+
+def test_review_keeps_a_childs_description_when_it_confirms_the_known_parent():
+    from attestextract.jev_review import _research_challenges
+
+    subject = {"direct_id": "part", "direct_label": "Handle", "id": "part", "label": "Handle",
+               "associated_parent_id": "unit"}
+    data = {"observations": [{"observation_id": "finish", "row_ids": ["r1"], "research_subject": subject}]}
+    confirm = {"axis": "row_subject", "choice": "bind", "observation_id": "finish", "target_id": "unit",
+               "label": "Door"}
+    assert _research_challenges(data, [confirm]) == []
+    challenge = {**confirm, "target_id": "other", "label": "Enclosure"}
+    assert _research_challenges(data, [challenge]) == [challenge]
 
 
 def test_formal_cli_routes_to_new_protocol_and_keeps_trial_separate(tmp_path, monkeypatch):
@@ -250,7 +289,7 @@ def test_formal_cli_routes_to_new_protocol_and_keeps_trial_separate(tmp_path, mo
     assert cli.main(["review-dataset", "--input", str(md), "--dataset", str(initial), "--checkpoint", "synthetic",
                      "--output-dir", str(destination), "--jev-trial-axis", "field_fit"]) == 0
     result = json.loads((destination / "dataset.json").read_bytes())
-    assert result["jev_review"]["protocol"] == "jev-evidence-questions-v2.2"
+    assert result["jev_review"]["protocol"] == "jev-evidence-questions-v2.3"
     assert result["jev_review"]["validated_axes"] == ["direct_owner", "row_subject"]
     assert formal["rows"] == result["rows"] and not result["jev_review"]["decisions"]
 

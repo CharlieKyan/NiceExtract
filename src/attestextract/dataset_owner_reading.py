@@ -6,7 +6,7 @@ import re
 from .dataset_identity import literal_name
 from .dataset_citation import reading_clause
 from .dataset_resolution_table import valid_measurement_cell
-from .dataset_subject_identity import _span
+from .dataset_subject_identity import _field_refs, _span
 from .dataset_supplement_packs import _value_anchors
 from .value_location import locate_value
 from .verification_sources import eligible_region
@@ -77,6 +77,17 @@ def owner_case(source, obs, registry, sentences, starts, damaged):
         if mentions and (refers or name == label or not label or name not in label):
             ends.append({"id": obj["object_id"], "label": name, "scope": obj.get("scope"),
                          "evidence": mentions})
+    # Filing or name resolution can replace the extractor's literal owner. Offer its
+    # original name alongside the resolved candidates when its own citation is local.
+    raw_name = obs.get("entity")
+    if (isinstance(raw_name, str) and raw_name.strip() and raw_name != label
+            and all(raw_name != end.get("label") for end in ends)):
+        local = [_span(source, r) for r in _field_refs(obs, {"entity"})]
+        named = [s for s in local if s and re.search(literal_name(raw_name), s["quote"])
+                 and any(r["start"] <= s["start"] and s["end"] <= r["end"] for r in refs)]
+        if named and (obs.get("source_kind") != "table" or raw_name == current.strip()):
+            ends.append({"id": "source-owner-" + obs["observation_id"], "label": raw_name,
+                         "scope": None, "evidence": named})
     if obs.get("source_kind") == "table":
         return bool(not disputed_owner(direct, ends, refs) and label == current.strip()
                     and valid_measurement_cell(source, obs)), ends, refs

@@ -27,7 +27,7 @@ def _read_value_role(value):
 
 # This optional interpretation is independent of the original value and its evidence.
 ModelValueRole = Annotated[ValueRole, BeforeValidator(_read_value_role)]
-ReportedUse = Literal["measured", "model_input", "process_setting", "derived_setting",
+ReportedUse = Literal["measured", "model_input", "model_output", "process_setting", "derived_setting",
                       "boundary_condition", "classification_threshold", "sensitivity_input_range", "unspecified"]
 
 

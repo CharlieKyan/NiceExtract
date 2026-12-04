@@ -260,6 +260,7 @@ def _disposition(obs, source, registry, review, human, context, identities, inde
 
 def _restore(dataset):
     data = deepcopy(dataset)
+    data.pop("research_projection", None)
     projection = data.pop("formal_projection", None)
     if projection:
         prior = projection["prior_projection"]
@@ -271,7 +272,11 @@ def _restore(dataset):
         if added:
             data["observations"] = [o for o in data["observations"] if o["observation_id"] not in added]
         for obs in data["observations"]:
-            for key in ("formal_status", "formal_reason", "formal_subject", "formal_duplicate_of", "formal_route"):
+            if "research_original_use" in obs:
+                obs["measurement_use"] = obs.pop("research_original_use")
+            obs.pop("research_use_evidence", None)
+            for key in ("formal_status", "formal_reason", "formal_subject", "formal_duplicate_of", "formal_route",
+                        "research_status", "research_reason", "research_subject", "research_duplicate_of"):
                 obs.pop(key, None)
             obs["row_ids"], obs["delivery"] = prior["placement"][obs["observation_id"]]
     return data

@@ -93,6 +93,7 @@ def _parser() -> argparse.ArgumentParser:
     supplement.add_argument("--max-calls", type=int, required=True, help="Cumulative generation limit, including previous attempts")
     supplement.add_argument("--model-id", help="Built-in provider:model preset; required with a positive budget")
     supplement.add_argument("--env-file", type=Path, help="Explicit credentials file")
+    supplement.add_argument("--statements-out", type=Path, help="Review qualitative findings and write a new source-bound reading-review JSON")
 
     jev = commands.add_parser("review-dataset", help="Score every pending observation using local Intern-Decision-4B and write a new final table")
     jev.add_argument("--input", required=True, type=Path, help="Original UTF-8 source")
@@ -519,6 +520,8 @@ def _supplement_dataset(args: argparse.Namespace, registry: BackendRegistry | No
                  args.env_file, args.dataset_config]
     if ledger.suffix.lower() != ".sqlite" or ledger in [path.resolve() for path in protected if path is not None]:
         raise ConfigurationError("Use a separate .sqlite path for the supplement ledger.")
+    if args.statements_out and args.statements_out.exists():
+        raise ConfigurationError("Choose a new path for --statements-out.")
     data = assemble_from_files(args.input, args.run_dir, raw_only=args.raw_only, **load_dataset_options(args.dataset_config))
     source = args.input.read_bytes().decode("utf-8")
     backend = None
@@ -533,9 +536,15 @@ def _supplement_dataset(args: argparse.Namespace, registry: BackendRegistry | No
     import sqlite3
     try:
         report = run_supplement(data, source, ledger_path=ledger, max_calls=args.max_calls,
-                                backend=backend, secrets=secrets)
+                                backend=backend, secrets=secrets, statements=bool(args.statements_out))
     except sqlite3.Error as exc:
         raise ConfigurationError("Could not access the supplement ledger.") from exc
+    if args.statements_out:
+        readings = [{**{k: v for k, v in d.items() if k not in {"attempt", "provider_id", "job_id"}},
+                     "review_job_id": d["job_id"], "review_provider_id": d["provider_id"]} for d in report["decisions"]]
+        with args.statements_out.open("x", encoding="utf-8") as stream:
+            json.dump({"source_sha256": data["source_sha256"], "reviewed_by": args.model_id or "saved statement review",
+                       "readings": readings}, stream, ensure_ascii=False, indent=2)
     print(redact_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), secrets))
     unresolved_failures = {entry["job_id"] for entry in report["failures"]} & {
         entry["job_id"] for entry in report["pending"]}
@@ -756,8 +765,11 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             else:
                 scope = {"self": "本级", "descendant": "下属", "associated": "关联", "pending": "归属待定"}
                 for item in query_dataset(dataset, args.subject, **filters):
-                    print(f"{scope[item['query_scope']]} | {item['entity']} | {item['field']} | "
-                          f"{item['value']} {item.get('unit') or ''} | {item['observation_id']}")
+                    subject = (item.get("research_subject") or {}).get("direct_label") or item["entity"]
+                    notes = [n["text"] for n in item.get("research_notes", ())]
+                    line = (f"{scope[item['query_scope']]} | {subject} | {item['field']} | "
+                            f"{item['value']} {item.get('unit') or ''} | {item['observation_id']}")
+                    print(" | ".join([line, *notes]))
             return 0
         if args.command == "assemble-dataset":
             from .dataset_io import assemble_from_files, load_dataset_options
@@ -1139,7 +1151,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             if args.table_subject is not None or dataset_options is not None:
                 plan["dataset"] = {"output": str(args.output.resolve().parent / "dataset"),
                                    "additional_model_calls": 0}
-                if dataset_options and dataset_options.get("row_policy") == "formal":
+                if dataset_options and dataset_options.get("row_policy") in ("formal", "research"):
                     plan["dataset"]["row_contract"] = {k: dataset_options[k] for k in (
                         "subject_label_field", "row_subject", "context_fields", "row_policy")}
             plan["max_concurrency"] = args.max_concurrency or 1

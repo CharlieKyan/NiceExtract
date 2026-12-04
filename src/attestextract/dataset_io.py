@@ -16,7 +16,7 @@ from .measurement_syntax import _range_match
 from .storage import _reject_constant, _unique_object
 
 
-_USE_LABELS = {"model_input": "模型设定值", "process_setting": "工艺设定值",
+_USE_LABELS = {"model_input": "模型设定值", "model_output": "模拟结果", "process_setting": "工艺设定值",
                "derived_setting": "计算设定值", "measured": "实测值",
                "classification_threshold": "分类阈值", "sensitivity_input_range": "敏感性分析范围",
                "boundary_condition": "边界条件"}
@@ -61,9 +61,12 @@ def check_dataset_request(task, options) -> None:
 def _read_row_contract(path):
     receipt = _read_json_object(path)
     options = receipt.get("options")
-    if (receipt.get("protocol") != "formal-v1" or type(receipt.get("analysis_requested")) is not bool
-            or not isinstance(options, dict) or options.get("row_policy") != "formal"
-            or not isinstance(options.get("subject_label_field"), str) or not options["subject_label_field"].strip()):
+    if (type(receipt.get("analysis_requested")) is not bool or not isinstance(options, dict)
+            or options.get("row_policy") not in ("formal", "research")
+            or receipt.get("protocol") != options["row_policy"] + "-v1"
+            or "subject_label_field" not in options
+            or not (options["row_policy"] == "research" and options["subject_label_field"] is None
+                    or isinstance(options["subject_label_field"], str) and options["subject_label_field"].strip())):
         raise ConfigurationError("Invalid or unsupported row-contract.json. Select the original run directory.")
     _check_keys(options)
     return receipt
@@ -169,6 +172,8 @@ def export_observations(dataset: dict, destination: str | Path, subject=None, **
                "citation_status", "citation_reason", "measurement_use", "purpose", "conditions", "statistic", "delivery")
     if dataset.get("formal_projection"):
         columns += ("formal_status", "formal_reason", "formal_route")
+    if "research_projection" in dataset:
+        columns += ("attribution_basis", "display_citation_status", "source_property", "display_evidence", "research_notes")
     if dataset.get("field_types") or any("field_type_status" in o for o in dataset["observations"]):
         columns += TYPED_READING_COLUMNS
     if filters.get("include_descendants") or filters.get("self_only") or (subject is not None
@@ -193,9 +198,14 @@ def export_observations(dataset: dict, destination: str | Path, subject=None, **
                     scope = option.get("scope") or option.get("id")
                     candidates.append(f'{option["label"]}（{scope}）' if scope else option["label"])
         row = {key: obs.get(key) for key in columns}
-        if obs.get("formal_subject") and obs.get("row_ids"):
-            target = obs["formal_subject"]
+        published = obs.get("research_subject") or obs.get("formal_subject")
+        if published and obs.get("row_ids"):
+            target = published
             direct = {"label": target["direct_label"], "scope": target.get("direct_scope")}
+            if "research_projection" in dataset:
+                row.update(attribution_basis=target.get("basis") or (obs.get("target") or {}).get("statement_basis", "unknown"),
+                           display_citation_status="located" if target.get("evidence") else obs.get("citation_status"),
+                           display_evidence=target.get("evidence", []))
         row.update(direct_subject=direct.get("label") or obs.get("entity"), direct_scope=direct.get("scope"),
                    target_subject=target.get("label"), target_scope=target.get("scope"),
                    target_candidates="｜".join(candidates), reviewed_target=obs.get("reviewed_filing_subject", {}).get("label"),
@@ -212,6 +222,7 @@ def _main_rows(data, status_column):
     observations = {obs["observation_id"]: obs for obs in data["observations"]}
     for row, lineage in zip(data["rows"], data["lineage"]["rows"], strict=True):
         annotations = [lineage["status"]]
+        annotations.extend(note["text"] for note in lineage.get("research_notes", ()))
         label_field = data.get("subject_label_field")
         if ("cell_annotations" in lineage and label_field and lineage.get("subject_label")
                 and row.get(label_field) != lineage["subject_label"]):
@@ -281,11 +292,11 @@ def _main_rows(data, status_column):
                status_column: "｜".join(dict.fromkeys(annotations))}
 
 
-def _annotation_items(value, readings, entity, *, series):
+def _annotation_items(value, readings, entity, *, series, research=False):
     items = []
     uses = {_USE_LABELS.get(obs.get("measurement_use")) or _USE_LABELS.get(obs.get("purpose")) for obs in readings}
     for obs in readings:
-        subject = obs.get("formal_subject") or {}
+        subject = obs.get("research_subject") or obs.get("formal_subject") or {}
         direct = subject.get("direct_label") or obs.get("reviewed_direct_name")
         direct = direct or (obs.get("direct") or {}).get("label")
         is_child = direct != entity or subject.get("id") != subject.get("direct_id")
@@ -296,17 +307,34 @@ def _annotation_items(value, readings, entity, *, series):
         else:
             statistic = STATISTIC_LABELS.get(statistic, statistic)
         item = {"value": obs["value"] if series else value}
+        if research:
+            item["observation_id"] = obs["observation_id"]
+            if obs.get("source_property"):
+                item["source_property"] = obs["source_property"]
+            if (obs.get("reading_review") or {}).get("condition_uncertain"):
+                item["condition_note"] = "条件尚未定位，请核对原句"
+            if subject.get("basis") == "inferred" or obs.get("statement_basis") == "inferred":
+                item["attribution"] = "推断"
+            refs = [*obs.get("citation_evidence", []), *subject.get("evidence", []), *obs.get("research_use_evidence", [])]
+            item["evidence"] = []
+            for ref in refs:
+                if isinstance(ref, dict) and ref.get("quote") and ref not in item["evidence"]:
+                    item["evidence"].append(ref)
+            if (use == _USE_LABELS["measured"] and obs.get("research_subject") and obs.get("source_kind") == "prose"
+                    and not any(re.search(r"实测|测得|测量|观测记录|\bmeasur(?:ed|ement)\b", ref["quote"], re.I)
+                                for ref in item["evidence"])):
+                use = "原文报告值，测量方式待核"
         for key, detail in (("unit", obs.get("numeric_unit") or obs.get("unit")),
                             ("conditions", obs.get("conditions")), ("statistic", statistic),
                             ("direct_entity", direct if is_child else None),
                             ("direct_scope", subject.get("direct_scope") if is_child
                              and subject.get("direct_scope") != subject.get("scope") else None),
-                            ("use", use if len(uses) > 1 or use != _USE_LABELS["measured"] else None)):
+                            ("use", use if research or len(uses) > 1 or use != _USE_LABELS["measured"] else None)):
             if not is_missing(detail) and not (key == "direct_scope" and _cell_reference(detail)):
                 item[key] = detail
         if item not in items:
             items.append(item)
-    if len(items) > 1 and not series:
+    if len(items) > 1 and not series and not research:
         return [{"value": value, "contexts": [{k: v for k, v in item.items() if k != "value"} for item in items]}]
     return items or [{"value": value}]
 
@@ -335,6 +363,7 @@ def dataset_annotation(data: dict, *, document: str | None = None) -> dict:
     if data.get("status_column") and (data.get("subject_organization") or data.get("formal_projection")):
         rows = schema_rows(data)
     records = []
+    research = "research_projection" in data
     for index, row in enumerate(rows):
         proof = proofs[index] if index < len(proofs) else {}
         entity = row.get(label) if label else proof.get("subject_label")
@@ -346,8 +375,10 @@ def dataset_annotation(data: dict, *, document: str | None = None) -> dict:
             subject_id = proof.get("subject_id")
             if len(scopes[entity]) > 1 or (subject_id in registered and unscoped_ids.get(entity, set()) - {subject_id}):
                 record["scope"] = scope
-        if not data.get("formal_projection") and proof.get("status"):
+        if (research or not data.get("formal_projection")) and proof.get("status"):
             record["status"] = proof["status"]
+        if research and proof.get("research_notes"):
+            record["notes"] = proof["research_notes"]
         fields = {}
         for field in data["schema"]:
             value = row.get(field)
@@ -361,9 +392,11 @@ def dataset_annotation(data: dict, *, document: str | None = None) -> dict:
             if len(readings) > 1 and not series:
                 raw = data["rows"][index][field]
                 readings = [obs for obs in readings if type(obs.get("value")) is type(raw) and obs["value"] == raw]
-            fields[field] = _annotation_items(value, readings, entity, series=series)
+            fields[field] = _annotation_items(value, readings, entity, series=series, research=research)
         records.append({**record, "fields": fields})
     view = {"document": document or data.get("document_id"), "verification": "未人工核实"}
+    if research and data.get("source_analysis_status"):
+        view["source_analysis_status"] = data["source_analysis_status"]
     if label:
         view["subject_field"] = label
     if data.get("extraction_status") in {"partial", "failed"}:
@@ -371,6 +404,51 @@ def dataset_annotation(data: dict, *, document: str | None = None) -> dict:
     if (data.get("jev_review") or {}).get("errors"):
         view["review_status"] = "partial"
     return {**view, "records": records}
+
+
+def _research_csv(data, view, path):
+    """Keep original column values usable and put their qualifiers beside each row."""
+    from .dataset_subject_rows import schema_rows
+
+    columns = list(data["schema"])
+    extra = []
+    for name in ("读数说明", "出处位置"):
+        while name in columns:
+            name += "_"
+        columns.append(name)
+        extra.append(name)
+    rows = []
+    for row, record in zip(schema_rows(data), view["records"], strict=True):
+        details, locations = [], []
+        if data.get("source_analysis_status") in ("partial", "failed"):
+            details.append("本篇归属查证未全部完成")
+
+        def add_locations(field, evidence):
+            for ref in evidence:
+                if isinstance(ref, dict) and "start" in ref and "end" in ref:
+                    locations.append(f"{field} [{ref['start']},{ref['end']})")
+
+        for field, items in record["fields"].items():
+            for item in items:
+                qualifiers = [str(item[k]) for k in ("statistic", "conditions", "condition_note", "use") if item.get(k)]
+                unit = item.get("unit")
+                if unit and not str(item["value"]).rstrip().endswith(str(unit)):
+                    qualifiers.insert(0, str(unit))
+                if item.get("direct_entity"):
+                    qualifiers.append("直接对象 " + item["direct_entity"])
+                if item.get("attribution"):
+                    qualifiers.append(item["attribution"])
+                if qualifiers:
+                    details.append(f"{field} {item['value']} " + "，".join(qualifiers))
+                add_locations(field, item.get("evidence", []))
+        for note in record.get("notes", []):
+            field = note["field"]
+            value = " ".join(str(note[k]) for k in ("value", "unit") if note.get(k) is not None)
+            details.append(f"{field} {value}，{note['text']}")
+            add_locations(field, note.get("evidence", []))
+        rows.append({**row, extra[0]: "｜".join(dict.fromkeys(details)),
+                     extra[1]: "｜".join(dict.fromkeys(locations))})
+    _csv_file(path, columns, rows)
 
 
 def save_dataset(data: dict, directory: str | Path, *, document: str | None = None) -> Path:
@@ -400,7 +478,10 @@ def save_dataset(data: dict, directory: str | Path, *, document: str | None = No
             columns.extend([*data.get("context_columns", {}).values(), status_column])
             if data.get("subject_organization") or data.get("formal_projection"):
                 from .dataset_subject_rows import schema_rows
-                _csv_file(stage / (main + ".csv"), data["schema"], schema_rows(data))
+                if "research_projection" in data:
+                    _research_csv(data, view, stage / (main + ".csv"))
+                else:
+                    _csv_file(stage / (main + ".csv"), data["schema"], schema_rows(data))
                 _csv_file(stage / (main + ".annotated.csv"), columns, _main_rows(data, status_column))
             else:
                 _csv_file(stage / (main + ".csv"), columns, _main_rows(data, status_column))
@@ -414,9 +495,10 @@ def save_dataset(data: dict, directory: str | Path, *, document: str | None = No
             detail = dict(observation)
             detail["direct_subject"] = (observation.get("direct") or {}).get("label") or observation.get("entity")
             detail["target_subject"] = (observation.get("target") or {}).get("label")
-            if observation.get("row_ids") and observation.get("formal_subject"):
-                detail["target_subject"] = observation["formal_subject"]["label"]
-                detail["direct_subject"] = observation["formal_subject"]["direct_label"]
+            published = observation.get("research_subject") or observation.get("formal_subject")
+            if observation.get("row_ids") and published:
+                detail["target_subject"] = published["label"]
+                detail["direct_subject"] = published["direct_label"]
             details.append(detail)
             for key in detail:
                 if key not in columns:

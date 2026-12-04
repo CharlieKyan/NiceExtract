@@ -16,8 +16,8 @@ def _matches(endpoint, subject, match):
 
 def filed_endpoints(obs):
     """Use the endpoints actually displayed by this view when looking up a published reading."""
-    subject = obs.get("formal_subject") if obs.get("row_ids") else None
-    if not subject:
+    subject = (obs.get("research_subject") or obs.get("formal_subject")) if obs.get("row_ids") else None
+    if not subject or obs.get("research_status") == "note_only":
         return obs
     direct = obs["direct"]
     if (direct.get("id"), direct.get("label")) != (subject["direct_id"], subject["direct_label"]):
@@ -27,6 +27,10 @@ def filed_endpoints(obs):
                    if (e.get("id"), e.get("label")) == (subject["id"], subject["label"])), {})
     target = {**target, "id": subject["id"], "label": subject["label"], "status": "supported",
               "scope": subject.get("scope"), "relation_evidence": subject["evidence"]}
+    if subject.get("alias_names"):
+        target["alias_names"] = list(dict.fromkeys([*target.get("alias_names", []), *subject["alias_names"]]))
+    if subject.get("associated_parent_id") and obs["target"].get("id") == subject["associated_parent_id"]:
+        target = obs["target"]
     return {**obs, "direct": direct, "target": target, "filing_subjects": [target]}
 
 

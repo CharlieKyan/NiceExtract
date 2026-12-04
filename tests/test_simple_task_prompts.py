@@ -109,6 +109,17 @@ def test_separate_quotes_and_unreported_optional_fields_are_preserved():
     assert '"conditions": null' in text
 
 
+def test_source_v2_asks_for_the_value_owner_before_filing_on_both_routes():
+    task = simple_task().model_copy(update={"statement_protocol": "source-v2", "row_subject": "named instruments"})
+    prose = build_messages(task, chunk("The inlet held 12 kPa while the outlet reached 7 kPa."))
+    table = build_route_request("A", task.model_dump(mode="json"), {"marker": "actual table"})
+    for message in (prose[0], table.messages[0]):
+        assert "attach each to its own clause" in message["content"]
+        assert "entity is already the owner" not in message["content"]
+        assert "owner has no known filing row" in message["content"]
+    assert "its applicable cell reference" in table.messages[0]["content"]
+
+
 def test_table_examples_are_semantic_guidance_not_flat_output_or_table_evidence():
     task = simple_task()
     table = {"marker": "actual table"}

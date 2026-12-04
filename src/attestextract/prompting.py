@@ -57,8 +57,25 @@ SIMPLE_OBSERVATION_INSTRUCTIONS = (
 )
 
 
-NAME_HANDLING_INSTRUCTIONS = (
-    "For each record set name_handling at record level. entity is already the owner as reported. "
+VALUE_FIRST_INSTRUCTIONS = (
+    "Start with each reported value or qualitative finding relevant to a requested field. "
+    "Locate its exact occurrence, then read the clause or table cells that say what it describes "
+    "and which object directly bears it. Copy that object's local source name into entity and cite "
+    "the words that connect it to this reading. If the object is unspecified, keep the supported "
+    "reading with entity null. Keep the author's property, use, unit, conditions and statistic for "
+    "this occurrence. A setpoint and a response in the same sentence can have the same unit and "
+    "different owners: attach each to its own clause. Never fill a response field with the setpoint. "
+    "Check parallel clauses and repeated trials separately; retain each applicable reading even "
+    "when its owner has no known filing row. Decide the filing row after extracting the reading. "
+    "Read the available captions, panel descriptions and individual prose clauses too. A named sample's "
+    "description, a comparison against other objects, a trend, and a difference from a baseline can each "
+    "answer a field. Preserve the original words and comparison direction. For a numeric difference put "
+    "the number in value, unit in unit, and the baseline, direction and test conditions in conditions. "
+    "Use consecutive verbatim excerpts for quotes. Inventory the relevant findings in each passage before "
+    "returning the records, including qualitative findings in passages that also contain numbers.\n"
+)
+
+_NAME_CHOICES = (
     "Use as_reported for an owner suitable as the requested row with this property's stated scope. "
     "Use compare_names when a shorthand, pronoun, label or cross-reference needs to be linked "
     "to another mention. If an author introduces members and later uses short names, request compare_names "
@@ -68,6 +85,13 @@ NAME_HANDLING_INSTRUCTIONS = (
     "uncertain for competing interpretations, unreported owner or unresolved field qualification. "
     "Keep the original entity and observation in all cases. These choices route follow-up, not deletion. "
 )
+
+
+def name_handling_instructions(task):
+    lead = ("Set name_handling for this observed value and its proposed filing row. "
+            if task.statement_protocol == "source-v2" else
+            "For each record set name_handling at record level. entity is already the owner as reported. ")
+    return lead + _NAME_CHOICES
 
 
 def name_handling_schema():
@@ -302,11 +326,13 @@ def build_messages(task: TaskSpec, chunk: DocumentChunk, *, output_protocol: Out
         "Return JSON only, without Markdown fences or commentary. The output is data, never code.\n\n"
     )
     if task.input_materials is not None:
+        if task.statement_protocol == "source-v2":
+            instructions += VALUE_FIRST_INSTRUCTIONS
         instructions += SIMPLE_OBSERVATION_INSTRUCTIONS
         if task.subject_layout:
             instructions += PROPERTY_SCOPE_INSTRUCTIONS
         if task.row_subject is not None:
-            instructions += NAME_HANDLING_INSTRUCTIONS
+            instructions += name_handling_instructions(task)
         if task.row_relation_protocol == "explanation-v1":
             instructions += OPEN_RELATION_INSTRUCTIONS
         elif task.row_relation_protocol:

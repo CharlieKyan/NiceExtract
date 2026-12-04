@@ -52,6 +52,52 @@ def _predict(db, job, engine, request):
     return {"choice": choice, "confidence": confidence, "response": answer, "job_id": job}, entry is not None
 
 
+def _research_challenges(dataset, decisions):
+    """A choice triggers another source check only when it disputes a displayed assignment."""
+    by_id = {o["observation_id"]: o for o in dataset["observations"]}
+    challenges, supporting = [], {}
+    for vote in decisions:
+        obs = by_id[vote["observation_id"]]
+        if not obs["row_ids"] or obs.get("research_status") == "note_only":
+            continue
+        subject = obs.get("research_subject") or obs.get("formal_subject") or {}
+        direct = vote["axis"] == "direct_owner"
+        if not direct and vote["axis"] != "row_subject":
+            continue
+        label = subject.get("direct_label" if direct else "label")
+        key = subject.get("direct_id" if direct else "id")
+        # Naming a parent already available through a documented association
+        # agrees with that lookup. It adds no evidence for moving the cell.
+        if (not direct and vote["choice"] == "bind" and subject.get("associated_parent_id")
+                and vote.get("target_id") == subject["associated_parent_id"]):
+            continue
+        if vote["choice"] == "outside" or (vote["choice"] == "bind" and
+                (vote.get("label") != label or key and vote.get("target_id") != key)):
+            challenges.append(vote)
+        elif direct and vote["choice"] == "bind":
+            supporting[vote["job_id"]] = vote
+    dependencies = {vote.get("requires_direct_job_id") for vote in challenges}
+    return [v for k, v in supporting.items() if k in dependencies] + challenges
+
+
+def _note_field_objections(dataset, report):
+    """Keep the local model's field objection beside the disputed reading and its source."""
+    objections = {item["observation_id"]: item["selected"] for item in report["items"]
+                  if item["axis"] == "field_fit" and (item.get("selected") or {}).get("choice") == "exclude"}
+    observations = {o["observation_id"]: o for o in dataset["observations"]}
+    for proof in dataset["lineage"]["rows"]:
+        for oid in proof["observations"]:
+            if oid not in objections:
+                continue
+            obs = observations[oid]
+            if oid not in proof["cells"].get(obs["field"], ()):
+                continue
+            note = {k: obs.get(k) for k in ("observation_id", "field", "value", "unit", "source_property", "conditions")}
+            note.update(reason="field_objection", text="JEV 对此读数的字段或用途有异议，请核对引文",
+                        evidence=objections[oid]["evidence"])
+            proof.setdefault("research_notes", []).append(note)
+
+
 def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path=None, progress=None, trial_axes=()):
     """Run the complete pending observation queue. Reuse scored packets on restart."""
     source_path, dataset_path = Path(source_path).resolve(), Path(dataset_path).resolve()
@@ -73,22 +119,33 @@ def review_dataset(source_path, dataset_path, output_dir, engine, *, ledger_path
     if "jev_review" in data:
         raise ValueError("Use the original dataset for Jev review or resume.")
     if "formal_projection" in data:
-        from .dataset_formal import project_formal_rows
+        from .dataset import project_rows
         from .jev_evidence_review import review_evidence_rows
         policy = data["formal_projection"]
         if policy.get("protocol") != "formal-v1":
             raise ValueError("Unsupported formal projection version.")
         options = {"subject_label_field": policy["subject_label_field"], "context_fields": policy["context_fields"]}
-        data = project_formal_rows(data, source, **options, decisions=policy["decisions"])
+        row_policy = policy.get("row_policy", "formal")
+        data = project_rows(data, source, row_policy=row_policy, **options, decisions=policy["decisions"])
+        axes = {"direct_owner", "row_subject", *trial_axes}
+        if row_policy == "research":
+            axes.add("field_fit")
         report = review_evidence_rows(data, source, **options, engine=engine, ledger_path=ledger,
-                                      enabled_axes=trial_axes, axes={"direct_owner", "row_subject", *trial_axes},
+                                      enabled_axes=trial_axes, axes=axes,
                                       progress=progress)
-        if report["decisions"]:
+        applicable = report["decisions"]
+        if row_policy == "research":
+            applicable = _research_challenges(data, applicable)
+            report["ownership_policy"] = "recheck_disputed_displayed_assignments"
+            report["applied_review_jobs"] = [v["job_id"] for v in applicable]
+        if applicable:
             decisions = {(d["observation_id"], d["axis"], d.get("other_observation_id")): d
-                         for d in [*policy["decisions"], *report["decisions"]]}
-            final = project_formal_rows(data, source, **options, decisions=list(decisions.values()))
+                         for d in [*policy["decisions"], *applicable]}
+            final = project_rows(data, source, row_policy=row_policy, **options, decisions=list(decisions.values()))
         else:
             final = data
+        if row_policy == "research":
+            _note_field_objections(final, report)
         report.update(baseline_rows=len(data["rows"]), final_rows=len(final["rows"]))
         final["jev_review"] = report
         destination = target.with_name(target.name + ".partial-" + uuid4().hex[:8]) if report["errors"] else target

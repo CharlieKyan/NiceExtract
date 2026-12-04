@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0.dev69 (candidate)
+
+- Column-first extractions can retain source-local owners, table groups, conditions, qualified matches and competing interpretations. The research CSV keeps numeric cells separate from reading notes and source offsets. Historic run contracts retain their chosen row policy.
+- Source observations distinguish simulation outputs from assigned inputs. Local review checks disputed assignments and reports field objections. A budgeted statement review can reread source comparisons and changes, keeping original evidence.
+
 ## 0.1.0.dev68
 
 - Dataset exports include a compact `annotation.json` beside the main CSV. Each record represents one table row and shows the subject and its populated fields, with units and measurement conditions when available. Partial extractions use `annotation.partial.json`. [Reading a main table](docs/dataset-assembly.md#按列清单生成正式主表)

@@ -13,7 +13,8 @@ from test_explanation_filing import MEASUREMENT, filing, reading
 
 def test_preview_works_without_a_model_and_does_not_change_columns():
     task = {"columns": ["设备名称", "温度", "压力"]}
-    assert describe_rows(task)["subject_label_field"] == "设备名称"
+    options = describe_rows(task)
+    assert options["subject_label_field"] == "设备名称" and options["row_policy"] == "research"
     assert task == {"columns": ["设备名称", "温度", "压力"]}
     with pytest.raises(ConfigurationError, match="Add a subject column"):
         describe_rows({"columns": ["温度", "压力"], "row_definition": "每台设备一行"})
@@ -73,7 +74,7 @@ def test_formal_result_rebuilds_from_frozen_cli_and_python_contract(tmp_path, ca
     assert json.loads(capsys.readouterr().out)["dataset"]["row_contract"]["subject_label_field"] == "name"
     result = extract(MEASUREMENT, task, backend=ReplayBackend([{"records": [reading(relation=filing())]}]),
                      backend_identity="synthetic-formal-replay", observation_protocol="source-v2",
-                     output_dir=tmp_path / "run", progress="quiet")
+                     output_dir=tmp_path / "run", progress="quiet", dataset_options={"row_policy": "formal"})
     expected = [{"name": "motor M4", "temperature": "60"}]
     assert result.dataset["rows"] == expected
     with (tmp_path / "run" / "dataset" / "main.csv").open(encoding="utf-8-sig", newline="") as stream:
@@ -81,3 +82,41 @@ def test_formal_result_rebuilds_from_frozen_cli_and_python_contract(tmp_path, ca
     again = assemble_from_files(source, tmp_path / "run")
     assert again["formal_projection"]["protocol"] == "formal-v1" and again["rows"] == expected
     assert "formal_projection" not in assemble_from_files(source, tmp_path / "run", row_policy="legacy")
+
+
+def test_research_export_keeps_numbers_separate_from_owner_units_and_citations(tmp_path):
+    task = {"columns": {"name": "Name of motor", "temperature": "Temperature of its bearing",
+                        "读数说明": "Operator's own note"}, "row_definition": "Named motors"}
+    folder = tmp_path / "research"
+    data = extract(MEASUREMENT, task, backend=ReplayBackend([{"records": [reading(relation=filing())]}]),
+                   backend_identity="synthetic-reading", observation_protocol="source-v2",
+                   output_dir=folder, progress="quiet").dataset
+    source = tmp_path / "motor.txt"
+    source.write_text(MEASUREMENT, encoding="utf-8")
+    replay = assemble_from_files(source, folder)
+    assert replay["rows"] == data["rows"] and replay["formal_projection"]["row_policy"] == "research"
+    assert json.loads((folder / "diagnostics" / "row-contract.json").read_text("utf-8"))["protocol"] == "research-v1"
+    with (folder / "dataset" / "main.csv").open(encoding="utf-8-sig", newline="") as stream:
+        row, = csv.DictReader(stream)
+    assert (row["name"], row["temperature"], row["读数说明"]) == ("motor M4", "60", "")
+    assert "Bearing B7" in row["读数说明_"] and "°C" in row["读数说明_"]
+    assert "temperature [" in row["出处位置"]
+    annotation = json.loads((folder / "dataset" / "annotation.json").read_text("utf-8"))
+    item, = annotation["records"][0]["fields"]["temperature"]
+    assert item["direct_entity"] == "Bearing B7" and item["unit"] == "°C"
+    assert any(MEASUREMENT[r["start"]:r["end"]] == r["quote"] for r in item["evidence"])
+
+
+def test_attribute_only_schema_files_reading_under_reported_owner(tmp_path):
+    task = {"columns": ["temperature"]}
+    path = tmp_path / "run"
+    record = reading()
+    data = extract(MEASUREMENT, task, backend=ReplayBackend([{"records": [record]}]),
+                   observation_protocol="source-v2", backend_identity="synthetic-owner",
+                   output_dir=path, progress="quiet").dataset
+    subject = data["generated_subject_field"]
+    assert data["schema"] == ["temperature", subject]
+    assert data["rows"] == [{"temperature": "60", subject: "Bearing B7"}]
+    source = tmp_path / "source.txt"
+    source.write_text(MEASUREMENT, encoding="utf-8")
+    assert assemble_from_files(source, path)["rows"] == data["rows"]

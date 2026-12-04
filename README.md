@@ -2,7 +2,7 @@
 
 Open `run/dataset/annotation.json` to read the main table one subject and measurement at a time. After local review, open `annotation.json` in the final output directory. Each record contains one row's populated fields. The run's top-level `annotation.json` shows the original extraction candidates. [Dataset outputs](docs/dataset-assembly.md#按列清单生成正式主表)
 
-Give dev66 a list such as `{"columns": ["device_name", "temperature", "pressure"]}`. You can add a sentence in `row_definition` when different readings of the same device need their own rows. Run `describe_rows(task)` to see which column will identify the subject before calling a model. The main CSV contains your columns. Each result links to the reading, its owner and the evidence for putting it on that row. Unassigned readings stay in the observation export. [Formal rows and local review](docs/dataset-assembly.md#按列清单生成正式主表)
+Pass columns such as `{"columns": ["device_name", "temperature", "pressure"]}`. The research table keeps source-linked measurements, direct owners, conditions and qualified field matches. In `main.csv`, the requested columns come first, followed by reading notes and source positions. Use `row_definition` to specify what one row represents. Saved runs retain their recorded policy, and `row_policy="formal"` selects the stricter export. [Row policies and examples](docs/dataset-assembly.md#按列清单生成正式主表)
 
 With dev65, PDF folder runs continue past a damaged table grid when its original text range is known. Open `batch-inputs.json` and read `needs_attention` to find affected documents and tables. Text readings from those tables are saved for review in the job's `result.json`. [PDF extraction and batch review](docs/pdf-input.md)
 

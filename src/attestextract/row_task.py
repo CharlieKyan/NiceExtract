@@ -4,6 +4,7 @@ import re
 
 from .errors import ConfigurationError
 
+_CONDITION_ROWS = "The reported object, separating experiments and measurement conditions."
 
 def _identity_stem(field):
     # Use identifier conventions only. A domain-specific noun alone is not
@@ -64,7 +65,7 @@ def _infer_subject(fields, definition):
 
 
 def resolve_row_options(task, options, *, table_subject=None):
-    """Explicit legacy inputs keep their historical layout; column-first tasks get formal rows."""
+    """Explicit legacy inputs keep their historical layout; new column-first tasks get research rows."""
     materials = task.input_materials
     if materials is None:
         return options
@@ -72,12 +73,12 @@ def resolve_row_options(task, options, *, table_subject=None):
         raise ConfigurationError("dataset_options must be an object.")
     opts = dict(options or {})
     roles = {name: spec.role for name, spec in materials.field_types.items() if spec.role}
-    if not (materials.compiler_revision == "formal-rows-v1" or roles or opts.get("row_policy") == "formal"):
+    if not (materials.compiler_revision == "formal-rows-v1" or roles or opts.get("row_policy") in ("formal", "research")):
         return options
     if opts.get("row_policy") == "legacy":
         return options
-    if opts.get("row_policy") not in (None, "formal"):
-        raise ConfigurationError("row_policy must be legacy or formal.")
+    if opts.get("row_policy") not in (None, "formal", "research"):
+        raise ConfigurationError("row_policy must be legacy, formal or research.")
     declared = [name for name, role in roles.items() if role == "subject"]
     subject = opts.get("subject_label_field")
     if len(declared) > 1 or declared and subject and subject != declared[0]:
@@ -95,18 +96,23 @@ def resolve_row_options(task, options, *, table_subject=None):
         raise ConfigurationError("Context columns must be distinct and cannot also be result or subject columns.")
     context = list(dict.fromkeys([*context, *(key for key, role in roles.items() if role == "context")]))
     fields = materials.field_list
-    if subject is None:
-        subject = declared[0] if declared else _infer_subject(
-            [key for key in fields if key not in context and roles.get(key) != "attribute"], definition)
-    if not isinstance(subject, str) or subject not in fields or subject in context or roles.get(subject) == "attribute":
+    candidates = [key for key in fields if key not in context and roles.get(key) != "attribute"]
+    use_source_owner = (opts.get("row_policy", "research") == "research" and definition in (None, _CONDITION_ROWS) and not declared
+                        and subject is None and not any(_identity_stem(key) is not None for key in candidates))
+    if subject is None and not use_source_owner:
+        subject = declared[0] if declared else _infer_subject(candidates, definition)
+    if subject is not None and (not isinstance(subject, str) or subject not in fields or
+                                subject in context or roles.get(subject) == "attribute"):
         raise ConfigurationError("The subject column must be a declared column separate from attributes and context.")
     identity_fields = opts.get("identity_fields", ())
     if not isinstance(identity_fields, (list, tuple)):
         raise ConfigurationError("identity_fields must be an array of column names.")
     if not any(key != subject and key not in context and key not in identity_fields for key in fields):
         raise ConfigurationError("Include at least one requested attribute besides identity and context.")
-    opts.update(row_policy="formal", subject_label_field=subject, context_fields=context,
-                row_subject=definition or f"One row for a reported {subject}, separating distinct measurement scopes.")
+    row_subject = definition or (_CONDITION_ROWS
+                                 if use_source_owner else f"One row for a reported {subject}, separating distinct measurement scopes.")
+    opts.update(row_policy=opts.get("row_policy", "research"), subject_label_field=subject, context_fields=context,
+                row_subject=row_subject)
     return opts
 
 
@@ -119,7 +125,7 @@ def describe_rows(task, *, dataset_options=None):
     if dataset_options is not None and not isinstance(dataset_options, dict):
         raise ConfigurationError("dataset_options must be an object.")
     options = dict(dataset_options or {})
-    options["row_policy"] = "formal"
+    options.setdefault("row_policy", "research")
     resolved = resolve_row_options(compiled, options)
     check_dataset_request(compiled, resolved)
     return resolved
