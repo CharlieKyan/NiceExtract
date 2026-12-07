@@ -129,14 +129,25 @@ def _parser() -> argparse.ArgumentParser:
     d1.add_argument("--output", type=Path, help="Write archive JSON here instead of printing it")
 
     live = commands.add_parser("extract", help="Extract UTF-8 text or Markdown using a configured model")
-    live.add_argument("--input", type=Path, action="append", required=True, help="PDF, UTF-8 .txt/.md, or a directory; repeat for several inputs")
+    live.add_argument("--input", type=Path, action="append", help="PDF, UTF-8 .txt/.md, or a directory; repeat for several inputs")
+    live.add_argument("--project", type=Path, help="Run the documents and individual budgets in a project JSON file")
+    live.add_argument("--passes", type=int, default=1, metavar="N",
+                      help="Maximum reading rounds including the initial extraction (default: 1)")
+    live.add_argument("--pass-calls", type=int, metavar="N",
+                      help="Maximum additional requests per rereading round; 0 only rebuilds the final table")
+    live.add_argument("--pass-read-timeout", type=float, metavar="SECONDS",
+                      help="HTTP read timeout for supplemental rounds only (default: inherit extraction timeout)")
+    live.add_argument("--pass-mode", choices=("discovery", "statements"), default="discovery",
+                      help="Look for missing values and findings, or use the qualitative-only reread")
+    live.add_argument("--final-dataset-config", type=Path,
+                      help="Row options for the final research table after all requested rounds")
     live.add_argument("--recursive", action="store_true", help="Include source files in subdirectories")
     live.add_argument("--mineru-executable", type=Path, help="MinerU 3.4.4 executable in the PDF environment")
     live.add_argument("--pdf-backend", choices=("pipeline", "hybrid-engine", "auto"), default="pipeline",
                       help="Use the CPU pipeline by default; select hybrid-engine for GPU parsing")
     live.add_argument("--ocr-language", default="ch", help="MinerU OCR language")
     live.add_argument("--pdf-method", choices=("auto", "ocr", "txt"), default="auto")
-    live.add_argument("--task", type=Path, action="append", required=True,
+    live.add_argument("--task", type=Path, action="append",
                       help="Task JSON (field list or TaskSpec); repeat to run each target table on every input")
     live.add_argument("--max-concurrency", type=int,
                       help="Maximum simultaneous model requests across all inputs, tasks and chunks (default: single 1, multiple 4)")
@@ -297,7 +308,7 @@ def _check_output_paths(args: argparse.Namespace, *, require_parents: bool = Tru
         protected.add(args.env_file.resolve())
     if args.config is not None:
         protected.add(args.config.resolve())
-    for name in ("mineru_content_list", "structure_hints", "dataset_config"):
+    for name in ("mineru_content_list", "structure_hints", "dataset_config", "final_dataset_config"):
         path = getattr(args, name, None)
         if path is not None:
             protected.add(path.resolve())
@@ -712,12 +723,29 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
 
 
 def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = None) -> int:
-    args = _parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    parser = _parser()
+    args = parser.parse_args(argv)
     if args.command != "extract":
         return _run_command(args, registry)
+    if args.passes < 1:
+        parser.error("--passes must be at least 1 (the initial extraction).")
+    if args.pass_calls is not None and args.pass_calls < 0:
+        parser.error("--pass-calls must be zero or greater.")
+    if args.pass_read_timeout is not None and not 0 < args.pass_read_timeout <= 600:
+        parser.error("--pass-read-timeout must be greater than zero and at most 600 seconds.")
+    if args.project is None and not (args.input and args.task):
+        parser.error("extract requires --input and --task, or --project.")
     from .parallel_runtime import run_scope, validate_concurrency
 
     try:
+        if args.project is not None:
+            if any(arg.startswith("-") and arg.partition("=")[0] not in {"--project", "--passes", "--check"}
+                   for arg in argv):
+                raise ConfigurationError("Only --passes and --check can override a project. Put other options in the project file.")
+            from .extract_project import run_project
+            return run_project(args.project, passes=args.passes, check=args.check,
+                               run_command=lambda command: main(command, registry=registry))
         from .input_paths import discover_inputs
         args.input_origin = args.input[0]
         sources = discover_inputs(args.input, args.recursive, exclude=args.output_dir)
@@ -744,6 +772,42 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
 def _table_fallback_message(table):
     page = f" page={table['page']}" if table.get("page") is not None else ""
     return f"{table['table_id']}{page}  {table['reason']}  route={table['route']}"
+
+
+def _finish_passes(args, text, final_options, calls_per_pass, registry, config, api_key, secrets):
+    from .extraction_passes import run_extraction_passes
+    from .execution import _checkpoint_path
+
+    run = args.output.resolve().parent
+    source = args.input
+    if source.suffix.lower() == ".pdf":
+        source = run / "source" / "source.md"
+        if not source.is_file():  # Multi-task PDF jobs share the prepared document.
+            source = run.parent / "source" / "source.md"
+        if source.read_bytes().decode("utf-8") != text:
+            raise ConfigurationError("Prepared PDF text differs from the original extraction.")
+    ledger = None
+    if args.resume:
+        original = _checkpoint_path(args.resume).parents[2] / "passes"
+        receipt = original / "pass-config.json"
+        # All continuations share reservations, even if an earlier worker was interrupted.
+        if receipt.is_file():
+            ledger = Path(json.loads(receipt.read_bytes())["ledger"])
+    backend = None
+    if args.passes > 1 and calls_per_pass:
+        settings = {"max_attempts": 1, "format_retries": 0}
+        if args.pass_read_timeout is not None:
+            settings["read_timeout"] = args.pass_read_timeout
+        backend = (registry or default_registry()).create(
+            config.adapter, config=config.model_copy(update=settings),
+            api_key=api_key, trace=None)
+    summary = run_extraction_passes(source, run, output_dir=run / "passes", passes=args.passes,
+        calls_per_pass=calls_per_pass, mode=args.pass_mode, dataset_options=final_options, backend=backend,
+        secrets=secrets, ledger_path=ledger, raw_only=args.table_subject is None)
+    if args.progress != "quiet" or summary["status"] != "complete":
+        print(f"Final table: {Path(summary['final_dir']) / 'main.csv'} "
+              f"({summary['stop_reason']}, {summary['attempts_used']} supplemental calls)", file=sys.stderr)
+    return summary["review_status"] == "complete"
 
 
 def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared=None, errors=None,
@@ -845,6 +909,15 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             return 0
 
         default_directory = _default_outputs(args)
+        multi_pass = args.passes > 1 or args.final_dataset_config is not None
+        if multi_pass:
+            run = args.output.resolve().parent
+            if (args.output.name != "result.json" or args.log_dir is None
+                    or args.log_dir.resolve() != run / "diagnostics"):
+                raise ConfigurationError("Rereading needs a saved run. Use --output-dir or omit output options.")
+            if (run / "passes").exists() or any(
+                    path and path.resolve().is_relative_to(run / "passes") for path in (args.output, args.report)):
+                raise ConfigurationError("Rereading needs a new, separate passes/ directory.")
         if args.recover_format_from is not None and args.resume is not None:
             raise ConfigurationError("Choose either --recover-format-from or --resume.")
         prior = args.resume or args.recover_format_from
@@ -898,6 +971,16 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
         else:
             dataset_options = load_dataset_options(args.dataset_config) if args.dataset_config else None
             dataset_options = run_row_options(task, dataset_options, args.table_subject, prior)
+        final_options = None
+        if multi_pass:
+            overrides = load_dataset_options(args.final_dataset_config) if args.final_dataset_config else {}
+            final_options = run_row_options(task, {**(dataset_options or {}), "row_policy": "research",
+                                                   **overrides}, args.table_subject)
+            if final_options["row_policy"] != "research":
+                raise ConfigurationError("Final pass tables require row_policy=research.")
+            if dataset_options is None and args.final_dataset_config is None:
+                # Ask for source ownership on the first read of a legacy field list too.
+                dataset_options = final_options
         environment = load_env_file(args.env_file) if args.env_file else os.environ
         overrides = {name: getattr(args, name) for name in (
             "adapter", "base_url", "model", "api_key_env", "timeout", "read_timeout", "tls_mode", "max_attempts",
@@ -975,6 +1058,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                            args.output.with_name(args.output.name + ".source"))
             prepared = load_source(args.input, destination, prior=prior, **_pdf_options(args))
         text = prepared.text if prepared is not None else args.input.read_bytes().decode("utf-8")
+        # Estimate a bounded number of packets from the same immutable text in check and live modes.
+        calls_per_pass = args.pass_calls if args.pass_calls is not None else max(1, (len(text) + 2999) // 3000)
         sidecars = {}
         for name in ("mineru_content_list", "structure_hints"):
             path = getattr(args, name)
@@ -1051,6 +1136,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             pending_plan = bool(registry is None and prior is None and task.statement_protocol == "source-v2"
                                 and missing_types(task))
             preparation_cost = int(pending_plan) if not preparation_receipt else preparation_receipt["calls_reserved"]
+            preparation_bound = (len(backend.routes) if pending_plan and automatic and args.max_model_calls is None
+                                 else preparation_cost)
             execution = account_preparation(execution, preparation_cost)
             if args.table_subject is not None:
                 from .pipeline import validate_analysis_request
@@ -1113,6 +1200,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                     "notice": "Local validation only; credentials, endpoint availability and model output are not verified."}
             if pending_plan or preparation_receipt:
                 plan["field_preparation"] = {"additional_calls": int(pending_plan),
+                                             "generation_reservations_upper_bound": preparation_bound,
                                              "prior_calls_reserved": preparation_receipt["calls_reserved"] if preparation_receipt else 0,
                                              "fields_needing_interpretation": missing_types(task)}
                 if pending_plan and plan["max_http_attempts_upper_bound"] is not None:
@@ -1155,6 +1243,13 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                     plan["dataset"]["row_contract"] = {k: dataset_options[k] for k in (
                         "subject_label_field", "row_subject", "context_fields", "row_policy")}
             plan["max_concurrency"] = args.max_concurrency or 1
+            if multi_pass:
+                extra = (args.passes - 1) * calls_per_pass
+                analysis_limit = args.max_analysis_calls if args.table_subject is not None else 0
+                plan["passes"] = {"max_passes": args.passes, "first_pass_included": True,
+                                  "calls_per_pass": calls_per_pass, "max_additional_calls": extra,
+                                  "mode": args.pass_mode, "combined_generation_limit":
+                                      session.state.max_model_calls + preparation_bound + analysis_limit + extra}
             trace.checked(plan)
             if plans is None:
                 print(json.dumps(plan, ensure_ascii=False, indent=2))
@@ -1208,6 +1303,10 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             if trace.directory is not None and args.progress != "quiet":
                 print(f"Run diagnostics: {trace.directory}", file=sys.stderr)
                 print(f"Resume checkpoint: {trace.directory / 'execution/checkpoint.json'}", file=sys.stderr)
+        passes_complete = True
+        if multi_pass:
+            passes_complete = _finish_passes(args, text, final_options, calls_per_pass,
+                                            registry, config, api_key, trace._secrets)
         if result.format_status in ("partial_execution", "failed_execution"):
             failed_chunks = ", ".join(f"{item['chunk_id']} ({item['code']})" for item in result.chunk_failures)
             failed_chunks = trace._mask_text(failed_chunks)
@@ -1240,6 +1339,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             return 4
         if result.format_status != "complete":
             print("attestextract: " + result.format_status + "; legal records saved; inspect table_results.rejections.", file=sys.stderr)
+            return 2
+        if not passes_complete:
             return 2
         if result.analysis is not None and result.analysis["status"] != "complete":
             from .analysis import is_review_only_partial

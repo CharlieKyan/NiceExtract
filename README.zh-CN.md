@@ -1,5 +1,7 @@
 # AttestExtract
 
+终端抽取时，`--passes 2` 表示先正常抽取，再回原文找一次漏项。单篇可运行 `attestextract extract --input paper.md --task task.json --passes 2`。准备好项目文件后，多篇可以共用一条命令 `attestextract extract --project project.json --passes 2`。在命令末尾加 `--check` 可先看每篇的调用上限。最终主表在每篇运行目录的 `passes/final/dataset/main.csv`。[多轮用法与项目文件](docs/dataset-assembly.md#用一条命令补读)
+
 看主表请打开 `run/dataset/annotation.json`，本地 JEV 复核后打开最终输出目录里的 `annotation.json`。每条记录先写主体，再列有值的属性，保留单位和测量条件。运行根目录里的同名文件可查看首轮抽取候选。[主表文件说明](docs/dataset-assembly.md#按列清单生成正式主表)
 
 用 `{"columns": ["设备名称", "温度", "压力"]}` 即可声明所需字段，也可用 `row_definition` 说明一行代表什么。科研主表先列用户字段，随后列出读数条件、必要的归属说明和出处。运行 `describe_rows(task)` 可以预览主体列。配置 `row_policy="formal"` 可继续生成旧版严格主表。[列清单、主表与本地复核用法](docs/dataset-assembly.md#按列清单生成正式主表)

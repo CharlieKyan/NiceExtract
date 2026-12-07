@@ -2,6 +2,33 @@
 
 一项观测包含原值、直接对象、条件和证据位置。例如原文报告“样品 A 的质量为 3.70 g”，正文或表头还可能指明它取自设备 R。要检索 R 的相关观测，可以沿有证据的来源关系找到 A。设备质量一列只能接收直接描述设备的质量值。跨论文统一身份和含多个角色的对照任务超出本版范围。
 
+## 用一条命令补读
+
+如果平常已经能运行 `attestextract extract --input paper.md --task task.json`，在末尾加 `--passes 2` 即可。第一轮照常抽取，第二轮让同一模型对照用户列和已有结果回看原文。默认补读可分句的正文，寻找漏掉的数值、条件或定性结果，表格沿用首轮的单元格抽取。补读沿用初次抽取所选主模型，单次请求最多发送一次。需要旧版的定性比较和变化补读时，可选择 `--pass-mode statements`。本地 Intern-Decision-4B 复核仍由 `review-dataset` 命令启动。
+
+默认的 `--passes 1` 只做首轮。设置更多轮表示上限。已读完可处理的材料且没有新增时会提前结束。每次补读默认最多调用 `ceil(正文字符数 / 3000)` 次，最少给一次额度。用 `--pass-calls 2` 可限制每个追加轮次最多调用两次。设为 0 会跳过该篇的付费补读，仍可生成科研主表。每次全新运行都会重新抽取；使用 `--resume` 续跑时，补读会复用已保存的调用记录。
+
+多篇共用任务时，在项目目录保存一个 JSON 文件。例如下面两篇分别允许最多一次和零次补读。相对路径从项目文件的位置算起，已有终端模型设置继续生效。
+
+```json
+{
+  "task": "task.json",
+  "options": {"model_id": "deepseek:deepseek-flash"},
+  "documents": [
+    {"id": "paper-a", "input": "papers/a.md", "pass_calls": 1},
+    {"id": "paper-b", "input": "papers/b.md", "pass_calls": 0}
+  ]
+}
+```
+
+```console
+attestextract extract --project project.json --passes 2
+```
+
+在末尾加 `--check` 可以先看每篇的抽取、归属核验和额外补读上限，无需发送模型请求。项目也接受 `env_file`、`output_root`、`table_subject_file`、`dataset_config` 和 `final_dataset_config`。若第一轮使用正式表、最后交付科研主表，可分别指定两份组表配置。每篇的 `max_model_calls`、`max_analysis_calls` 和 `pass_calls` 可单独设置。
+
+项目运行后打开终端列出的批次目录。每篇的 `run/passes/final/dataset/main.csv` 是最终科研主表，同目录的 `annotation.json` 可查看带出处的读数。`run/result.json` 是首轮结果，`run/passes/passes.json` 记录实际轮次、调用数、是否还有未读材料及结束原因。达到预算上限时，主表会保留已经找到且有出处的记录。批次目录的 `project-run.json` 记录每篇的退出状态。
+
 ## 历史运行
 
 以下旧布局适用于历史任务。新版列清单任务使用科研主表。

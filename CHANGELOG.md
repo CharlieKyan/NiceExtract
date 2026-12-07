@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0.dev70
+
+- `extract --passes N` counts the first extraction as round one. Later rounds check the source against the requested columns, keep the first result and publish a final research table with source locations.
+- `extract --project project.json` runs an ordered list of documents with individual extraction, analysis and rereading budgets. Add `--check` to validate all inputs and preview the limits offline.
+
 ## 0.1.0.dev69 (candidate)
 
 - Column-first extractions can retain source-local owners, table groups, conditions, qualified matches and competing interpretations. The research CSV keeps numeric cells separate from reading notes and source offsets. Historic run contracts retain their chosen row policy.
