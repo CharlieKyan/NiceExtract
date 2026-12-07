@@ -1,5 +1,7 @@
 # AttestExtract
 
+For a folder of papers, add `--table-name "Operating conditions"` to the extract command. The terminal prints the result directory. Open its `index.html` to find the CSV for each paper by its opening Markdown title or input filename and see which tables are partial. Generated run directories include the local start time, the table name and a unique suffix.
+
 Open `run/dataset/annotation.json` to read the main table one subject and measurement at a time. After local review, open `annotation.json` in the final output directory. Each record contains one row's populated fields. The run's top-level `annotation.json` shows the original extraction candidates. [Dataset outputs](docs/dataset-assembly.md#按列清单生成正式主表)
 
 Pass columns such as `{"columns": ["device_name", "temperature", "pressure"]}`. The research table keeps source-linked measurements, direct owners, conditions and qualified field matches. In `main.csv`, the requested columns come first, followed by reading notes and source positions. Use `row_definition` to specify what one row represents. Saved runs retain their recorded policy, and `row_policy="formal"` selects the stricter export. [Row policies and examples](docs/dataset-assembly.md#按列清单生成正式主表)

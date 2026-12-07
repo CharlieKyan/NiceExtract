@@ -457,7 +457,9 @@ def save_dataset(data: dict, directory: str | Path, *, document: str | None = No
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"Dataset destination already exists: {target}. Choose a new directory.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    stage = target.parent / (".attestextract-dataset-" + uuid4().hex)
+    # Keep the staging path short inside a named paper's nested pass directory.
+    # mkdir below reserves it exclusively before any file is written.
+    stage = target.parent / (".ds-" + uuid4().hex[:12])
     # Inherit the destination directory's ACL, including under managed Windows profiles.
     stage.mkdir()
     try:

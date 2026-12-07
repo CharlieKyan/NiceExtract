@@ -13,6 +13,7 @@ from threading import Event, Lock
 
 from .errors import ConfigurationError
 from .models import ExtractionResult
+from .output_names import article_names, article_title, main_table, table_names
 
 
 _current = ContextVar("extraction_run", default=None)
@@ -329,24 +330,33 @@ def parallel_inputs(extract_one):
             except (ConfigurationError, TaskValidationError, ValueError) as exc:
                 contracts.append((None, None, str(exc)))
         root = options.pop("output_dir", None)
+        labels = [compiled.name if compiled is not None else f"task-{i+1}" for i, (compiled, _, _) in enumerate(contracts)]
         if sources and root is None:
-            root = default_path_output(input_path)
-        if root is not None:
+            root = default_path_output(input_path, labels)
+            root.mkdir(parents=True, exist_ok=False)
+        elif root is not None:
             from .run_output import prepare_run_directory
             root = prepare_run_directory(root)
 
         if sources:
+            task_folders = table_names(labels)
+            titles = {p: article_title(p) for p in documents}
+            articles = article_names(documents, titles=titles, parent=root, child_names=task_folders)
             write_batch(root, sources, [])
 
         def prepare(di):
-            return load_source(documents[di], root / f"document-{di + 1:04d}" / "source", **conversion)
+            return load_source(documents[di], root / articles[di] / "source", **conversion)
 
         def worker(di, ti, source=None):
             from .document_routing import table_fallbacks
             from .documents import Document
             from .structure import build_structure
 
-            output = job_directory(root, di, ti) if root is not None else None
+            if sources:
+                output = root / articles[di] / task_folders[ti]
+            else:
+                # In-memory strings have no filenames and retain their positional layout.
+                output = job_directory(root, di, ti) if root is not None else None
             compiled, contract, error = contracts[ti]
             if error:
                 return ExtractionJobResult(di, ti, "failed", None, output, error)
@@ -392,6 +402,9 @@ def parallel_inputs(extract_one):
         if sources:
             write_batch(root, sources, [{"document_index": r.document_index, "task_index": r.task_index,
                                         "input": str(sources.paths[r.document_index]), "output_dir": str(r.output_dir),
+                                        "article_title": titles[sources.paths[r.document_index]],
+                                        "task": labels[r.task_index], "table_label": labels[r.task_index],
+                                        **main_table(r.output_dir),
                                         "status": r.status, "error": r.error,
                                         **({"table_fallbacks": r.table_fallbacks} if r.table_fallbacks else {})}
                                        for r in results])

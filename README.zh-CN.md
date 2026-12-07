@@ -1,5 +1,7 @@
 # AttestExtract
 
+批量抽取后，打开终端显示的结果目录中的 `index.html`，按文章名点开主表。默认目录名包含本地启动时间、表名和防重名短码。命令中加 `--table-name "实验工况"` 即可指定表名，省略时取任务名。Markdown 有清楚的篇首标题时使用该标题，其余输入使用文件名。[结果目录说明](docs/pdf-input.md#找到每篇文章的主表)
+
 终端抽取时，`--passes 2` 表示先正常抽取，再回原文找一次漏项。单篇可运行 `attestextract extract --input paper.md --task task.json --passes 2`。准备好项目文件后，多篇可以共用一条命令 `attestextract extract --project project.json --passes 2`。在命令末尾加 `--check` 可先看每篇的调用上限。最终主表在每篇运行目录的 `passes/final/dataset/main.csv`。[多轮用法与项目文件](docs/dataset-assembly.md#用一条命令补读)
 
 看主表请打开 `run/dataset/annotation.json`，本地 JEV 复核后打开最终输出目录里的 `annotation.json`。每条记录先写主体，再列有值的属性，保留单位和测量条件。运行根目录里的同名文件可查看首轮抽取候选。[主表文件说明](docs/dataset-assembly.md#按列清单生成正式主表)

@@ -1099,7 +1099,9 @@ def extract(
             source_directory = None
             if path.suffix.lower() == ".pdf":
                 if trace is None:
-                    output_dir = output_dir or default_path_output(path)
+                    if output_dir is None:
+                        output_dir = default_path_output(path, [task.name], article=path.stem)
+                        output_dir.mkdir(parents=True, exist_ok=False)
                     directory = prepare_run_directory(output_dir, resume_from=prior)
                     source_directory = directory / "source"
                 elif trace.directory is not None:

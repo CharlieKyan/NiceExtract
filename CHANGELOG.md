@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0.dev71
+
+- Generated extraction directories include the local start time and table name. Folder and project runs use opening Markdown titles or input filenames and provide an offline `index.html` with direct links to complete and partial CSV exports. Use `--table-name` for a display name or set `table_name` in a project file.
+
 ## 0.1.0.dev70
 
 - `extract --passes N` counts the first extraction as round one. Later rounds check the source against the requested columns, keep the first result and publish a final research table with source locations.

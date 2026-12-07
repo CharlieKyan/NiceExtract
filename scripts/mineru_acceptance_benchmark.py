@@ -51,7 +51,7 @@ def gpu_usage():
 def monitor(stop, stats, output, start, initial_gpu):
     parent = psutil.Process()
     while not stop.is_set():
-        if stats["first_result_s"] is None and any(output.glob("document-*/task-*/result.json")):
+        if stats["first_result_s"] is None and any(output.glob("*/*/result.json")):
             stats["first_result_s"] = round(time.perf_counter() - start, 2)
         rss = 0
         for proc in [parent, *parent.children(recursive=True)]:
@@ -99,7 +99,7 @@ def run(args):
         stop.set()
         watcher.join()
         stats["elapsed_s"] = round(time.perf_counter() - start, 2)
-        if stats["first_result_s"] is None and any(run.glob("document-*/task-*/result.json")):
+        if stats["first_result_s"] is None and any(run.glob("*/*/result.json")):
             stats["first_result_s"] = stats["elapsed_s"]
         args.output.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(stats, ensure_ascii=False, indent=2)

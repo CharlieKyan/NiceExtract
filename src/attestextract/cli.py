@@ -37,6 +37,7 @@ from .run_output import prepare_run_directory, save_run_result
 from .registry import BackendRegistry, default_registry
 from .automatic import AutomaticBackend, ModelConnection, build_automatic_backend
 from .task_input import task_summary
+from .output_names import article_names, article_title, batch_name, main_table, table_names, task_file_label
 
 
 def _output_token_limit(value: str) -> int | str:
@@ -147,6 +148,7 @@ def _parser() -> argparse.ArgumentParser:
                       help="Use the CPU pipeline by default; select hybrid-engine for GPU parsing")
     live.add_argument("--ocr-language", default="ch", help="MinerU OCR language")
     live.add_argument("--pdf-method", choices=("auto", "ocr", "txt"), default="auto")
+    live.add_argument("--table-name", help="Table label in output directory names (one task)")
     live.add_argument("--task", type=Path, action="append",
                       help="Task JSON (field list or TaskSpec); repeat to run each target table on every input")
     live.add_argument("--max-concurrency", type=int,
@@ -284,10 +286,11 @@ def _default_outputs(args: argparse.Namespace) -> Path | None:
         return directory
     if args.output is not None:
         return
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
     source_directory = args.input.resolve().parent
     root = source_directory.parent if source_directory.name.casefold() == "inputs" else source_directory
-    directory = root / "outputs" / stamp
+    parent = root / "outputs"
+    directory = parent / batch_name([args.table_name or task_file_label(args.task)], article=article_title(args.input),
+                                    parent=parent)
     args.output = directory / "result.json"
     if args.report is None:
         args.report = directory / "report.md"
@@ -329,7 +332,8 @@ def _resume_command(args: argparse.Namespace, checkpoint: Path) -> str:
     import shlex
 
     command = [str(Path(sys.executable).resolve()), "-m", "attestextract", "extract"]
-    omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax", "check", "input_origin"}
+    omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax",
+               "check", "input_origin", "compiled_task", "row_options"}
     for name, value in vars(args).items():
         if name in omitted or value is None:
             continue
@@ -353,6 +357,9 @@ def _resume_command(args: argparse.Namespace, checkpoint: Path) -> str:
         directory = args.output_dir.resolve()
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
         destination = directory.with_name(f"{directory.name}-resume-{stamp}")
+        if os.name == "nt" and len(str(destination).encode("utf-16-le")) // 2 + 84 > 259:
+            # Keep enough room for the resumed run's nested diagnostics.
+            destination = directory.with_name("r-" + stamp[-8:])
         command.extend(["--output-dir", str(destination)])
     if any(any(ord(ch) < 32 for ch in part) for part in command):
         return "Resume command unavailable: an argument contains control characters; use the saved checkpoint path."
@@ -613,7 +620,7 @@ def _pdf_options(args):
 
 
 def _multiple_extract(args, registry, limit: int, sources) -> int:
-    from .parallel_runtime import job_directory, run_jobs
+    from .parallel_runtime import run_jobs
     from .input_paths import load_source, write_batch, default_path_output, needs_attention
 
     inputs, tasks = args.input, args.task
@@ -625,11 +632,16 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
         raise ConfigurationError("Source-specific structure sidecars require a single --input.")
     directory = args.output_dir
     has_pdf = any(path.suffix.lower() == ".pdf" for path in inputs)
-    if (sources.folder or has_pdf) and directory is None:
-        directory = default_path_output(args.input_origin)
-    root = prepare_run_directory(directory) if directory is not None else None
-    if root is not None:
-        write_batch(root, sources, [])
+    labels = [args.table_name or task_file_label(task) for task in tasks]
+    tables = table_names(labels)
+    if directory is None:
+        root = default_path_output(args.input_origin, labels)
+        root.mkdir(parents=True, exist_ok=False)
+    else:
+        root = prepare_run_directory(directory)
+    titles = {p: article_title(p) for p in inputs}
+    articles = article_names(inputs, titles=titles, parent=root, child_names=tables)
+    write_batch(root, sources, [])
     from .dataset_io import load_dataset_options, run_row_options
     shared_options = load_dataset_options(args.dataset_config) if args.dataset_config else None
     task_inputs = {}
@@ -652,7 +664,7 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
 
     def prepare(di):
         if inputs[di].suffix.lower() == ".pdf":
-            return load_source(inputs[di], root / f"document-{di + 1:04d}" / "source", **_pdf_options(args))
+            return load_source(inputs[di], root / articles[di] / "source", **_pdf_options(args))
         return None
 
     def run_one(di, ti, source=None):
@@ -662,11 +674,10 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
         if error:
             return {"input": str(item.input), "task": str(item.task), "exit_code": 1, "output_dir": None, "error": error}
         item.max_concurrency = limit
-        if root is not None:
-            item.output_dir = job_directory(root, di, ti)
+        item.output_dir = root / articles[di] / tables[ti]
         plans = []
         errors = []
-        tables = []
+        fallbacks = []
         document = None
         if source is not None:
             try:
@@ -679,19 +690,19 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
                         "output_dir": None, "error": f"Source preparation: {type(exc).__name__}"}
         try:
             code = _run_command(item, registry, plans=plans, prompt_key=prompt_once,
-                                prepared=document, errors=errors, fallback_summary=tables)
+                                prepared=document, errors=errors, fallback_summary=fallbacks)
         except Exception as exc:
             # Third-party backends may include credentials in exception messages.
             print(f"attestextract: input={item.input}  task={item.task} failed ({type(exc).__name__})",
                   file=sys.stderr)
             errors.append(type(exc).__name__)
             code = 1
-        row = {"input": str(item.input), "task": str(item.task), "exit_code": code,
+        row = {"input": str(item.input), "task": str(item.task), "table_label": labels[ti], "exit_code": code,
                "output_dir": str(item.output.parent) if item.output else None}
         if plans:
             row["plan"] = plans[0]
-        if tables:
-            row["table_fallbacks"] = tables
+        if fallbacks:
+            row["table_fallbacks"] = fallbacks
         if code:
             row["error"] = errors[0] if errors else {
                 2: "Extraction or analysis failed; see the saved diagnostics.",
@@ -702,16 +713,20 @@ def _multiple_extract(args, registry, limit: int, sources) -> int:
 
     prepare_pdf = has_pdf and any(error is None for _, _, error in task_inputs.values())
     results = run_jobs(len(inputs), len(tasks), limit, run_one, prepare=prepare if prepare_pdf else None)
-    if root is not None:
-        write_batch(root, sources, [{k: v for k, v in row.items() if k != "plan"} for row in results])
+    for row in results:
+        row["article_title"] = titles[Path(row["input"])]
+        if not args.check:
+            row.update(main_table(row["output_dir"], passes=args.passes > 1 or args.final_dataset_config is not None))
+    write_batch(root, sources, [{k: v for k, v in row.items() if k != "plan"} for row in results],
+                table_label=args.table_name)
     attention = needs_attention(results)
     if args.check:
         print(json.dumps({"mode": "local_check", "network_calls": 0, "max_concurrency": limit,
                           "job_count": len(results), "jobs": results, "needs_attention": attention,
                           "skipped": sources.skipped}, ensure_ascii=False, indent=2))
-    elif args.progress != "quiet" and root is not None:
+    elif args.progress != "quiet":
         print(f"Batch: {len(results)} job(s), {len(attention)} need attention. "
-              f"See {root / 'batch-inputs.json'}", file=sys.stderr)
+              f"See {root / 'index.html'}", file=sys.stderr)
     for row in attention:
         print(f"input={row['input']}  task={row['task']}  exit={row['exit_code']}  output={row['output_dir']}", file=sys.stderr)
         if row.get("error"):
@@ -736,6 +751,8 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
         parser.error("--pass-read-timeout must be greater than zero and at most 600 seconds.")
     if args.project is None and not (args.input and args.task):
         parser.error("extract requires --input and --task, or --project.")
+    if args.table_name is not None and (not args.table_name.strip() or len(args.task or []) != 1):
+        parser.error("--table-name requires exactly one task and a nonempty table label.")
     from .parallel_runtime import run_scope, validate_concurrency
 
     try:
@@ -805,7 +822,7 @@ def _finish_passes(args, text, final_options, calls_per_pass, registry, config, 
         calls_per_pass=calls_per_pass, mode=args.pass_mode, dataset_options=final_options, backend=backend,
         secrets=secrets, ledger_path=ledger, raw_only=args.table_subject is None)
     if args.progress != "quiet" or summary["status"] != "complete":
-        print(f"Final table: {Path(summary['final_dir']) / 'main.csv'} "
+        print(f"Final table: {main_table(run, passes=True)['main_table'] or 'unavailable'} "
               f"({summary['stop_reason']}, {summary['attempts_used']} supplemental calls)", file=sys.stderr)
     return summary["review_status"] == "complete"
 

@@ -22,7 +22,7 @@ from .dataset_io import assemble_from_files, export_observations, save_dataset
 from .dataset_organization import organize_dataset
 from .row_task import describe_rows
 
-__version__ = "0.1.0.dev70"
+__version__ = "0.1.0.dev71"
 
 __all__ = [
     "__version__", "extract", "load_task", "ExtractionJobResult", "TaskSpec", "RecordSpec", "FieldSpec",

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
-from datetime import datetime
 import io
 import json
 import ntpath
@@ -11,10 +10,10 @@ from pathlib import Path, PureWindowsPath
 import re
 import sys
 from tempfile import TemporaryDirectory
-from uuid import uuid4
 
 from .dataset_io import _read_json_object
 from .errors import ConfigurationError
+from .output_names import article_names, article_title, batch_name, main_table, task_file_label
 
 
 _FILES = {"task": "--task", "dataset_config": "--dataset-config",
@@ -59,11 +58,18 @@ def _file(base, value, name):
 def _load(project):
     base = project.resolve().parent
     data = _read_json_object(project)
-    _keys(data, {*_FILES, "table_subject_file", "output_root", "options", "documents"}, "project")
+    _keys(data, {*_FILES, "table_name", "table_subject_file", "output_root", "options", "documents"}, "project")
     files = {k: _file(base, value, k) for k, value in data.items() if k in _FILES}
     if "task" not in files:
         raise ConfigurationError("A project requires a task file.")
     shared = [arg for key, path in files.items() for arg in (_FILES[key], str(path))]
+    label = data.get("table_name", task_file_label(files["task"]))
+    if not isinstance(label, str) or not label.strip():
+        raise ConfigurationError("table_name must be a nonempty string.")
+    if "table_name" in data:
+        shared.extend(["--table-name", label])
+    elif label.casefold() == "task":
+        label = project.stem
     if "table_subject_file" in data:
         subject = _file(base, data["table_subject_file"], "table_subject_file").read_text(encoding="utf-8-sig").strip()
         if not subject:
@@ -75,16 +81,17 @@ def _load(project):
     docs = data.get("documents")
     if not isinstance(docs, list) or not docs:
         raise ConfigurationError("documents must be a nonempty ordered array.")
-    seen, jobs = set(), []
+    seen, jobs = {"project-run.json", "project-run.json.tmp", "index.html", "index.html.tmp"}, []
     for pos, entry in enumerate(docs, 1):
         _keys(entry, {"input", "id"} | _LIMITS, f"documents[{pos}]")
         name = entry.get("id")
-        if (not isinstance(name, str) or not name.strip() or name.endswith((".", " "))
-                or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or _reserved_name(name)):
-            raise ConfigurationError(f"Document {pos} requires a safe single-directory id.")
-        if name.casefold() in seen:
-            raise ConfigurationError(f"Duplicate document id: {name}")
-        seen.add(name.casefold())
+        if "id" in entry:
+            if (not isinstance(name, str) or not name.strip() or name.endswith((".", " "))
+                    or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or _reserved_name(name)):
+                raise ConfigurationError(f"Document {pos} requires a safe single-directory id.")
+            if name.casefold() in seen:
+                raise ConfigurationError(f"Duplicate or reserved document id: {name}")
+            seen.add(name.casefold())
         source = _file(base, entry.get("input"), f"documents[{pos}].input")
         per_doc = {**options, **{k: v for k, v in entry.items() if k in _LIMITS}}
         for k, value in per_doc.items():
@@ -96,15 +103,20 @@ def _load(project):
     root = _path(base, data.get("output_root", "outputs"), "output_root")
     if root.exists() and not root.is_dir():
         raise ConfigurationError(f"output_root is not a directory: {root}")
-    return shared, jobs, root
+    batch = root / batch_name([label])
+    titles = {src: article_title(src) for _, src, _ in jobs}
+    generated = iter(article_names((src for name, src, _ in jobs if name is None), titles=titles,
+                                   parent=batch, child_names=["run"], reserved=seen))
+    jobs = [(next(generated) if name is None else name, src, opts, titles[src]) for name, src, opts in jobs]
+    return shared, jobs, batch, label
 
 
 def run_project(path, *, passes, check, run_command):
     """Preflight every input before dispatch, then execute each ordinary CLI command once."""
-    shared, jobs, root = _load(Path(path))
-    batch = root / ("extract-" + datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:12])
+    from .result_index import write_result_index
+    shared, jobs, batch, label = _load(Path(path))
     rows, commands = [], []
-    for name, source, options in jobs:
+    for name, source, options, title in jobs:
         destination = batch / name / "run"
         argv = ["extract", "--input", str(source), *shared, "--passes", str(passes)]
         selected = {k: v for k, v in options.items() if k != "pass_calls"}
@@ -129,7 +141,7 @@ def run_project(path, *, passes, check, run_command):
         if extraction_posts is None:
             extraction_posts = budgets["extraction"] * plan["max_attempts"]
         bound = extraction_posts + budgets["analysis"] * plan["max_attempts"] + budgets["additional_passes"]
-        rows.append({"id": name, "input": str(source), "output_dir": str(destination),
+        rows.append({"id": name, "input": str(source), "article_title": title, "output_dir": str(destination),
                      "chunk_count": plan["chunk_count"], "generation_limits": budgets,
                      "model_post_limit": bound})
         commands.append([*argv, "--output-dir", str(destination)])
@@ -145,10 +157,12 @@ def run_project(path, *, passes, check, run_command):
         temporary = batch / "project-run.json.tmp"
         temporary.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(batch / "project-run.json")
+        write_result_index(batch, rows, table_label=label)
 
     save()
     for argv, report in zip(commands, rows):
         report["exit_code"] = run_command(argv)
+        report.update(main_table(report["output_dir"], passes=passes > 1 or "--final-dataset-config" in shared))
         save()
         if report["exit_code"] == 130:
             return 130

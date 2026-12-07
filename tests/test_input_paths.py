@@ -148,4 +148,5 @@ def test_resume_from_a_batch_task_can_reuse_its_document_bundle(tmp_path, monkey
     result = extract(input_path=paper, backend=ReplayBackend([]), resume_from=jobs[0].output_dir,
                      output_dir=tmp_path / "resumed", **args)
     assert result.format_status == "complete"
-    assert prior_bundles == [None, batch / "document-0001" / "source"]
+    assert jobs[0].output_dir == batch / "synthetic" / "sample"
+    assert prior_bundles == [None, batch / "synthetic" / "source"]
