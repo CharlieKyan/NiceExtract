@@ -190,7 +190,7 @@ def test_batch_manifest_lists_only_damaged_and_failed_jobs(tmp_path, capsys):
     [table] = ragged['table_fallbacks']
     assert table['table_id'] == 'table-0001' and table['route'] == 'text_review'
     assert 'candidates' not in table
-    result = read(tmp_path / 'run/document-0002/task-0001/result.json')
+    result = read(tmp_path / 'run/02-ragged/task/result.json')
     assert result['candidates'] == [] and result['table_fallbacks'][0]['candidates']
 
 

@@ -61,5 +61,5 @@ def save_run_result(result: ExtractionResult, directory: Path, trace: RunTrace) 
         save_analysis(result.analysis, directory / "analysis", secrets=trace._secrets)
     if result.dataset is not None:
         from .dataset_io import save_dataset
-        save_dataset(trace._mask(result.dataset), directory / "dataset")
+        save_dataset(trace._mask(result.dataset), directory / "dataset", document=trace._mask(result.source.name))
     trace.finish(payload, analysis=result.analysis)

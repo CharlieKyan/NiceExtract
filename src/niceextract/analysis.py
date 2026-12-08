@@ -345,7 +345,7 @@ def _input_observations(text, result, entries):
             **({"name_handling": item["name_handling"]} if item.get("name_handling") else {}),
             **({"row_relations": deepcopy(item["row_relations"])} if item.get("row_relations") else {}),
             **({"row_relation_issues": deepcopy(item["row_relation_issues"])} if item.get("row_relation_issues") else {}),
-            **{key: item[key] for key in ("statement_basis", "reported_use", "source_property", "value_role") if key in item},
+            **{key: item[key] for key in ("statement_basis", "reported_use", "source_property", "value_role", "property_scope") if key in item},
             **({"source_property_evidence_ids": [key for key in dict.fromkeys(evidence_ids)
                                                  if item["source_property"] in entries[key]["quote"]]}
                if item.get("source_property") else {}),

@@ -78,6 +78,16 @@ def _attempts(source, directory, state, key):
         chunk = bundle["source_chunk"]
         items = [(key if i == 0 else key + ".format-2", original_dir, item["response"]["text"], item)
                  for i, item in enumerate(bundle["attempts"])]
+    elif node.prose_gap and node.prose_gap.retry_status == "recovered":
+        attempt = key + ".gap-retry"
+        # A later resume copies the validated cache, but its request and raw
+        # response remain in the run that actually issued the gap retry.
+        origins = [directory, *(Path(path) for path in reversed(state.history))]
+        origin = next((path for path in origins if (path / "requests" / (attempt + ".request.json")).is_file()
+                       or (path / "responses" / (attempt + ".txt")).is_file()), None)
+        if origin is None:
+            return
+        items = [(attempt, origin, cache["text"], {})]
     else:
         attempt = key + (".format-2" if node.format_retries_reserved else "")
         items = [(attempt, directory, cache["text"], {})]

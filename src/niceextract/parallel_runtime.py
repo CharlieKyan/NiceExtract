@@ -13,6 +13,7 @@ from threading import Event, Lock
 
 from .errors import ConfigurationError
 from .models import ExtractionResult
+from .output_names import article_names, article_title, main_table, table_names
 
 
 _current = ContextVar("extraction_run", default=None)
@@ -314,13 +315,22 @@ def parallel_inputs(extract_one):
         if any(options.get(key) is not None for key in
                ("trace", "resume_from", "recover_format_from", "analysis_resume_from")):
             raise ConfigurationError("Supply an individual document and task for a prior checkpoint or an owned trace.")
+        from .dataset_io import run_row_options
+        from .errors import TaskValidationError
+        from .task_input import resolve_task
+        task_inputs = {key: options.pop(key) for key in (
+            "columns", "row_definition", "field_list", "prompt_description", "examples", "field_types") if key in options}
+        row_options = options.pop("dataset_options", None)
+        contracts = []
+        for raw_task in tasks:
+            try:
+                compiled = resolve_task(raw_task, **task_inputs)
+                contract = run_row_options(compiled, row_options, options.get("table_subject"))
+                contracts.append((compiled, contract, None))
+            except (ConfigurationError, TaskValidationError, ValueError) as exc:
+                contracts.append((None, None, str(exc)))
         root = options.pop("output_dir", None)
-        if sources and root is None:
-            root = default_path_output(input_path)
-        if root is not None:
-            from .run_output import prepare_run_directory
-            root = prepare_run_directory(root)
-
+        labels = [compiled.name if compiled is not None else f"task-{i+1}" for i, (compiled, _, _) in enumerate(contracts)]
         if sources:
             from .diagnostics import RunTrace
             from .pipeline import _model_environment
@@ -329,17 +339,36 @@ def parallel_inputs(extract_one):
             _model_environment(options.get("env_file"), batch_trace, options.get("api_key"),
                                options.get("api_key_env"), options.get("model_options"), options.get("fallback"))
             batch_trace.add_secrets(*(getattr(route, "_api_key", None) for route in routes))
+            labels = [batch_trace._mask_text(label) for label in labels]
+        if sources and root is None:
+            root = default_path_output(input_path, labels)
+            root.mkdir(parents=True, exist_ok=False)
+        elif root is not None:
+            from .run_output import prepare_run_directory
+            root = prepare_run_directory(root)
+
+        if sources:
+            task_folders = table_names(labels)
+            titles = {p: batch_trace._mask_text(article_title(p)) for p in documents}
+            articles = article_names(documents, titles=titles, parent=root, child_names=task_folders)
             write_batch(root, sources, [], trace=batch_trace)
 
         def prepare(di):
-            return load_source(documents[di], root / f"document-{di + 1:04d}" / "source", **conversion)
+            return load_source(documents[di], root / articles[di] / "source", **conversion)
 
         def worker(di, ti, source=None):
             from .document_routing import table_fallbacks
             from .documents import Document
             from .structure import build_structure
 
-            output = job_directory(root, di, ti) if root is not None else None
+            if sources:
+                output = root / articles[di] / task_folders[ti]
+            else:
+                # In-memory strings have no filenames and retain their positional layout.
+                output = job_directory(root, di, ti) if root is not None else None
+            compiled, contract, error = contracts[ti]
+            if error:
+                return ExtractionJobResult(di, ti, "failed", None, output, error)
             if source is not None:
                 try:
                     document = source.result()
@@ -350,7 +379,7 @@ def parallel_inputs(extract_one):
             else:
                 document = documents[di]
             try:
-                result = extract_one(document, tasks[ti], output_dir=output, **options)
+                result = extract_one(document, compiled, output_dir=output, dataset_options=contract, **options)
             except Exception as exc:
                 # Arbitrary backend exception messages can contain raw headers and credentials.
                 error = type(exc).__name__
@@ -368,7 +397,7 @@ def parallel_inputs(extract_one):
                         pass
                 return ExtractionJobResult(di, ti, "failed", None, output, error, tables)
             tables = [{k: v for k, v in table.items() if k != "candidates"} for table in result.table_fallbacks]
-            complete = (result.format_status == "complete"
+            complete = (result.format_status == "complete" and not result.prose_gaps
                         and (result.analysis is None or result.analysis.get("status") == "complete"))
             status = "complete" if complete else "partial"
             if complete and tables:
@@ -377,10 +406,14 @@ def parallel_inputs(extract_one):
                 status = "failed"
             return ExtractionJobResult(di, ti, status, result, output, table_fallbacks=tables)
 
-        results = run_jobs(len(documents), len(tasks), limit, worker, prepare=prepare if sources else None)
+        prepare_sources = sources and any(error is None for _, _, error in contracts)
+        results = run_jobs(len(documents), len(tasks), limit, worker, prepare=prepare if prepare_sources else None)
         if sources:
             write_batch(root, sources, [{"document_index": r.document_index, "task_index": r.task_index,
                                         "input": str(sources.paths[r.document_index]), "output_dir": str(r.output_dir),
+                                        "article_title": titles[sources.paths[r.document_index]],
+                                        "task": labels[r.task_index], "table_label": labels[r.task_index],
+                                        **main_table(r.output_dir),
                                         "status": r.status, "error": r.error,
                                         **({"table_fallbacks": r.table_fallbacks} if r.table_fallbacks else {})}
                                        for r in results], trace=batch_trace)

@@ -2,7 +2,33 @@
 
 from collections import defaultdict
 import re
+from .dataset_supplement_packs import _valid, _value_anchors
 from .table_notation import numeric_cell
+from .value_location import locate_value
+
+
+def valid_measurement_cell(source, observation):
+    """Require this value's original occurrence and the archived header/owner path to its cell."""
+    path = observation.get("table_context") or {}
+    cell, headers = path.get("value"), path.get("headers")
+    if not headers or path.get("gap") or path.get("qualifier_gap"):
+        return False
+    cells = [cell, path.get("owner"), *headers]
+    if not all(_valid(source, part) for part in cells):
+        return False
+    # Some historical paths have spans only. If physical IDs are present, verify all refer
+    # to the same table; merged row/column spans were already resolved by TablePaths.
+    ids = [part.get("ref") for part in cells]
+    if any(ids):
+        matches = [re.fullmatch(r"(table-\d+)-r\d+-c\d+", ref or "") for ref in ids]
+        if not all(matches) or len({m[1] for m in matches}) != 1:
+            return False
+        if observation.get("table_id") and observation["table_id"] != matches[0][1]:
+            return False
+    value = observation.get("value")
+    found = locate_value(source, value, cell["start"], cell["end"])
+    return bool(found and any(locate_value(source, value, s["start"], s["end"]) == found
+                              for s in _value_anchors(source, observation)))
 
 
 def reconcile_table_unit(item, path):

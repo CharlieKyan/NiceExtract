@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
 from .dataset_annotations import display_annotations
+from .dataset_statistics import STATISTIC_LABELS, statistic_series
 from .errors import ConfigurationError
+from .evidence import is_missing
 from .measurement_syntax import _range_match
 from .storage import _reject_constant, _unique_object
 
 
-_USE_LABELS = {"model_input": "模型设定值", "process_setting": "工艺设定值",
+_USE_LABELS = {"model_input": "模型设定值", "model_output": "模拟结果", "process_setting": "工艺设定值",
                "derived_setting": "计算设定值", "measured": "实测值",
                "classification_threshold": "分类阈值", "sensitivity_input_range": "敏感性分析范围",
                "boundary_condition": "边界条件"}
+_FORMAL_ROUTES = {"direct_source": "原文直接对应", "source_link": "通过原文关系连接",
+                  "jev_decision": "经 JEV 判读"}
 
 
 def _read_json_object(path: Path) -> dict:
@@ -31,9 +36,10 @@ def _read_json_object(path: Path) -> dict:
 
 
 def _check_keys(options) -> None:
-    keys = {"identity_fields", "subject_label_field", "row_subject", "field_policies"}
+    keys = {"identity_fields", "subject_label_field", "row_subject", "field_policies", "organize_subjects",
+            "fixed_fields", "row_policy", "context_fields"}
     if not isinstance(options, dict) or options.keys() - keys:
-        raise ConfigurationError("Dataset options accept only identity_fields, subject_label_field, row_subject and field_policies.")
+        raise ConfigurationError("Unknown dataset option; allowed fields are " + ", ".join(sorted(keys)) + ".")
 
 
 def load_dataset_options(path: Path | None) -> dict:
@@ -52,6 +58,41 @@ def check_dataset_request(task, options) -> None:
     validate_dataset_options(list(task.input_materials.field_list), **options)
 
 
+def _read_row_contract(path):
+    receipt = _read_json_object(path)
+    options = receipt.get("options")
+    if (type(receipt.get("analysis_requested")) is not bool or not isinstance(options, dict)
+            or options.get("row_policy") not in ("formal", "research")
+            or receipt.get("protocol") != options["row_policy"] + "-v1"
+            or "subject_label_field" not in options
+            or not (options["row_policy"] == "research" and options["subject_label_field"] is None
+                    or isinstance(options["subject_label_field"], str) and options["subject_label_field"].strip())):
+        raise ConfigurationError("Invalid or unsupported row-contract.json. Select the original run directory.")
+    _check_keys(options)
+    return receipt
+
+
+def run_row_options(task, options, table_subject, prior=None):
+    """Reuse exactly the row interpretation that belonged to a resumed extraction."""
+    from .row_task import resolve_row_options
+
+    saved = None
+    if prior is not None:
+        from .execution import _checkpoint_path
+        path = _checkpoint_path(prior).parent.parent / "row-contract.json"
+        if path.is_file():
+            saved = _read_row_contract(path)["options"]
+    if saved is not None:
+        if options is not None and not isinstance(options, dict):
+            raise ConfigurationError("dataset_options must be an object.")
+        options = {**saved, **(options or {})}
+    resolved = resolve_row_options(task, options, table_subject=table_subject)
+    check_dataset_request(task, resolved)
+    if saved is not None and json.loads(json.dumps(resolved)) != saved:
+        raise ConfigurationError("Resume requires the original row contract. Use offline reassembly to change it.")
+    return resolved
+
+
 def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_dir=None,
                         result_path=None, analysis_path=None, raw_only: bool = False, **options) -> dict:
     """Rebuild a dataset from one source and its frozen run without loading credentials."""
@@ -65,12 +106,18 @@ def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_
         raise ValueError("raw_only must be a boolean and cannot select an analysis_path when enabled.")
     analysis = None
     archived = Path(analysis_path) if analysis_path is not None else run_dir / "analysis" / "analysis.json"
+    contract = None
+    contract_path = run_dir / "diagnostics" / "row-contract.json"
+    if result_path is None and contract_path.is_file():
+        contract = _read_row_contract(contract_path)
+        options = {**contract["options"], **options}
     failures = result.get("chunk_failures", [])
     # A failed review-only reread can coexist with completed verification of the
     # ordinary evidence. Raw-only runs may have no saved verification at all.
     fallback_only = (failures and result.get("format_status") == "partial_execution"
                      and all(f.get("kind") == "table_fallback" for f in failures) and archived.is_file())
-    if not raw_only and (analysis_path is not None or (not failures or fallback_only)):
+    expect_analysis = contract is None or contract["analysis_requested"] or archived.is_file()
+    if not raw_only and (analysis_path is not None or expect_analysis and not result.get("prose_gaps") and (not failures or fallback_only)):
         analysis = _read_json_object(archived)
         if analysis_path is None and result_path is None:
             from .verification_replay import revalidate_archived_relations
@@ -88,7 +135,7 @@ def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_
         options["_filing_trace"] = run_dir / "diagnostics"
     data = assemble_dataset(source, result, analysis, **options)
     if output_dir is not None:
-        save_dataset(data, output_dir)
+        save_dataset(data, output_dir, document=result["source"].get("name"))
     return data
 
 
@@ -123,6 +170,10 @@ def export_observations(dataset: dict, destination: str | Path, subject=None, **
     columns = ("observation_id", "direct_subject", "direct_scope", "target_subject", "target_scope",
                "target_candidates", "reviewed_target", "field", "value", "unit", "statement_basis",
                "citation_status", "citation_reason", "measurement_use", "purpose", "conditions", "statistic", "delivery")
+    if dataset.get("formal_projection"):
+        columns += ("formal_status", "formal_reason", "formal_route")
+    if "research_projection" in dataset:
+        columns += ("attribution_basis", "display_citation_status", "source_property", "display_evidence", "research_notes")
     if dataset.get("field_types") or any("field_type_status" in o for o in dataset["observations"]):
         columns += TYPED_READING_COLUMNS
     if filters.get("include_descendants") or filters.get("self_only") or (subject is not None
@@ -147,6 +198,14 @@ def export_observations(dataset: dict, destination: str | Path, subject=None, **
                     scope = option.get("scope") or option.get("id")
                     candidates.append(f'{option["label"]}（{scope}）' if scope else option["label"])
         row = {key: obs.get(key) for key in columns}
+        published = obs.get("research_subject") or obs.get("formal_subject")
+        if published and obs.get("row_ids"):
+            target = published
+            direct = {"label": target["direct_label"], "scope": target.get("direct_scope")}
+            if "research_projection" in dataset:
+                row.update(attribution_basis=target.get("basis") or (obs.get("target") or {}).get("statement_basis", "unknown"),
+                           display_citation_status="located" if target.get("evidence") else obs.get("citation_status"),
+                           display_evidence=target.get("evidence", []))
         row.update(direct_subject=direct.get("label") or obs.get("entity"), direct_scope=direct.get("scope"),
                    target_subject=target.get("label"), target_scope=target.get("scope"),
                    target_candidates="｜".join(candidates), reviewed_target=obs.get("reviewed_filing_subject", {}).get("label"),
@@ -163,6 +222,7 @@ def _main_rows(data, status_column):
     observations = {obs["observation_id"]: obs for obs in data["observations"]}
     for row, lineage in zip(data["rows"], data["lineage"]["rows"], strict=True):
         annotations = [lineage["status"]]
+        annotations.extend(note["text"] for note in lineage.get("research_notes", ()))
         label_field = data.get("subject_label_field")
         if ("cell_annotations" in lineage and label_field and lineage.get("subject_label")
                 and row.get(label_field) != lineage["subject_label"]):
@@ -212,6 +272,9 @@ def _main_rows(data, status_column):
         statistics = lineage.get("statistics", {})
         for field, receipts in lineage.get("cell_annotations", {}).items():
             labels = data["annotation_columns"][field]
+            if labels.get("route"):
+                route = lineage.get("cell_routes", {}).get(field, {}).get("route")
+                context[labels["route"]] = _FORMAL_ROUTES.get(route, route)
             context[labels["statement_basis"]] = display_annotations(receipts, "statement_basis", "unknown")
             context[labels["citation_status"]] = display_annotations(receipts, "citation_status", "unverified")
             if field in data["schema"]:
@@ -229,19 +292,183 @@ def _main_rows(data, status_column):
                status_column: "｜".join(dict.fromkeys(annotations))}
 
 
-def save_dataset(data: dict, directory: str | Path) -> Path:
-    """Publish both CSV views and JSON provenance together to a fresh directory."""
+def _annotation_items(value, readings, entity, *, series, research=False):
+    items = []
+    uses = {_USE_LABELS.get(obs.get("measurement_use")) or _USE_LABELS.get(obs.get("purpose")) for obs in readings}
+    for obs in readings:
+        subject = obs.get("research_subject") or obs.get("formal_subject") or {}
+        direct = subject.get("direct_label") or obs.get("reviewed_direct_name")
+        direct = direct or (obs.get("direct") or {}).get("label")
+        is_child = direct != entity or subject.get("id") != subject.get("direct_id")
+        use = _USE_LABELS.get(obs.get("measurement_use")) or _USE_LABELS.get(obs.get("purpose"))
+        statistic = obs.get("statistic")
+        if statistic in (None, "unknown", "unspecified", "value", "point"):
+            statistic = STATISTIC_LABELS.get(obs.get("statistic_kind"))
+        else:
+            statistic = STATISTIC_LABELS.get(statistic, statistic)
+        item = {"value": obs["value"] if series else value}
+        if research:
+            item["observation_id"] = obs["observation_id"]
+            if obs.get("source_property"):
+                item["source_property"] = obs["source_property"]
+            if (obs.get("reading_review") or {}).get("condition_uncertain"):
+                item["condition_note"] = "条件尚未定位，请核对原句"
+            if subject.get("basis") == "inferred" or obs.get("statement_basis") == "inferred":
+                item["attribution"] = "推断"
+            refs = [*obs.get("citation_evidence", []), *subject.get("evidence", []), *obs.get("research_use_evidence", [])]
+            item["evidence"] = []
+            for ref in refs:
+                if isinstance(ref, dict) and ref.get("quote") and ref not in item["evidence"]:
+                    item["evidence"].append(ref)
+            if (use == _USE_LABELS["measured"] and obs.get("research_subject") and obs.get("source_kind") == "prose"
+                    and not any(re.search(r"实测|测得|测量|观测记录|\bmeasur(?:ed|ement)\b", ref["quote"], re.I)
+                                for ref in item["evidence"])):
+                use = "原文报告值，测量方式待核"
+        for key, detail in (("unit", obs.get("numeric_unit") or obs.get("unit")),
+                            ("conditions", obs.get("conditions")), ("statistic", statistic),
+                            ("direct_entity", direct if is_child else None),
+                            ("direct_scope", subject.get("direct_scope") if is_child
+                             and subject.get("direct_scope") != subject.get("scope") else None),
+                            ("use", use if research or len(uses) > 1 or use != _USE_LABELS["measured"] else None)):
+            if not is_missing(detail) and not (key == "direct_scope" and _cell_reference(detail)):
+                item[key] = detail
+        if item not in items:
+            items.append(item)
+    if len(items) > 1 and not series and not research:
+        return [{"value": value, "contexts": [{k: v for k, v in item.items() if k != "value"} for item in items]}]
+    return items or [{"value": value}]
+
+
+def _cell_reference(value):
+    return isinstance(value, str) and re.fullmatch(r"table-\d+-r\d+-c\d+", value)
+
+
+def dataset_annotation(data: dict, *, document: str | None = None) -> dict:
+    """Show the current main rows in order, with only their recorded field qualifiers."""
+    from .dataset_subject_rows import schema_rows
+
+    by_id = {o["observation_id"]: o for o in data["observations"]}
+    label = data.get("subject_label_field")
+    proofs = data["lineage"].get("rows", [])
+    registered = {o["object_id"] for o in data["lineage"].get("objects", ()) if o.get("object_id")}
+    scopes, unscoped_ids = {}, {}
+    for proof in proofs:
+        subject, scope = proof.get("subject_label"), proof.get("scope")
+        if isinstance(subject, str):
+            if isinstance(scope, str) and scope.strip() and not _cell_reference(scope):
+                scopes.setdefault(subject, set()).add(scope)
+            elif proof.get("subject_id") in registered:
+                unscoped_ids.setdefault(subject, set()).add(proof["subject_id"])
+    rows = data["rows"]
+    if data.get("status_column") and (data.get("subject_organization") or data.get("formal_projection")):
+        rows = schema_rows(data)
+    records = []
+    research = "research_projection" in data
+    for index, row in enumerate(rows):
+        proof = proofs[index] if index < len(proofs) else {}
+        entity = row.get(label) if label else proof.get("subject_label")
+        record = {"entity": entity}
+        scope = proof.get("scope")
+        if (isinstance(entity, str) and entity == proof.get("subject_label")
+                and isinstance(scope, str) and scope in scopes.get(entity, ())):
+            # A bare mention of the same name does not identify a second object.
+            subject_id = proof.get("subject_id")
+            if len(scopes[entity]) > 1 or (subject_id in registered and unscoped_ids.get(entity, set()) - {subject_id}):
+                record["scope"] = scope
+        if (research or not data.get("formal_projection")) and proof.get("status"):
+            record["status"] = proof["status"]
+        if research and proof.get("research_notes"):
+            record["notes"] = proof["research_notes"]
+        fields = {}
+        for field in data["schema"]:
+            value = row.get(field)
+            if field == label or is_missing(value):
+                continue
+            readings = [by_id[oid] for oid in proof.get("cells", {}).get(field, ())
+                        if oid in by_id and by_id[oid].get("field") == field]
+            # Older main tables can combine a range and mean in one cell.
+            # Only expand a series that the existing table actually published.
+            series = len(readings) > 1 and statistic_series(readings) == value
+            if len(readings) > 1 and not series:
+                raw = data["rows"][index][field]
+                readings = [obs for obs in readings if type(obs.get("value")) is type(raw) and obs["value"] == raw]
+            fields[field] = _annotation_items(value, readings, entity, series=series, research=research)
+        records.append({**record, "fields": fields})
+    view = {"document": document or data.get("document_id"), "verification": "未人工核实"}
+    if research and data.get("source_analysis_status"):
+        view["source_analysis_status"] = data["source_analysis_status"]
+    if label:
+        view["subject_field"] = label
+    if data.get("extraction_status") in {"partial", "failed"}:
+        view["extraction_status"] = data["extraction_status"]
+    if (data.get("jev_review") or {}).get("errors"):
+        view["review_status"] = "partial"
+    return {**view, "records": records}
+
+
+def _research_csv(data, view, path):
+    """Keep original column values usable and put their qualifiers beside each row."""
+    from .dataset_subject_rows import schema_rows
+
+    columns = list(data["schema"])
+    extra = []
+    for name in ("读数说明", "出处位置"):
+        while name in columns:
+            name += "_"
+        columns.append(name)
+        extra.append(name)
+    rows = []
+    for row, record in zip(schema_rows(data), view["records"], strict=True):
+        details, locations = [], []
+        if data.get("source_analysis_status") in ("partial", "failed"):
+            details.append("本篇归属查证未全部完成")
+
+        def add_locations(field, evidence):
+            for ref in evidence:
+                if isinstance(ref, dict) and "start" in ref and "end" in ref:
+                    locations.append(f"{field} [{ref['start']},{ref['end']})")
+
+        for field, items in record["fields"].items():
+            for item in items:
+                qualifiers = [str(item[k]) for k in ("statistic", "conditions", "condition_note", "use") if item.get(k)]
+                unit = item.get("unit")
+                if unit and not str(item["value"]).rstrip().endswith(str(unit)):
+                    qualifiers.insert(0, str(unit))
+                if item.get("direct_entity"):
+                    qualifiers.append("直接对象 " + item["direct_entity"])
+                if item.get("attribution"):
+                    qualifiers.append(item["attribution"])
+                if qualifiers:
+                    details.append(f"{field} {item['value']} " + "，".join(qualifiers))
+                add_locations(field, item.get("evidence", []))
+        for note in record.get("notes", []):
+            field = note["field"]
+            value = " ".join(str(note[k]) for k in ("value", "unit") if note.get(k) is not None)
+            details.append(f"{field} {value}，{note['text']}")
+            add_locations(field, note.get("evidence", []))
+        rows.append({**row, extra[0]: "｜".join(dict.fromkeys(details)),
+                     extra[1]: "｜".join(dict.fromkeys(locations))})
+    _csv_file(path, columns, rows)
+
+
+def save_dataset(data: dict, directory: str | Path, *, document: str | None = None) -> Path:
+    """Publish the readable rows, CSV views and JSON provenance together to a fresh directory."""
     target = Path(directory).absolute()
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"Dataset destination already exists: {target}. Choose a new directory.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    stage = target.parent / (".niceextract-dataset-" + uuid4().hex)
+    # Keep the staging path short inside a named paper's nested pass directory.
+    # mkdir below reserves it exclusively before any file is written.
+    stage = target.parent / (".ds-" + uuid4().hex[:12])
     # Inherit the destination directory's ACL, including under managed Windows profiles.
     stage.mkdir()
     try:
         _json_file(stage / "dataset.json", data)
         _json_file(stage / "lineage.json", data["lineage"])
         partial = data.get("extraction_status") in {"partial", "failed"}
+        view = dataset_annotation(data, document=document)
+        name = "annotation.partial.json" if partial or "review_status" in view else "annotation.json"
+        _json_file(stage / name, view)
         main = "main.partial" if partial else "main"
         status_column = data.get("status_column")
         if status_column:
@@ -251,9 +478,17 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
                 columns.append(field)
                 columns.extend(data.get("annotation_columns", {}).get(field, {}).values())
             columns.extend([*data.get("context_columns", {}).values(), status_column])
-            _csv_file(stage / f"{main}.csv", columns, _main_rows(data, status_column))
+            if data.get("subject_organization") or data.get("formal_projection"):
+                from .dataset_subject_rows import schema_rows
+                if "research_projection" in data:
+                    _research_csv(data, view, stage / (main + ".csv"))
+                else:
+                    _csv_file(stage / (main + ".csv"), data["schema"], schema_rows(data))
+                _csv_file(stage / (main + ".annotated.csv"), columns, _main_rows(data, status_column))
+            else:
+                _csv_file(stage / (main + ".csv"), columns, _main_rows(data, status_column))
         else:
-            _csv_file(stage / f"{main}.csv", data["schema"], data["rows"])
+            _csv_file(stage / (main + ".csv"), data["schema"], data["rows"])
         # Keep the first columns immediately usable, including when the export is empty.
         columns = ["observation_id", "entity", "direct_subject", "direct_subject_status", "target_subject",
                    "field", "value", "unit", "conditions", "statistic", "purpose", "delivery", "source_record"]
@@ -262,6 +497,10 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
             detail = dict(observation)
             detail["direct_subject"] = (observation.get("direct") or {}).get("label") or observation.get("entity")
             detail["target_subject"] = (observation.get("target") or {}).get("label")
+            published = observation.get("research_subject") or observation.get("formal_subject")
+            if observation.get("row_ids") and published:
+                detail["target_subject"] = published["label"]
+                detail["direct_subject"] = published["direct_label"]
             details.append(detail)
             for key in detail:
                 if key not in columns:
@@ -269,7 +508,8 @@ def save_dataset(data: dict, directory: str | Path) -> Path:
         _csv_file(stage / "observations.csv", columns, details)
         stage.rename(target)
     except BaseException:
-        for name in ("dataset.json", "lineage.json", "main.csv", "main.partial.csv", "observations.csv"):
+        for name in ("dataset.json", "lineage.json", "annotation.json", "annotation.partial.json", "main.csv", "main.annotated.csv",
+                     "main.partial.csv", "main.partial.annotated.csv", "observations.csv"):
             (stage / name).unlink(missing_ok=True)
         stage.rmdir()
         raise

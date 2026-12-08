@@ -262,6 +262,16 @@ def _consistent_components(members):
     return sequence == sorted(sequence)
 
 
+STATISTIC_LABELS = {"range": "范围", "min": "最小", "max": "最大", "avg": "平均"}
+
+
+def statistic_series(members):
+    """Return the combined main-cell spelling only for a reported statistical series."""
+    if any(o.get("statistic_kind") not in STATISTIC_LABELS for o in members):
+        return None
+    return "；".join(f'{o["value"]}（{STATISTIC_LABELS[o["statistic_kind"]]}）' for o in members)
+
+
 def group_statistic_rows(rows, proofs, observations, identities, source):
     """Merge only entire mutually compatible rows and attach provenance for each statistic."""
     by_id = {o["observation_id"]: o for o in observations}
@@ -290,9 +300,7 @@ def group_statistic_rows(rows, proofs, observations, identities, source):
             first, *others = indices
             proof = proofs[first]
             for field, members in merged.items():
-                rows[first][field] = "；".join(str(o["value"]) + "（" + {
-                    "range": "范围", "min": "最小", "max": "最大", "avg": "平均"
-                }[o["statistic_kind"]] + "）" for o in members)
+                rows[first][field] = statistic_series(members)
             for j in others:
                 other = proofs[j]
                 for field, ids in other["cells"].items():

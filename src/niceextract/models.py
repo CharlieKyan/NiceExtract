@@ -16,6 +16,9 @@ OutputProtocol = Literal["flat-v1", "native-v1"]
 NameHandling = Literal["as_reported", "compare_names", "related", "uncertain"]
 StatementBasis = Literal["reported", "inferred", "unknown"]
 ValueRole = Literal["label", "description", "quantity", "unknown"]
+PropertyScope = Literal["object", "occasion", "unknown"]
+ModelPropertyScope = Annotated[PropertyScope, BeforeValidator(
+    lambda value: value if value in get_args(PropertyScope) else "unknown")]
 
 
 def _read_value_role(value):
@@ -24,7 +27,7 @@ def _read_value_role(value):
 
 # This optional interpretation is independent of the original value and its evidence.
 ModelValueRole = Annotated[ValueRole, BeforeValidator(_read_value_role)]
-ReportedUse = Literal["measured", "model_input", "process_setting", "derived_setting",
+ReportedUse = Literal["measured", "model_input", "model_output", "process_setting", "derived_setting",
                       "boundary_condition", "classification_threshold", "sensitivity_input_range", "unspecified"]
 
 
@@ -207,6 +210,14 @@ class FieldTypePlan(ContractModel):
     kind: Literal["text", "numeric", "mixed", "unknown"]
     shapes: list[Literal["scalar", "range", "bound"]] = Field(default_factory=list)
     source: Literal["user", "model"] = "user"
+    role: Literal["subject", "attribute", "context"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_field(self, handler):
+        result = handler(self)
+        if self.role is None:
+            result.pop("role", None)
+        return result
 
     @model_validator(mode="after")
     def check_shapes(self):
@@ -239,7 +250,15 @@ class TaskInputMaterials(SimpleTaskInput):
     """Versioned inputs bound to a deterministically compiled task."""
 
     input_version: Literal["0.1"] = "0.1"
-    compiler_revision: Literal["simple-observation-v1"] = "simple-observation-v1"
+    compiler_revision: Literal["simple-observation-v1", "formal-rows-v1"] = "simple-observation-v1"
+    row_definition: str | None = Field(default=None, min_length=1, max_length=1000)
+
+    @model_serializer(mode="wrap")
+    def _serialize_materials(self, handler):
+        result = self._serialize_inputs(handler)
+        if self.row_definition is None:
+            result.pop("row_definition", None)
+        return result
 
 
 class TaskSpec(ContractModel):
@@ -252,6 +271,7 @@ class TaskSpec(ContractModel):
     row_subject: str | None = Field(default=None, min_length=1, max_length=1000)
     row_relation_protocol: Literal["evidence-v1", "explanation-v1"] | None = None
     statement_protocol: Literal["source-v1", "source-v2"] | None = None
+    subject_layout: Literal["concrete-v1"] | None = None
 
     def typed_value(self, record_type: str, field: str) -> bool:
         return field == "value" and record_type in self.field_types
@@ -264,6 +284,8 @@ class TaskSpec(ContractModel):
             raise ValueError("Row relation evidence requires a field_list task with a row subject.")
         if self.statement_protocol and self.input_materials is None:
             raise ValueError("Source statements require a field_list task.")
+        if self.subject_layout and self.statement_protocol != "source-v2":
+            raise ValueError("Concrete subject rows require source-v2 observations.")
         if self.field_types and (not self.input_materials or self.field_types.keys() - self.record_types.keys()):
             raise ValueError("Field types must refer to declared field_list fields.")
         if self.row_relation_protocol == "explanation-v1" and self.statement_protocol != "source-v2":
@@ -286,6 +308,8 @@ class TaskSpec(ContractModel):
             result.pop("row_relation_protocol", None)
         if self.statement_protocol is None:
             result.pop("statement_protocol", None)
+        if self.subject_layout is None:
+            result.pop("subject_layout", None)
         return result
 
 
@@ -383,7 +407,7 @@ class ExtractionRequest(ContractModel):
     chunk_id: str
     output_schema: dict[str, Any] | None = None
     output_protocol: OutputProtocol = "flat-v1"
-    format_attempt: int = Field(default=1, ge=1, le=2)
+    format_attempt: int = Field(default=1, ge=1, le=3)
     generation: GenerationOptions = Field(default_factory=GenerationOptions)
     artifact_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+$", exclude=True)
 
@@ -497,6 +521,7 @@ class Candidate(ContractModel):
     reported_use: ReportedUse | None = None
     source_property: str | None = Field(default=None, min_length=1)
     value_role: ValueRole | None = None
+    property_scope: PropertyScope | None = None
 
     @model_serializer(mode="wrap")
     def _serialize_candidate(self, handler):
@@ -507,7 +532,7 @@ class Candidate(ContractModel):
             result.pop("row_relations", None)
         if not self.row_relation_issues:
             result.pop("row_relation_issues", None)
-        for key in ("statement_basis", "reported_use", "source_property", "value_role"):
+        for key in ("statement_basis", "reported_use", "source_property", "value_role", "property_scope"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -609,9 +634,9 @@ class TableExtractionResult(ContractModel):
     semantic_verification: Literal["not_run"] = "not_run"
 
 
-def only_table_fallback_failures(format_status, chunk_failures) -> bool:
+def only_table_fallback_failures(format_status, chunk_failures, prose_gaps) -> bool:
     """A partial extraction whose ordinary chunks completed can still be verified."""
-    return (format_status == "partial_execution" and bool(chunk_failures)
+    return (format_status == "partial_execution" and not prose_gaps and bool(chunk_failures)
             and all(failure.get("kind") == "table_fallback" for failure in chunk_failures))
 
 
@@ -630,6 +655,7 @@ class ExtractionResult(ContractModel):
     table_fallbacks: list[dict[str, Any]] = Field(default_factory=list)
     format_status: Literal["complete", "partial_format_error", "format_error",
                            "partial_execution", "failed_execution"] = "complete"
+    prose_gaps: list[dict[str, Any]] = Field(default_factory=list)
     chunk_failures: list[dict[str, Any]] = Field(default_factory=list)
     # Independent, versioned analysis product. The original extraction archive
     # remains byte-contract compatible; saved analysis lives in analysis.json.
@@ -645,9 +671,11 @@ class ExtractionResult(ContractModel):
             result.pop("table_results", None)
         if not self.table_fallbacks:
             result.pop("table_fallbacks", None)
+        if not self.prose_gaps:
+            result.pop("prose_gaps", None)
         if not self.chunk_failures:
             result.pop("chunk_failures", None)
-        if self.schema_version != "0.6" and not self.chunk_failures:
+        if self.schema_version != "0.6" and not self.prose_gaps and not self.chunk_failures:
             result.pop("format_status", None)
         return result
 
@@ -698,6 +726,16 @@ class ExtractionResult(ContractModel):
                 span = SourceSpan.model_validate(item)
                 if not 0 <= span.start < span.end <= self.source.character_count:
                     raise ValueError("A failed chunk is outside the source.")
-        if self.schema_version != "0.6" and self.format_status != "complete" and not self.chunk_failures:
-            raise ValueError("Partial format status requires table results or failed chunks.")
+        if self.prose_gaps:
+            if self.format_status == "complete":
+                raise ValueError("A result with uncovered prose cannot be complete.")
+            for gap in self.prose_gaps:
+                if not isinstance(gap.get("chunk_id"), str) or not gap.get("body_segments"):
+                    raise ValueError("A prose gap requires its chunk ID and owned source spans.")
+                for item in gap["body_segments"]:
+                    span = SourceSpan.model_validate(item)
+                    if not 0 <= span.start < span.end <= self.source.character_count:
+                        raise ValueError("A prose gap is outside the source.")
+        elif self.schema_version != "0.6" and self.format_status != "complete" and not self.chunk_failures:
+            raise ValueError("Partial format status requires table results or uncovered prose.")
         return self

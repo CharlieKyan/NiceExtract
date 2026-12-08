@@ -19,8 +19,10 @@ from .providers import available_models, resolve_model_config
 from .automatic import ModelConnection
 from .dataset import assemble_dataset, query_dataset
 from .dataset_io import assemble_from_files, export_observations, save_dataset
+from .dataset_organization import organize_dataset
+from .row_task import describe_rows
 
-__version__ = "0.1.0a4"
+__version__ = "0.1.0a5"
 
 __all__ = [
     "__version__", "extract", "load_task", "ExtractionJobResult", "TaskSpec", "RecordSpec", "FieldSpec",
@@ -37,5 +39,6 @@ __all__ = [
     "OutputProtocol", "RangeBinding",
     "ModelConnection",
     "TableExtractionResult",
-    "assemble_dataset", "query_dataset", "assemble_from_files", "save_dataset", "export_observations",
+    "assemble_dataset", "query_dataset", "assemble_from_files", "save_dataset", "export_observations", "organize_dataset",
+    "describe_rows",
 ]

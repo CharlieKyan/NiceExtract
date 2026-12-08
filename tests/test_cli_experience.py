@@ -492,3 +492,44 @@ def test_resume_command_escapes_shell_arguments_and_uses_new_outputs(tmp_path):
         assert parsed[parsed.index("--input") + 1] == str(args.input.resolve())
     args.input = Path("unsafe\nname.md")
     assert "unavailable" in cli._resume_command(args, tmp_path / "checkpoint.json")
+
+
+def test_cli_partial_prose_marks_reports_and_csv_then_recovers_once(tmp_path, monkeypatch, capsys):
+    args = arguments(tmp_path)
+    (tmp_path / "task.json").write_text(json.dumps({
+        "prompt_description": "Read lamp power.", "field_list": {"power": "Power"},
+        "field_types": {"power": {"kind": "numeric"}},
+    }), encoding="utf-8")
+    options = tmp_path / "dataset.json"
+    options.write_text("{}", encoding="utf-8")
+    args += ["--observation-protocol", "source-v2", "--format-retries", "1",
+             "--dataset-config", str(options)]
+    calls = []
+    def generate(request):
+        calls.append(request.url.path)
+        return response(INVALID if len(calls) < 3 else '{"records":[]}')
+    intercept(monkeypatch, generate)
+
+    partial, repaired = tmp_path / "partial", tmp_path / "repaired"
+    assert cli.main(args + ["--max-model-calls", "2", "--output-dir", str(partial)]) == 4
+    assert "budget exhausted (2/2)" in capsys.readouterr().err
+    payload = json.loads((partial / "result.json").read_bytes())
+    gap, = payload["prose_gaps"]
+    assert gap["body_segments"] == [{"start": 0, "end": len("Lamp A uses 8 W.")}]
+    assert gap["retry_status"] == "available"
+    assert payload["format_status"] == "format_error"
+    coverage = json.loads((partial / "diagnostics/coverage.json").read_bytes())
+    assert coverage["processed_body_characters"] == 0
+    assert coverage["covered_characters"] == len("Lamp A uses 8 W.")
+    assert "部分完成" in (partial / "report.md").read_text(encoding="utf-8")
+    assert (partial / "dataset/main.partial.csv").is_file()
+    assert not (partial / "dataset/main.csv").exists()
+    dataset = json.loads((partial / "dataset/dataset.json").read_bytes())
+    assert any(item.get("kind") == "unextracted_prose" for item in dataset["coverage_gaps"])
+    assert json.loads((partial / "diagnostics/manifest.json").read_bytes())["prose_gaps"] == [gap]
+    assert len(calls) == 2
+
+    assert cli.main(args + ["--max-model-calls", "3", "--resume", str(partial), "--output-dir", str(repaired)]) == 0
+    assert len(calls) == 3
+    assert (repaired / "dataset/main.csv").is_file()
+    assert "prose_gaps" not in json.loads((repaired / "result.json").read_bytes())

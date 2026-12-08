@@ -1,5 +1,100 @@
 # 从冻结观测生成科研数据表
 
+## 用一条命令补读
+
+如果平常已经能运行 `niceextract extract --input paper.md --task task.json`，在末尾加 `--passes 2` 即可。第一轮照常抽取，第二轮让同一模型对照用户列和已有结果回看原文。默认补读可分句的正文，寻找漏掉的数值、条件或定性结果，表格沿用首轮的单元格抽取。补读沿用初次抽取所选主模型，单次请求最多发送一次。需要旧版的定性比较和变化补读时，可选择 `--pass-mode statements`。本地 Intern-Decision-4B 复核仍由 `review-dataset` 命令启动。
+
+默认的 `--passes 1` 只做首轮。设置更多轮表示上限。已读完可处理的材料且没有新增时会提前结束。每次补读默认最多调用 `ceil(正文字符数 / 3000)` 次，最少给一次额度。用 `--pass-calls 2` 可限制每个追加轮次最多调用两次。设为 0 会跳过该篇的付费补读，仍可生成科研主表。每次全新运行都会重新抽取；使用 `--resume` 续跑时，补读会复用已保存的调用记录。
+
+多篇共用任务时，在项目目录保存一个 JSON 文件。例如下面两篇分别允许最多一次和零次补读。相对路径从项目文件的位置算起，已有终端模型设置继续生效。
+
+```json
+{
+  "task": "task.json",
+  "options": {"model_id": "deepseek:deepseek-flash"},
+  "documents": [
+    {"id": "paper-a", "input": "papers/a.md", "pass_calls": 1},
+    {"id": "paper-b", "input": "papers/b.md", "pass_calls": 0}
+  ]
+}
+```
+
+```console
+niceextract extract --project project.json --passes 2
+```
+
+在末尾加 `--check` 可以先看每篇的抽取、归属核验和额外补读上限，无需发送模型请求。项目也接受 `env_file`、`output_root`、`table_subject_file`、`dataset_config` 和 `final_dataset_config`。若第一轮使用正式表、最后交付科研主表，可分别指定两份组表配置。每篇的 `max_model_calls`、`max_analysis_calls` 和 `pass_calls` 可单独设置。
+
+项目运行后打开终端列出的批次目录。每篇的 `run/passes/final/dataset/main.csv` 是最终科研主表，同目录的 `annotation.json` 可查看带出处的读数。`run/result.json` 是首轮结果，`run/passes/passes.json` 记录实际轮次、调用数、是否还有未读材料及结束原因。达到预算上限时，主表会保留已经找到且有出处的记录。批次目录的 `project-run.json` 记录每篇的退出状态。
+
+## 按列清单生成正式主表
+
+从 0.1.0a4 升级时，如果脚本从主 CSV 读取逐字段复核说明或 JEV 归属理由，请改读同目录的 `main.annotated.csv`。新版 `main.csv` 是便于阅读和分析的简表。
+
+列清单任务默认使用 `row_policy="research"`。打开 `dataset/main.csv`，原来的字段仍按顺序排列。最后两列「读数说明」和「出处位置」分别给出单位、条件、必要的归属说明和原文字符位置。若与用户列同名，导出列会追加下划线。`dataset/annotation.json` 按行给出各字段的值、引文和位置。字符位置从零开始，区间包含起点，到终点之前结束。
+
+例如，一台设备使用探头 A 测得 60 °C，主表可在设备行的温度列保留 60，同时列出探头 A、°C 和测试条件。若因上下文才把探头归给设备，可阅读「推断」旁的原文。字段限定比原词更细时，读数可以带口径说明；来源明确属于其他用途时，关联值可出现在该行备注。正文或表格缺少可定位的读数时，仍可到明细查找候选。
+
+重建历史结果时会读取当时保存的行配置。需要严格筛选或维持旧版 CSV 列数时显式选择 `row_policy="formal"`。对同一批已存回答使用另一套规则，可运行 `assemble-dataset`，通过 `--dataset-config` 指定 `{"row_policy":"research","subject_label_field":"设备名称"}` 并选择新的输出目录。
+
+如果列清单只有属性，也没有规定行对象，科研表会附一列「原文对象」，按读数所在的实验和条件分行。可用 `query_dataset(data, attribution_basis="inferred")` 查看推断归属，用 `display_citation_status="located"` 筛选已定位的展示证据。原观测的陈述性质和引文状态仍可独立查询。
+
+需要补查正文中的比较或变化描述时，运行 `supplement-dataset --statements-out readings.json`。该命令仍需提供原文、原运行目录、模型和专用账本，通过 `--max-calls` 限制此文档账本的累计次数。程序按通用的比较和变化用词选句，模型对照用户列清单，返回原句中可定位的对象和描述。使用 `assemble-dataset --reading-review readings.json` 可在新目录对比补读前后的主表。
+
+下面是一份完整的合成任务。把它存为 `task.json` 即可用于一篇或一批文档。
+
+```json
+{
+  "columns": {
+    "设备名称": "报告中的设备名",
+    "温度": "设备所配探头的实测温度",
+    "材质": "作者报告的设备材质"
+  },
+  "row_definition": "按设备记录，不同探头或测试分行。"
+}
+```
+
+只提供列名时也可写成 `{"columns":["设备名称","温度","材质"]}`。框架先判断哪一列可表示主体。若设备和探头都有名称列，且行定义没有指明按谁记录，预检会列出候选。通过 `dataset_options={"subject_label_field":"设备名称"}` 或字段类型中的 `role="subject"` 指定即可。用 `context_fields` 声明只用于区分测试的列。任务要求抽取的测试条件本身可以是属性。主体列及辅助列独自出现时无法成行。
+
+```python
+from niceextract import describe_rows, extract
+
+task = {"columns": ["设备名称", "温度", "压力"]}
+print(describe_rows(task)["subject_label_field"])  # 设备名称
+# backend 是已配置的抽取后端。output_dir 使用一个新目录。
+result = extract(input_path="papers/", task=task, backend=backend, output_dir="runs")
+```
+
+普通 `extract` 自动组表。批次中的每篇文档复用该任务的行定义。单篇输出的 `diagnostics/row-contract.json` 保存实际选择。冻结后运行 `niceextract assemble-dataset --input source.md --run-dir run --output-dir rebuilt`，会按这份记录重建。对旧归档显式启用时，在 `--dataset-config` 选定的 JSON 文件里填入 `{"row_policy":"formal","subject_label_field":"设备名称","row_subject":"按设备记录"}`，其中列名必须与原任务一致。历史 `prompt_description` 加 `field_list` 任务沿用原布局，已有归档保留原件。
+
+| 要查什么 | 去哪里看 |
+| --- | --- |
+| 想直接读每个主体有什么数据 | 打开 `run/dataset/annotation.json`。每条记录对应主表一行，先看 `entity` 知道是谁，再看 `fields` 里的非空属性。两个同名样品在不同条件下测得的结果仍分行。部分抽取写入 `annotation.partial.json`。运行根目录的 `run/annotation.json` 展示首轮抽取候选。 |
+| 可以直接分析的行 | `main.csv` 按原列序输出。一个主体有一项文字、数值、范围或限值就可成行。抽取部分完成时文件名带 `.partial`。 |
+| 为什么两个相同的设备名分行 | `lineage.json` 的 `rows` 按 CSV 的行序保存测量对象、条件和单元格观测编号。同一行需要共同测量的依据。原文报告两次测试时可保留两行。 |
+| 一个格子为什么属于这台设备 | `rows[].cell_routes` 列出原文位置、引用的观测编号和采用的 JEV 作业编号。`main.annotated.csv` 在对应字段旁显示归属方式。 |
+| 未进主表的温度、名称或总体均值 | 在 `observations.csv` 按 `formal_status` 和 `formal_reason` 筛选。`pending` 保留待查依据，`group_only` 保留总体范围，`identity` 为身份记录，`duplicate` 可回查首次记录。`lineage.json` 的 `objects` 保存篇内登记的对象。即使只做首轮抽取，`dataset.json` 的 `formal_projection.subject_mentions` 也列出主体列中能够定位的原名及其出处。 |
+| 某项属性在三行重复出现了几次 | 查三个格子的观测编号。若都引用同一个编号，原始事实只计一次。 |
+
+### 用本地决策模型复核正式主表
+
+```sh
+niceextract review-dataset --input source.md --dataset run/dataset --checkpoint /path/to/Intern-Decision-4B --output-dir reviewed
+```
+
+程序逐条判断疑点。探头的读数属于谁、探头装在哪台设备、这个值能否回答“设备平均温度”，是三个独立判断。实际测量对象未定时，先查直接对象，选中后才问相应设备。另两类问题判断不同观测能否同行、某项属性能否跨行显示。程序给模型看原值、目标字段和必要原文，表格观测还带表头与值格位置。模型可选择其他对象或证据不足。证据缺失、竞争项过多或材料超出输入限制时，记录原因供复核。
+
+dev67 对有原文位置的读数先检查直接陈述或原表格。输入中的排版转义可按同一原文位置匹配，单位 `wt %` 与 `wt%` 使用同一比较方式。若另一处明确报告了不同工况，框架可在能完整核对主体、属性、值、单位与新工况的简单陈述中保留独立观测。详情保留原候选。
+
+运行上述复核命令时，直接对象和行主体的有据选项由本地模型裁定。它可以纠正首次归属；选择证据不足时，观测进入待核。字段、单位、任务范围和原文位置仍需通过各自的检查。每格在 `cell_routes` 留下采用的作业编号，按编号查 `reviewed/dataset.json` 的 `jev_review.items` 可读到当时的题目、选项、出处、答案和概率。主体判断可能出错，尤其要检查同句比较多个样品和相近读数的情况。其他题型可通过可重复的 `--jev-trial-axis` 参数查看实验选择，记录在 `jev_review.trial_decisions`。dev66 的五种题型均只作建议。
+
+从源码包运行 `python scripts/formal_question_smoke.py --output synthetic.json` 可查看版本化题目和合成预期。在模型环境中加 `--checkpoint /path/to/Intern-Decision-4B`，会用实际权重各跑一次原顺序和反顺序，并在输出中保留逐项答案。退出码表示脚本执行状态，逐题的正误在 `matches` 字段中。
+
+### 设计依据
+
+原文位置与样品级字段出处分别借鉴了 LangExtract 和 PolyFT。表内方向、跨表编号与针对疑点的复查参考了 MatSKRAFT 和 MaTableGPT。验收按“主体、字段、值和必要范围”配对，每项参考事实最多匹配一次。[LangExtract](https://github.com/google/langextract) · [PolyFT](https://github.com/PolyFT/Polymer-Literature-Data-Extraction) · [MatSKRAFT](https://github.com/M3RG-IITD/MatSKRAFT) · [MaTableGPT](https://github.com/KIST-CSRC/MaTableGPT) · [Scientific Table Generation](https://github.com/bolucunecva/table_generation) · [TableTrace](https://github.com/tanaymihani/tabletrace)
+
+
 ## 字段类型怎样跨论文复用
 
 任务文件可以继续只写字段说明，也可以通过 `field_types` 明确部分或全部字段的含义。例如下面的任务允许材料牌号为 `316`，浓度可用单值、范围或单侧界限表述，“性能评价”交给模型解释。

@@ -1,5 +1,7 @@
 """Check a model reading against the original document, separately from its interpretation."""
 
+from bisect import bisect_right
+from functools import lru_cache
 import re
 import unicodedata
 
@@ -12,7 +14,7 @@ from .verification_sources import outside_fallback_tables
 
 
 _RANGE_TAIL = re.compile(r"\s*(?:\\?[~～]|–|—|-)\s*[+-]?\d+(?:\.\d+)?\s*")
-_EXTRA_UNIT = (r"(?![A-Za-zµμ0-9_/·^°%‰]|\s*[/·^]|\s+(?i:per)\s+\w"
+_EXTRA_UNIT = (r"(?![A-Za-zµμ0-9_/·^°%‰]|\s*[/·^%‰]|\s+(?i:per)\s+\w"
                r"|\s+[A-Za-zµμ]+(?:\^[-+]?|[-+])\d)")
 _UNIT_TOKEN = r"[%‰°µμA-Za-z]+(?:\^[-+]?\d+|\d+)?(?:[/·][µμA-Za-z]+(?:\^[-+]?\d+|\d+)?)*"
 _READING = re.compile(rf"\(?{_NUMBER}\s*(?P<left>{_UNIT_TOKEN})?"
@@ -28,8 +30,11 @@ def _span(source, start, end):
 def _unit_text(text):
     text = re.sub(r"[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+", lambda m: "^" + m[0].translate(_SUPERSCRIPTS), text)
     text = re.sub(r"\\(?:mathrm|text)\s*\{([^{}]+)\}", r"\1", text)
-    return (unicodedata.normalize("NFKC", text).replace(r"\times", "×").replace(r"\mu", "μ")
+    text = (unicodedata.normalize("NFKC", text).replace(r"\times", "×").replace(r"\mu", "μ")
             .replace(r"\%", "%").replace("µ", "μ").replace("−", "-"))
+    # Ignore typesetting spaces inside a qualified percentage. Keep its basis,
+    # any denominator, and ordinary header text such as "Recovery %" intact.
+    return re.sub(r"(?<![A-Za-z])((?:wt|vol|mol|at)\.?) +%", r"\1%", text, flags=re.I)
 
 
 def _unit_follows(source, reading, unit, end):
@@ -48,7 +53,7 @@ def _unit_follows(source, reading, unit, end):
             remaining = _unit_text(source[reading["end"]:end])
             return (not units and normalized in (actual, (quantity["scale"] or "") + actual)
                     and bool(re.match(_EXTRA_UNIT, remaining)))
-    tail = _unit_text(source[reading["end"]:end]).lstrip()
+    tail = _unit_text(source[reading["end"]:end]).lstrip(" \t")
     tail = _RANGE_TAIL.sub("", tail, count=1) if _RANGE_TAIL.match(tail) else tail
     return bool(re.match(re.escape(normalized) + _EXTRA_UNIT, tail))
 
@@ -79,8 +84,13 @@ def _table_unit(source, table, unit, obs):
         # property/unit separator. A denominator inside a compound unit is not a unit label.
         pattern = re.escape(normalized)
         prefix, _, suffix = text.partition("/")
-        named_axis = (re.search(r"[^A-Za-zµμ0-9/^·-]", prefix)
-                      or prefix.casefold() in {str(obs.get(key) or "").casefold() for key in ("field", "property_name")})
+        title = prefix.strip()
+        field_names = {str(obs.get(k) or "").strip().casefold() for k in ("field", "property_name", "source_property")}
+        named_axis = (title.casefold() in field_names or re.fullmatch(r"[\u3400-\u9fff]+", title)
+                      or prefix.endswith(" ") and re.fullmatch(r"[A-Z][a-z]{2,}", title))
+        # A numerator embedded after a heading still belongs to the compound unit.
+        if re.search(r"[%‰]", title):
+            named_axis = False
         if (text == normalized or re.fullmatch(r"[^/()[\]]+[(\[]\s*" + pattern + r"\s*[)\]]", text)
                 or named_axis and suffix.strip() == normalized
                 or re.fullmatch(r"[^/()[\]]+\s+" + pattern, text)):
@@ -93,6 +103,24 @@ def _report(status, reason, evidence=(), candidates=()):
             "citation_candidates": list(candidates)}
 
 
+def point_condition(text):
+    """An explicit scalar condition and its unit, without interpreting free prose."""
+    if isinstance(text, str):
+        return re.fullmatch(rf"\s*(?:at\s+|在\s*)?({_NUMBER})\s*([A-Za-z°℃℉%‰µμΩ]+)\s*", text, re.I)
+    return None
+
+
+def point_scope_status(text, condition, measured_unit):
+    """Compare literal occasion readings; a unit shared with the result cannot identify a condition."""
+    if not condition or condition[2] == measured_unit:
+        return None
+    pattern = rf"(?<![A-Za-z0-9_.])({_NUMBER})\s*{re.escape(condition[2])}(?![A-Za-z0-9°%‰µμΩ/^])"
+    points = set(re.findall(pattern, text))
+    if not points or condition[1] in points and len(points) > 1:
+        return None
+    return points == {condition[1]}
+
+
 def _sentence_spans(source, table_fallbacks=()):
     covered, blocked = _protected_positions(source)
     boundaries = set(_sentence_ends(source, 0, len(source), covered, blocked))
@@ -103,6 +131,51 @@ def _sentence_spans(source, table_fallbacks=()):
             if source[start:stop].strip():
                 yield _span(source, start, stop)
         left = end
+
+
+@lru_cache(maxsize=2)
+def _sentence_index(source):
+    ranges = [(s["start"], s["end"]) for s in _sentence_spans(source)]
+    return [start for start, _ in ranges], ranges
+
+
+def reading_sentence(source, hit):
+    starts, ranges = _sentence_index(source)
+    pos = bisect_right(starts, hit["start"]) - 1
+    if pos >= 0 and hit["end"] <= ranges[pos][1]:
+        return _span(source, *ranges[pos])
+    return None
+
+
+def reading_clause(source, start, end, hit):
+    """Bound one occurrence without splitting a decimal, identifier or the value itself."""
+    prefix = source[start:hit["start"]]
+    suffix = source[hit["end"]:end]
+    left = re.split(r"[，；;]|,(?!\d)", prefix)[-1]
+    right = re.split(r"[，；;]|,(?!\d)", suffix, maxsplit=1)[0]
+    return _span(source, hit["start"] - len(left), hit["end"] + len(right))
+
+
+def occurrence_scope(source, hit, condition, unit):
+    """A point in another sentence or parallel clause cannot qualify this reading."""
+    if not condition or condition[2] == unit:
+        return None
+    sentence = reading_sentence(source, hit)
+    if not sentence:
+        return None
+    clause = reading_clause(source, sentence["start"], sentence["end"], hit)
+    local = point_scope_status(clause["quote"], condition, unit)
+    if local is not None:
+        return local
+    status = point_scope_status(sentence["quote"], condition, unit)
+    if status is None and unit:
+        # Several measured values and several conditions in one unsplit clause
+        # need interpretation. A single result can be explicitly shared.
+        conditions = re.findall(rf"({_NUMBER})\s*{re.escape(condition[2])}(?!\w)", sentence["quote"])
+        readings = re.findall(rf"({_NUMBER})\s*{re.escape(unit)}(?!\w)", sentence["quote"])
+        if len(set(conditions)) > 1 and len(readings) > 1:
+            return False
+    return status
 
 
 def _citation_order(source, cited):
@@ -263,12 +336,17 @@ def check_reading(source, obs, *, owners=(), allow_search=True, table_citations=
     numeric = bool(re.search(r"\d", str(value)))
     hits = {}
     header = _table_unit(source, table, unit, obs)
+    condition = point_condition(obs.get("conditions")) if numeric and not is_table else None
     for span in cited:
+        if point_scope_status(span["quote"], condition, unit) is False:
+            continue
         if not numeric and not is_table:
             # Paraphrased qualitative text is judged by the model; record its actual citation.
             hits[span["start"], span["end"]] = [span]
             continue
         for reading in value_occurrences(source, value, span["start"], span["end"], unit=unit):
+            if occurrence_scope(source, reading, condition, unit) is False:
+                continue
             # A short value citation may stop before the adjacent unit; include the unit in its proof.
             following = source[reading["end"]:reading["end"] + 70]
             boundary = re.split(r"[\r\n。；;，,|<]", following, maxsplit=1)[0]
@@ -318,9 +396,12 @@ def check_reading(source, obs, *, owners=(), allow_search=True, table_citations=
                 scoped = _candidate_owner(obs["entity"], owners, sentence, reading)
                 candidates.append({**sentence, "value_span": reading})
                 if scoped != "other":
-                    plausible.append((sentence, scoped))
+                    plausible.append((sentence, scoped, reading))
     if len(plausible) == 1 and plausible[0][1] == "matched":
-        return _report("located", "引文已找回", [plausible[0][0]])
+        sentence, _, reading = plausible[0]
+        if condition and occurrence_scope(source, reading, condition, unit) is not True:
+            return _report("unverified", "另处读数不能证实本次工况", candidates=candidates)
+        return _report("located", "引文已找回", [sentence])
     if cited:
         candidates.sort(key=rank)
     return _report("unverified", "有多个可能位置或对象仍待辨认" if candidates else "所引原文未能核实值和单位",

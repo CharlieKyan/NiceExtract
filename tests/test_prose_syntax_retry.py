@@ -55,11 +55,90 @@ def test_short_double_failure_bisects_at_a_sentence_and_restores_the_identical_t
 @pytest.mark.parametrize("source,depth", [("A core measured 0.3 mg and 1.24 mg.", 3), (TEXT, 0)])
 def test_short_syntax_split_respects_sentence_boundaries_and_maximum_depth(tmp_path, source, depth):
     failed = Fixture('{"records":[')
-    with pytest.raises(InvalidResponseError):
-        extract(source, TASK, observation_protocol="source-v2", backend=failed, backend_identity="test",
-                execution=ExecutionOptions(min_chunk_chars=500, max_split_depth=depth, max_model_calls=4),
-                format_retries=1, output_dir=tmp_path, progress="quiet")
+    result = extract(source, TASK, observation_protocol="source-v2", backend=failed, backend_identity="test",
+                     execution=ExecutionOptions(min_chunk_chars=500, max_split_depth=depth, max_model_calls=4),
+                     format_retries=1, output_dir=tmp_path, progress="quiet")
+    assert result.format_status == "format_error"
+    gap, = result.prose_gaps
+    assert gap["body_segments"] == [{"start": 0, "end": len(source)}]
     assert len(failed.requests) == 2
+
+
+def test_prose_gap_allows_later_reading_then_uses_one_cumulative_recovery(tmp_path):
+    source = "A measured 10 m. B measured 11 m."
+    first, second = "A measured 10 m.", "B measured 11 m."
+
+    class Meter(Fixture):
+        output_protocol = "flat-v1"
+
+        def generate(self, request):
+            first_chunk = first in request.messages[-1]["content"]
+            self.requests.append(request)
+            if first_chunk and self.bad:
+                return BackendResponse(text=self.bad, finish_reason="stop")
+            quote = first if first_chunk else second
+            values = {"entity": quote[0], "value": "10" if first_chunk else "11",
+                      "unit": "m", "conditions": None}
+            record = {"record_type": "range", "values": values,
+                      "quotes": {key: quote if value is not None else "" for key, value in values.items()}}
+            return BackendResponse(text=json.dumps({"records": [record]}), finish_reason="stop")
+
+    def execute(folder, meter, **kwargs):
+        return extract(source, TASK, observation_protocol="source-v2", backend=meter, backend_identity="meter",
+                       execution=ExecutionOptions(adaptive_chunking=False, max_model_calls=4, max_split_depth=0),
+                       max_chunk_chars=18, context=ContextOptions(mode="none"), table_mode="text",
+                       format_retries=1, output_dir=tmp_path / folder, progress="quiet", **kwargs)
+
+    initial = Meter('{"records":[')
+    result = execute("partial", initial)
+    assert result.format_status == "partial_format_error"
+    assert [c.fields["value"].value for c in result.candidates] == ["11"]
+    gap, = result.prose_gaps
+    assert source[gap["body_segments"][0]["start"]:gap["body_segments"][0]["end"]].strip() == first
+    assert [(r.chunk_id == gap["chunk_id"], r.format_attempt) for r in initial.requests] == [
+        (True, 1), (True, 2), (False, 1)]
+
+    repair = Meter()
+    repaired = execute("repaired", repair, resume_from=tmp_path / "partial")
+    assert repaired.prose_gaps == [] and repaired.format_status == "complete"
+    assert [c.fields["value"].value for c in repaired.candidates] == ["10", "11"]
+    request, = repair.requests
+    assert request.chunk_id == gap["chunk_id"] and request.format_attempt == 3
+    assert repaired.run.response_count == 4
+    assert (tmp_path / "repaired" / "diagnostics" / "responses" / f"{request.chunk_id}.gap-retry.txt").is_file()
+
+    cached = Meter()
+    replayed = execute("replayed", cached, resume_from=tmp_path / "repaired")
+    assert cached.requests == [] and replayed.candidates == repaired.candidates
+
+
+def test_gap_with_requested_analysis_saves_dataset_and_defers_verification(tmp_path):
+    failed = Fixture('{"records":[')
+    result = extract("One reading.", TASK, backend=failed, backend_identity="isolated",
+                     observation_protocol="source-v2", table_subject="Specimen", format_retries=1,
+                     output_dir=tmp_path, progress="quiet")
+    assert len(failed.requests) == 2 and result.analysis is None
+    assert result.dataset is not None and (tmp_path / "dataset" / "main.partial.csv").is_file()
+    assert not (tmp_path / "dataset" / "main.csv").exists()
+    assert not (tmp_path / "diagnostics" / "analysis" / "checkpoint.json").exists()
+
+
+def test_an_unsuccessful_gap_retry_cannot_be_repeated_on_another_resume(tmp_path):
+    def execute(folder, backend, resume_from=None):
+        return extract("One reading.", TASK, observation_protocol="source-v2", backend=backend,
+                       backend_identity="isolated", format_retries=1,
+                       execution=ExecutionOptions(max_model_calls=6), output_dir=tmp_path / folder,
+                       resume_from=resume_from, progress="quiet")
+
+    execute("first", Fixture('{"records":['))
+    retry = Fixture('{"records":[')
+    second = execute("second", retry, tmp_path / "first")
+    gap, = second.prose_gaps
+    assert gap["retry_status"] == "exhausted" and second.run.response_count == 3
+    assert [req.format_attempt for req in retry.requests] == [3]
+    third = Fixture()
+    last = execute("last", third, tmp_path / "second")
+    assert third.requests == [] and last.prose_gaps == [gap]
 
 
 def run(directory, backend, *, budget=6, retries=1, **kwargs):

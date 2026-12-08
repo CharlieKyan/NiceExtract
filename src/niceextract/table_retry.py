@@ -37,7 +37,8 @@ def read_original(execution_dir, key, node, *, table_input=None, task=None):
         raise ValueError("original table response checksum")
     response = BackendResponse.model_validate(payload)
     parsed = parse_route_response_partial("A", response.text, row_relations=task and task.row_relation_protocol,
-                                          source_statements=bool(task and task.statement_protocol))
+                                          source_statements=bool(task and task.statement_protocol),
+                                          subject_layout=task and task.subject_layout)
     if table_input is not None:
         from .table_windows import filter_window_records
         parsed = filter_window_records(parsed, table_input, task)
@@ -61,7 +62,8 @@ def select_table_retries(session):
             task = session.task
             parsed = parse_route_response_partial("A", session.cached[key].text,
                                                   row_relations=task and task.row_relation_protocol,
-                                                  source_statements=bool(task and task.statement_protocol))
+                                                  source_statements=bool(task and task.statement_protocol),
+                                                  subject_layout=task and task.subject_layout)
             from .document_routing import table_input_for_chunk
             from .table_windows import filter_window_records
             table_input = table_input_for_chunk(session.text, session.chunks[key], session.structure)

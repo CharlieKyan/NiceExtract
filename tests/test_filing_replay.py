@@ -29,7 +29,8 @@ def test_reviewed_direct_row_requires_both_object_and_field_decision(is_row, fie
 
 
 @pytest.mark.parametrize("scenario", ["accepted", "different_owner", "different_value", "different_condition",
-                                     "different_quote", "indistinguishable", "format_retry", "recovered_both",
+                                     "different_quote", "indistinguishable", "format_retry", "gap_retry",
+                                     "reused_gap_retry", "recovered_both",
                                      "recovered_one_missing", "recovered_not_retained", "recovered_ambiguous"])
 def test_frozen_string_citation_must_come_from_the_actual_response_record(tmp_path, scenario):
     from copy import deepcopy
@@ -56,8 +57,11 @@ def test_frozen_string_citation_must_come_from_the_actual_response_record(tmp_pa
     chunk = {"chunk_id": "prose-0001", "text": visible, "body_segments": [span], "segments": [span]}
     write("chunks/prose-0001.json", chunk)
     recovered_run = scenario.startswith("recovered_")
-    retry = scenario == "format_retry" or recovered_run
+    gap_retry = scenario in {"gap_retry", "reused_gap_retry"}
+    retry = scenario == "format_retry" or recovered_run or gap_retry
     attempt = "prose-0001.format-2" if retry else "prose-0001"
+    if gap_retry:
+        attempt = "prose-0001.gap-retry"
     request = {"messages": [{"role": "user", "content": json.dumps({"source": [{"role": "body", "text": visible}]})}]}
     wrong = deepcopy(answer)
     if scenario == "different_owner":
@@ -99,12 +103,24 @@ def test_frozen_string_citation_must_come_from_the_actual_response_record(tmp_pa
         if scenario == "recovered_one_missing":
             (tmp_path/"responses"/"prose-0001.txt").unlink()
     write("execution/cache/prose-0001.json", cached)
-    node = _Node(segments=[span], body_segments=[span], depth=0, status="completed", calls=1+retry,
-                 format_retries_reserved=int(retry), cache_hash=digest(cached))
+    original = tmp_path
+    history = []
+    if scenario == "reused_gap_retry":
+        original = tmp_path / "prior-run" / "diagnostics"
+        for sub, ext in [("responses", ".txt"), ("requests", ".request.json")]:
+            (original / sub).mkdir(parents=True)
+            (tmp_path / sub / (attempt + ext)).rename(original / sub / (attempt + ext))
+        history = [str(original)]
+    calls = 1 + int(retry) + int(gap_retry)
+    gap = None
+    if gap_retry:
+        gap = {"response_sha256": [sha256(b"{").hexdigest()] * 2, "retry_status": "recovered"}
+    node = _Node(segments=[span], body_segments=[span], depth=0, status="completed", calls=calls,
+                 prose_gap=gap, format_retries_reserved=int(retry), cache_hash=digest(cached))
     state = _State(fingerprint="test", roots=["prose-0001"], nodes={"prose-0001": node}, migrations=migrations,
-                   max_model_calls=4, calls_used=1+retry).model_dump(mode="json")
+                   max_model_calls=4, calls_used=calls, history=history).model_dump(mode="json")
     write("execution/checkpoint.json", {"state": state, "sha256": digest(state)})
-    if scenario not in {"accepted", "format_retry", "recovered_both"}:
+    if scenario not in {"accepted", "format_retry", "recovered_both", "gap_retry", "reused_gap_retry"}:
         assert replay_filing_issues(source, result, tmp_path) == {}
         return
     recovered = replay_filing_issues(source, result, tmp_path)["/candidates/0"]
@@ -112,5 +128,5 @@ def test_frozen_string_citation_must_come_from_the_actual_response_record(tmp_pa
     assert recovered["attempt"] == attempt and recovered["record_index"] == 0
     assert receipt["evidence"][0]["start"] == 0
     assert receipt["status"] == "unresolved" and receipt["evidence"][1]["start"] is None
-    write("responses/" + attempt + ".txt", {"records": []})
+    (original / "responses" / (attempt + ".txt")).write_text('{"records":[]}', encoding="utf-8")
     assert replay_filing_issues(source, result, tmp_path) == {}

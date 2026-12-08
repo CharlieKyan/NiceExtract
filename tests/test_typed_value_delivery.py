@@ -111,4 +111,4 @@ def test_optional_jev_review_asks_about_use_and_preserves_the_direct_object(tmp_
     original, = data["observations"]
     for key in ("direct", "target", "value", "row_ids", "numeric_shape", "field_type_status"):
         assert obs[key] == original[key]
-    assert obs["jev_review"]["field_verdict"] == "supported" and "支持按此字段使用" in (path / "main.csv").read_text("utf-8-sig")
+    assert obs["jev_review"]["field_verdict"] == "supported" and "支持按此字段使用" in (path / "main.annotated.csv").read_text("utf-8-sig")

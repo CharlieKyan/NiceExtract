@@ -18,7 +18,21 @@ from .value_location import locate_value
 
 
 def validate_dataset_options(schema, *, identity_fields=(), row_subject=None, field_policies=None,
-                             subject_label_field=None):
+                             subject_label_field=None, organize_subjects=None, fixed_fields=(),
+                             row_policy="legacy", context_fields=()):
+    if row_policy not in ("legacy", "formal", "research"):
+        raise ValueError("row_policy must be legacy, formal or research.")
+    if (not isinstance(context_fields, (tuple, list))
+            or any(not isinstance(f, str) or f not in schema for f in context_fields)
+            or len(set(context_fields)) != len(context_fields) or subject_label_field in context_fields):
+        raise ValueError("context_fields must be distinct schema fields separate from the subject label.")
+    if row_policy == "formal" and subject_label_field is None:
+        raise ValueError("Formal rows require a subject_label_field.")
+    if organize_subjects is not None and type(organize_subjects) is not bool:
+        raise ValueError("organize_subjects must be a boolean.")
+    if (not isinstance(fixed_fields, (tuple, list)) or any(not isinstance(f, str) or f not in schema for f in fixed_fields)
+            or len(set(fixed_fields)) != len(fixed_fields) or fixed_fields and organize_subjects is False):
+        raise ValueError("fixed_fields must be distinct schema fields used with subject organization.")
     if (not isinstance(identity_fields, (list, tuple))
             or any(not isinstance(key, str) or key not in schema for key in identity_fields)
             or len(set(identity_fields)) != len(identity_fields)):
@@ -215,7 +229,8 @@ def _project(schema, observations, identity_fields, source_hash, policies, label
 
 def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
                      identity_fields=(), row_subject=None, field_policies=None, subject_label_field=None,
-                     reader_view=None, reading_review=None, _filing_trace=None) -> dict:
+                     reader_view=None, reading_review=None, _filing_trace=None, organize_subjects=None,
+                     fixed_fields=(), subject_decisions=None, row_policy="legacy", context_fields=()) -> dict:
     """Build a new offline view. Original extraction and adjudication snapshots stay intact."""
     from .dataset_resolution import resolve_observations
     from .dataset_supplement import discover_gaps
@@ -225,7 +240,9 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
                                               for item in snapshot["observations"]]}
     fields = snapshot["task"]["fields"]
     validate_dataset_options(fields, identity_fields=identity_fields, row_subject=row_subject,
-                             field_policies=field_policies, subject_label_field=subject_label_field)
+                             field_policies=field_policies, subject_label_field=subject_label_field,
+                             organize_subjects=organize_subjects, fixed_fields=fixed_fields,
+                             row_policy=row_policy, context_fields=context_fields)
     if subject_label_field is not None and not identity_fields:
         identity_fields = [subject_label_field]
     subject = row_subject or snapshot.get("table_subject")
@@ -304,6 +321,9 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
     if result.get("table_fallbacks"):
         data["table_fallbacks"] = [{key: table.get(key) for key in ("table_id", "start", "end", "page", "reason", "route")}
                                    for table in result["table_fallbacks"]]
+    if result.get("prose_gaps"):
+        data["extraction_status"] = "partial"
+        data["coverage_gaps"].extend({"kind": "unextracted_prose", **gap} for gap in result["prose_gaps"])
     if result.get("chunk_failures"):
         data["extraction_status"] = "failed" if result["format_status"] == "failed_execution" else "partial"
         data["coverage_gaps"].extend({**gap, "kind": "unextracted_" + gap["kind"]} for gap in result["chunk_failures"])
@@ -311,7 +331,38 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
     if reader_view:
         from .dataset_annotations import finalize_annotations
         finalize_annotations(data)
+    if organize_subjects is None:
+        organize_subjects = bool(result["task"].get("subject_layout") or fixed_fields or subject_decisions)
+    if organize_subjects:
+        from .dataset_organization import organize_dataset
+        data = organize_dataset(data, source, decisions=subject_decisions, fixed_fields=fixed_fields)
+    elif subject_decisions:
+        raise ValueError("Subject decisions require subject organization.")
+    if row_policy != "legacy":
+        if row_policy == "research" and analysis is not None and analysis.get("status"):
+            data["source_analysis_status"] = analysis["status"]
+        return project_rows(data, source, row_policy=row_policy, subject_label_field=subject_label_field,
+                            context_fields=context_fields)
     return data
+
+
+def project_rows(dataset, source, *, row_policy, **options):
+    """Reapply the stored row policy to the same source observations."""
+    if row_policy == "research":
+        from .dataset_research import project_research_rows
+        if options.get("subject_label_field") is None:
+            label = "原文对象"
+            reserved = {*dataset["schema"], *dataset.get("context_columns", {}).values(), dataset.get("status_column")}
+            while label in reserved:
+                label += "_"
+            dataset = {**dataset, "schema": [*dataset["schema"], label], "generated_subject_field": label,
+                       "field_definitions": {**dataset["field_definitions"], label: "The object bearing the reported reading."}}
+            options["subject_label_field"] = label
+        return project_research_rows(dataset, source, **options)
+    if row_policy == "formal":
+        from .dataset_formal import project_formal_rows
+        return project_formal_rows(dataset, source, **options)
+    raise ValueError(f"Unsupported row projection: {row_policy!r}")
 
 
 def _confirmed_corroborations(observations):
@@ -324,7 +375,7 @@ def _confirmed_corroborations(observations):
 def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpose=None,
                   association_only=False, statistic_kind=None, measurement_use=None,
                   statement_basis=None, citation_status=None, include_pending=None, subject_match="exact",
-                  include_descendants=None, self_only=False):
+                  include_descendants=None, self_only=False, attribution_basis=None, display_citation_status=None):
     """Browse published observations once by either endpoint, with optional provenance filters."""
     if association_only and subject is None:
         raise ValueError("An association-only query needs a subject label or ID.")
@@ -332,19 +383,39 @@ def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpo
             isinstance(subject, str) and subject.strip()):
         raise ValueError("subject_match must be exact, or contains with a nonempty subject.")
     if include_pending is None:
-        include_pending = "annotation_columns" in dataset
+        include_pending = "research_projection" in dataset or (
+            "annotation_columns" in dataset and "formal_projection" not in dataset)
     if include_descendants is None:
         include_descendants = bool(subject is not None and dataset.get("statement_protocol") == "source-v2")
+    from .dataset_hierarchy import SubjectHierarchy, filed_endpoints
     hierarchy = None
     if include_descendants or self_only:
         if not isinstance(subject, str) or not subject.strip():
             raise ValueError("Browsing descendants requires a subject name or ID.")
-        from .dataset_hierarchy import SubjectHierarchy
         hierarchy = SubjectHierarchy(dataset, subject, subject_match)
     found = []
+    notes = defaultdict(list)
+    if "research_projection" in dataset:
+        for proof in dataset["lineage"]["rows"]:
+            for note in proof.get("research_notes", ()):
+                owners = proof["cells"].get(note["field"], ()) if note["reason"] == "formula_reuse" else [note["observation_id"]]
+                for oid in owners:
+                    if note not in notes[oid]:
+                        notes[oid].append(note)
     for obs in dataset["observations"]:
-        if obs.get("corroborates"):
+        if observation_notes := notes.get(obs.get("observation_id")):
+            obs = {**obs, "research_notes": observation_notes}
+        if obs.get("corroborates") or obs.get("formal_duplicate_of") or obs.get("research_duplicate_of"):
             continue
+        if obs.get("research_status") == "note_only" and not (exploratory or association_only):
+            continue
+        if attribution_basis is not None or display_citation_status is not None:
+            subject_record = obs.get("research_subject") or obs.get("formal_subject") or {}
+            basis = subject_record.get("basis") or (obs.get("target") or {}).get("statement_basis", "unknown")
+            located = "located" if subject_record.get("evidence") and obs.get("row_ids") else obs.get("citation_status")
+            if attribution_basis is not None and basis != attribution_basis or (
+                    display_citation_status is not None and located != display_citation_status):
+                continue
         if field is not None and obs["field"] != field or purpose is not None and obs["purpose"] != purpose:
             continue
         if statistic_kind is not None and obs.get("statistic_kind") != statistic_kind:
@@ -365,22 +436,26 @@ def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpo
                 continue
             if self_only:
                 continue
-        endpoints = [obs["direct"]]
+        published = filed_endpoints(obs)
+        endpoints = [published["direct"]]
+        formal = published is not obs
+        if formal:
+            endpoints.append(published["target"])
         if exploratory or association_only:
             endpoints.append(obs["target"])
             endpoints.extend(r for r in obs.get("related", [])
                              if exploratory or r.get("reason") not in {"different", "different_from"})
-        elif obs.get("associated_row") and obs.get("delivery") == "confirmed":
+        elif not formal and obs.get("associated_row") and obs.get("delivery") == "confirmed":
             # A measurement explicitly delivered under this target can be found
             # by either endpoint. Keep its direct owner and its observation ID.
             endpoints.append(obs["target"])
-        if obs.get("delivery") == "confirmed" and obs.get("associated_row"):
+        if not formal and obs.get("delivery") == "confirmed" and obs.get("associated_row"):
             endpoints.extend(obs["target"].get("members", []))
         endpoint_ids = {endpoint.get("id") for endpoint in endpoints if endpoint.get("status") == "supported"}
         labels = {v for endpoint in endpoints if endpoint.get("status") == "supported"
                   for v in (endpoint.get("label"), *endpoint.get("alias_names", []))
                   if isinstance(v, str)}
-        if include_pending and obs.get("row_ids"):
+        if include_pending and obs.get("row_ids") and not formal:
             for endpoint in (obs["direct"], *obs.get("filing_subjects", [obs["target"]]),
                              obs.get("reviewed_filing_subject", {})):
                 endpoint_ids.add(endpoint.get("id"))
@@ -388,7 +463,7 @@ def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpo
                               if isinstance(v, str) and v)
             if isinstance(obs.get("entity"), str):
                 labels.add(obs["entity"])
-        if obs["direct"].get("basis") == "explicit_definition" and isinstance(obs["entity"], str):
+        if published["direct"].get("basis") == "explicit_definition" and isinstance(obs["entity"], str):
             labels.add(obs["entity"])
         if exploratory:
             for candidate in obs.get("candidates", []):

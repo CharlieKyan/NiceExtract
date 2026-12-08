@@ -51,6 +51,9 @@ def test_both_actual_attempts_revalidated_with_record_origins_and_reserved_budge
     recovered = tmp_path / "recovered"
     result = run(recovered, [], protocol="source-v2", recover_format_from=previous)
     assert {c.fields["value"].value for c in result.candidates} == {"7", "9"}
+    assert result.task.subject_layout == "concrete-v1"
+    assert "subject_layout" not in json.loads((previous / "diagnostics/task.json").read_bytes())
+    assert all(c.property_scope is None for c in result.candidates)
     assert result.run.response_count == result.run.request_attempts == 2
     ledger = json.loads((recovered / "diagnostics/execution/checkpoint.json").read_bytes())["state"]
     assert ledger["calls_used"] == ledger["max_model_calls"] == 2
@@ -86,3 +89,12 @@ def test_inconsistent_original_rejected_before_generation(previous, tmp_path, ba
         run(tmp_path / "rejected", [], protocol="source-v2", recover_format_from=previous,
             budget=1 if bad == "low_budget" else 2)
     assert not (tmp_path / "rejected/diagnostics/execution/checkpoint.json").exists()
+
+
+def test_recovery_does_not_upgrade_an_unrequested_claim_to_a_fixed_property(tmp_path):
+    old = tmp_path / "old"
+    proposed = {**item("Canister A", "7"), "property_scope": "object"}
+    with pytest.raises(InvalidResponseError):
+        run(old, [{"records": [proposed]}, {"records": [proposed]}], protocol="source-v1")
+    with pytest.raises(ConfigurationError, match="could not verify"):
+        run(tmp_path / "new", [], protocol="source-v2", recover_format_from=old)

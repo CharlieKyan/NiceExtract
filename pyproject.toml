@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "niceextract"
-version = "0.1.0a4"
+version = "0.1.0a5"
 description = "Extract observations from research text and tables into JSON with source-linked evidence."
 readme = "README.md"
 requires-python = ">=3.11"

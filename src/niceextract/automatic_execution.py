@@ -368,8 +368,8 @@ def prepare_automatic_execution(text: str, task: TaskSpec, backend: Any, generat
                 "context": (context or ContextOptions()).model_dump(),
                 "structure": structure.model_dump(mode="json") if structure is not None else None}
     if task.input_materials is not None:
-        from .execution import SIMPLE_TASK_REVISION
-        identity["simple_task_revision"] = SIMPLE_TASK_REVISION
+        from .execution import simple_task_revision
+        identity["simple_task_revision"] = simple_task_revision(task)
     if routed is not None:
         identity["table_routing"] = {"mode": "auto", "revision": routing_revision(routed)}
     table_migration = None

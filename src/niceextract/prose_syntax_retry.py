@@ -39,12 +39,7 @@ def _saved_syntax_hash(session, key, number, directory):
         raise ConfigurationError("Cannot verify archived prose syntax failure; no split was performed.") from exc
 
 
-def split_verified_syntax_failure(session, key):
-    node = session.state.nodes[key]
-    if (session.task.statement_protocol != "source-v2" or is_table_chunk(session.chunks[key])
-            or node.status != "failed" or node.error_code != "invalid_response"
-            or node.format_failures != 2 or node.format_retries_reserved != 1 or node.calls != 2):
-        return []
+def _syntax_receipt(session, key):
     hashes, directories = [], []
     for number in (1, 2):
         if (key, number) in session.syntax_hashes:
@@ -57,10 +52,10 @@ def split_verified_syntax_failure(session, key):
             origin = next((Path(d) for d in reversed(session.state.history)
                            if (Path(d) / f"responses/{stem}.txt").is_file()), None)
             if origin is None:
-                return []
+                return None
             signature = _saved_syntax_hash(session, key, number, origin)
         if not signature:
-            return []
+            return None
         hashes.append(signature)
         directories.append(str(origin.resolve()) if origin is not None else None)
 
@@ -68,4 +63,29 @@ def split_verified_syntax_failure(session, key):
                "source_diagnostics": directories[-1], "response_sha256": hashes}
     if directories[0] != directories[1]:
         receipt["attempt_diagnostics"] = directories
-    return session.subdivide(key, syntax_receipt=receipt)
+    return receipt
+
+
+def verify_saved_prose_gaps(session):
+    """Validate both original completed replies before trusting a saved isolation decision."""
+    for key in session.leaves():
+        gap = session.state.nodes[key].prose_gap
+        if gap:
+            receipt = _syntax_receipt(session, key)
+            if not receipt or receipt["response_sha256"] != gap.response_sha256:
+                raise ConfigurationError("Cannot verify archived prose syntax failure for this gap.")
+
+
+def split_verified_syntax_failure(session, key):
+    node = session.state.nodes[key]
+    if (session.task.statement_protocol != "source-v2" or is_table_chunk(session.chunks[key])
+            or node.status != "failed" or node.error_code != "invalid_response"
+            or node.format_failures != 2 or node.format_retries_reserved != 1 or node.calls != 2):
+        return []
+    receipt = _syntax_receipt(session, key)
+    if not receipt:
+        return []
+    children = session.subdivide(key, syntax_receipt=receipt)
+    if not children:
+        session.quarantine_prose(key, receipt["response_sha256"])
+    return children

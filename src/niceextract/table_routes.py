@@ -17,10 +17,10 @@ from typing import Literal
 from pydantic import Field, ValidationError, model_serializer, model_validator
 
 from .models import (ContractModel, ExtractionRequest, GenerationOptions, NameHandling, ReportedUse,
-                     RowRelationProposal, Scalar, StatementBasis, TaskSpec, ModelValueRole)
+                     RowRelationProposal, Scalar, StatementBasis, TaskSpec, ModelValueRole, ModelPropertyScope)
 from .evidence import is_missing
-from .prompting import (NAME_HANDLING_INSTRUCTIONS, SIMPLE_OBSERVATION_INSTRUCTIONS, VALUE_ROLE_INSTRUCTIONS,
-                        name_handling_schema, value_role_property)
+from .prompting import (name_handling_instructions, SIMPLE_OBSERVATION_INSTRUCTIONS, VALUE_FIRST_INSTRUCTIONS, VALUE_ROLE_INSTRUCTIONS,
+                        name_handling_schema, value_role_property, PROPERTY_SCOPE_INSTRUCTIONS, property_scope_schema)
 from .row_relations import (INSTRUCTIONS as RELATION_INSTRUCTIONS, OPEN_RELATION_INSTRUCTIONS, SOURCE_RELATION_INSTRUCTIONS,
                             STATEMENT_INSTRUCTIONS, legacy_relation_mismatch, read_open_relation,
                             response_property, statement_properties, table_relation_receipts)
@@ -84,12 +84,15 @@ class SourceTableRecord(TableRecord):
     reported_use: ReportedUse = "unspecified"
     source_property: str | None = Field(default=None, min_length=1)
     value_role: ModelValueRole | None = None
+    property_scope: ModelPropertyScope | None = None
 
     @model_serializer(mode="wrap")
     def _serialize_source_record(self, handler):
         record = handler(self)
         if self.value_role is None:
             record.pop("value_role", None)
+        if self.property_scope is None:
+            record.pop("property_scope", None)
         return record
 
 
@@ -253,6 +256,8 @@ def _build_table_request(task: dict, table_input: dict, *, chunk_id: str,
         properties = statement_properties()
         if spec.field_types:
             properties["value_role"] = value_role_property()
+        if spec.subject_layout:
+            properties["property_scope"] = property_scope_schema()
         record_schema = schema["$defs"]["TableRecord"]
         record_schema["properties"].update(properties)
         record_schema["required"].extend(properties)
@@ -299,7 +304,12 @@ def _build_table_request(task: dict, table_input: dict, *, chunk_id: str,
     if spec.input_materials is not None:
         instructions += SIMPLE_OBSERVATION_INSTRUCTIONS
         if spec.statement_protocol == "source-v2":
+            instructions += VALUE_FIRST_INSTRUCTIONS
             instructions += (
+                "Read each value cell through its own row and column headers, including merged headings "
+                "and footnote exceptions. Use the owner's original label and its applicable cell reference "
+                "even when the same label occurs in another row. Preserve distinct occasions and roles "
+                "when one object has several values; retain shared settings at their stated scope. "
                 "Check what each field definition asks the value itself to describe. A column heading can name "
                 "a material, category, component or condition while the number underneath measures its amount. "
                 "A bare amount cannot answer a request for the category name. Use the label's own cell as anchor "
@@ -311,13 +321,17 @@ def _build_table_request(task: dict, table_input: dict, *, chunk_id: str,
             instructions += STATEMENT_INSTRUCTIONS
             if spec.field_types:
                 instructions += VALUE_ROLE_INSTRUCTIONS
+            if spec.subject_layout:
+                instructions += PROPERTY_SCOPE_INSTRUCTIONS
             if "format_example" in payload:
                 for record in payload["format_example"]["response"]["records"]:
                     record.update(statement_basis="reported", reported_use="unspecified", source_property=None)
                     if spec.field_types:
                         record["value_role"] = "unknown"
+                    if spec.subject_layout:
+                        record["property_scope"] = "unknown"
         if spec.row_subject:
-            instructions += NAME_HANDLING_INSTRUCTIONS
+            instructions += name_handling_instructions(spec)
             if "format_example" in payload:
                 for record in payload["format_example"]["response"]["records"]:
                     record["name_handling"] = "as_reported"
@@ -359,11 +373,13 @@ def _finite_float(text: str) -> float:
     return value
 
 
-def parse_route_response(stage: str, text: str, *, row_relations=False, source_statements=False) -> dict:
+def parse_route_response(stage: str, text: str, *, row_relations=False, source_statements=False,
+                         subject_layout=None) -> dict:
     if stage != "A":
         raise ValueError("Only table route A is supported")
     if row_relations == "explanation-v1":
-        parsed = parse_route_response_partial(stage, text, row_relations=row_relations, source_statements=source_statements)
+        parsed = parse_route_response_partial(stage, text, row_relations=row_relations,
+                                              source_statements=source_statements, subject_layout=subject_layout)
         if parsed["rejections"]:
             raise ValueError("A table observation fails the response contract.")
         return {"records": parsed["records"]}
@@ -372,6 +388,9 @@ def parse_route_response(stage: str, text: str, *, row_relations=False, source_s
     contract = RelatedOutput if row_relations else NamedOutput
     if source_statements:
         contract = SourceRelatedOutput if row_relations else SourceOutput
+        if subject_layout != "concrete-v1" and isinstance(raw, dict) and isinstance(raw.get("records"), list):
+            if any(isinstance(item, dict) and "property_scope" in item for item in raw["records"]):
+                raise ValueError("property_scope requires concrete subject rows.")
     parsed = contract.model_validate(raw).model_dump(mode="json")
     ids = [r["record_id"] for r in parsed["records"]]
     if len(ids) != len(set(ids)):
@@ -379,7 +398,8 @@ def parse_route_response(stage: str, text: str, *, row_relations=False, source_s
     return parsed
 
 
-def parse_route_response_partial(stage: str, text: str, *, row_relations=False, source_statements=False) -> dict:
+def parse_route_response_partial(stage: str, text: str, *, row_relations=False, source_statements=False,
+                                 subject_layout=None) -> dict:
     """Isolate invalid records without salvaging malformed JSON or its envelope.
 
     Array indices always refer to the original response. Duplicate IDs quarantine
@@ -399,6 +419,9 @@ def parse_route_response_partial(stage: str, text: str, *, row_relations=False, 
         errors = []
         if isinstance(item, dict) and isinstance(item.get("record_id"), str) and counts[item["record_id"]] > 1:
             errors.append({"loc": ["record_id"], "msg": "Duplicate record_id", "type": "duplicate_record_id"})
+        if source_statements and subject_layout != "concrete-v1" and isinstance(item, dict) and "property_scope" in item:
+            errors.append({"loc": ["property_scope"], "msg": "property_scope requires concrete subject rows.",
+                           "type": "statement_contract"})
         try:
             contract = NamedTableRecord if isinstance(item, dict) and "name_handling" in item else TableRecord
             if row_relations:
@@ -913,7 +936,8 @@ def evaluate_route(stage: str, parsed: dict, table_input: dict, task: dict) -> d
         raise ValueError("Invalid original record indices")
     spec = TaskSpec.model_validate(task)
     parsed = parse_route_response(stage, json.dumps({"records": parsed["records"]}, ensure_ascii=False),
-                                  row_relations=spec.row_relation_protocol, source_statements=bool(spec.statement_protocol))
+                                  row_relations=spec.row_relation_protocol, source_statements=bool(spec.statement_protocol),
+                                  subject_layout=spec.subject_layout)
     records = [_check_record(record, table_input, spec) for record in parsed["records"]]
     evidence_id = f'{table_input["source_sha256"]}:{table_input["table_id"]}'
     candidates = _candidate_view(records, parsed["records"], indices, evidence_id, spec, table_input)

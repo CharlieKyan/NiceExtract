@@ -29,6 +29,9 @@ from .responses_backend import DeepSeekResponsesBackend as _ResponsesBackend
 ENGINE_REVISION = "dev19-extraction-1"
 SIMPLE_TASK_REVISION = "scoped-observations-1"
 
+def simple_task_revision(task):
+    return "value-first-observations-2" if task.statement_protocol == "source-v2" else SIMPLE_TASK_REVISION
+
 
 def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
@@ -57,11 +60,16 @@ class _FormatFeedback(ContractModel):
     structure: _StructureFeedback | None = None
 
 
+class _ProseGap(ContractModel):
+    response_sha256: list[str] = Field(min_length=2, max_length=2)
+    retry_status: Literal["available", "outcome_unknown", "exhausted", "recovered"] = "available"
+
+
 class _Node(ContractModel):
     segments: list[SourceSpan]
     body_segments: list[SourceSpan] = Field(default_factory=list)
     depth: int = Field(ge=0)
-    status: Literal["pending", "in_flight", "failed", "split", "completed"] = "pending"
+    status: Literal["pending", "in_flight", "failed", "split", "completed", "quarantined"] = "pending"
     children: list[str] = Field(default_factory=list)
     calls: int = Field(default=0, ge=0)
     cache_hash: str | None = None
@@ -72,6 +80,7 @@ class _Node(ContractModel):
     table_retry_pending: bool = False
     table_retries_reserved: int = Field(default=0, ge=0, le=1)
     table_original_hash: str | None = None
+    prose_gap: _ProseGap | None = None
     # A missing receipt after a concurrent submission is never proof of non-delivery.
     parallel_unconfirmed: bool = False
     parallel_not_sent: bool = False
@@ -199,6 +208,7 @@ class ExecutionSession:
         self.cached: dict[str, BackendResponse] = {}
         self.format_recoveries: dict[str, dict] = {}
         self.syntax_hashes: dict[tuple[str, int], str | None] = {}
+        self.resumed_prose_gaps: set[str] = set()
         self.reused = 0
         self.state = _State(fingerprint=fingerprint, output_protocol=output_protocol, roots=list(self.chunks),
                             package_version=__version__, transport_settings=transport_settings or {},
@@ -271,10 +281,27 @@ class ExecutionSession:
                     raise ValueError("invalid coverage failure")
                 if node.parallel_not_sent and (node.parallel_unconfirmed or not node.calls or node.status != "failed"):
                     raise ValueError("invalid transport non-delivery receipt")
+                if node.prose_gap:
+                    from .document_routing import is_table_chunk
+                    retry = node.prose_gap.retry_status
+                    statuses = {"available": {"quarantined"}, "exhausted": {"quarantined"},
+                                "outcome_unknown": {"in_flight", "failed", "quarantined"}, "recovered": {"completed"}}
+                    if (not self.task or self.task.statement_protocol != "source-v2" or is_table_chunk(chunk)
+                            or getattr(self, "automatic", False) or node.status not in statuses[retry]
+                            or node.format_failures != 2 or node.format_retries_reserved != 1
+                            or node.calls != (2 if retry == "available" else 3)):
+                        raise ValueError("invalid prose gap ledger")
+                    # Never repeat a reservation when a previous process stopped before recording a result.
+                    if retry == "outcome_unknown":
+                        node.status = "quarantined"
+                        # The gap ledger already blocks its consumed one-off retry.
+                        node.parallel_unconfirmed = node.parallel_not_sent = False
+                elif node.status == "quarantined":
+                    raise ValueError("missing prose gap receipt")
                 if (node.format_failures > node.calls or
                         node.format_failures > 1 + node.format_retries_reserved or
                         node.format_retries_reserved and (not node.format_failures or node.calls < 2) or
-                        node.status == "completed" and node.format_failures > 1 and key not in recovered or
+                        node.status == "completed" and node.format_failures > 1 and key not in recovered and not node.prose_gap or
                         bool(node.format_feedback) != bool(node.format_failures)):
                     raise ValueError("format retry ledger")
                 visited.add(key)
@@ -361,6 +388,22 @@ class ExecutionSession:
                 result.append(key)
         return result
 
+    def processing_order(self) -> list[str]:
+        """Finish ordinary leaves before spending any reservations on old prose gaps."""
+        return sorted(self.leaves(), key=self.resumed_prose_gaps.__contains__)
+
+    def can_retry_prose_gap(self, key: str) -> bool:
+        node = self.state.nodes[key]
+        return (key in self.resumed_prose_gaps and node.status == "quarantined"
+                and node.prose_gap.retry_status == "available" and self.state.calls_used < self.state.max_model_calls)
+
+    def quarantine_prose(self, key: str, hashes: list[str]) -> None:
+        node = self.state.nodes[key]
+        node.prose_gap = _ProseGap(response_sha256=hashes)
+        node.status = "quarantined"
+        self.save()
+        self.event("prose_quarantined", chunk_id=key, reason="unsplittable_json_syntax")
+
     def coverage_job(self, parent):
         """A reread has independent receipts but consumes the ordinary generation budget."""
         key = parent + ".coverage"
@@ -378,7 +421,12 @@ class ExecutionSession:
         self.save()
 
     def summary(self) -> dict[str, Any]:
-        leaves = [self.state.nodes[key] for key in self.leaves()]
+        keys = self.leaves()
+        leaves = [self.state.nodes[key] for key in keys]
+        gaps = [{"chunk_id": key, "body_segments": [s.model_dump() for s in (node.body_segments or node.segments)],
+                 "reason": "unsplittable_json_syntax", "calls_reserved": node.calls, "retry_reserved": node.calls == 3,
+                 "retry_status": node.prose_gap.retry_status}
+                for key, node in zip(keys, leaves) if node.prose_gap and node.status != "completed"]
         return {"budget_unit": "backend.generate invocations", "max_model_calls": self.state.max_model_calls,
                 "calls_reserved": self.state.calls_used, "initial_chunks": len(self.state.roots),
                 "leaf_chunks": len(self.leaves()), "completed_chunks": len(self.cached),
@@ -390,6 +438,7 @@ class ExecutionSession:
                 "first_pass_chunks": sum(n.status == "completed" and n.calls == 1 for n in leaves),
                 "format_recovered_chunks": sum(n.status == "completed" and n.format_retries_reserved == 1 for n in leaves),
                 "failed_chunks": sum(n.status == "failed" for n in leaves),
+                "prose_gaps": gaps,
                 "pending_chunks": sum(n.status in {"pending", "in_flight"} for n in leaves),
                 "policy_changes": self.state.policy_changes,
                 "transport_settings": self.state.transport_settings,
@@ -416,6 +465,8 @@ class ExecutionSession:
     def format_attempt(self, chunk_id: str) -> tuple[int, list[dict]]:
         """Resume the pending regeneration without issuing fresh allowances."""
         node = self.state.nodes[chunk_id]
+        if self.can_retry_prose_gap(chunk_id):
+            return 3, [item.model_dump(exclude_none=True) for item in node.format_feedback]
         if not node.format_failures:
             return 1, []
         if node.format_retries_reserved >= self.state.format_retries:
@@ -430,6 +481,9 @@ class ExecutionSession:
     def reject_format(self, chunk_id: str, feedback: list[dict]) -> None:
         node = self.state.nodes[chunk_id]
         node.parallel_unconfirmed = False
+        if node.prose_gap:
+            self._finish_rejected_gap_retry(chunk_id, "invalid_response")
+            return
         node.format_failures += 1
         node.format_feedback = [_FormatFeedback.model_validate(item) for item in feedback]
         node.status, node.error_code = "failed", "invalid_response"
@@ -448,6 +502,9 @@ class ExecutionSession:
 
     def reserve(self, chunk_id: str, *, format_attempt: int = 1) -> None:
         node = self.state.nodes[chunk_id]
+        if node.prose_gap or format_attempt == 3:
+            if format_attempt != 3 or not self.can_retry_prose_gap(chunk_id):
+                raise ConfigurationError("This prose gap has no available retry reservation.")
         if node.table_retry_pending and (not self.retry_tables or node.table_retries_reserved):
             raise ConfigurationError("Table retry requires explicit authorization and unused allowance.")
         if format_attempt == 2:
@@ -464,9 +521,13 @@ class ExecutionSession:
             node.table_retries_reserved = 1
         if format_attempt == 2:
             node.format_retries_reserved += 1
+        if format_attempt == 3:
+            node.prose_gap.retry_status = "outcome_unknown"
         node.status = "in_flight"
         self.save()  # Reserve before contacting the backend, including crashes.
         self.event("call_reserved", chunk_id=chunk_id, used=self.state.calls_used, limit=self.state.max_model_calls)
+        if format_attempt == 3:
+            self.event("prose_gap_retry_reserved", chunk_id=chunk_id)
 
     def observe(self, response: BackendResponse) -> None:
         self.state.response_count += 1
@@ -493,9 +554,25 @@ class ExecutionSession:
                 and (exc.status_code is not None or exc.code == "truncated_response"
                      or exc.attempts == 0 and exc.code != "outcome_unknown")):
             node.parallel_unconfirmed = False
+        if node.status == "quarantined":
+            return
+        if node.prose_gap and node.status == "in_flight" and isinstance(exc, BackendError):
+            known_response = (isinstance(exc, InvalidResponseError) and exc.response_metadata is not None
+                              and exc.code in {"refusal", "unsupported_response", "empty_response",
+                                               "response_failed", "invalid_response"})
+            if exc.code == "truncated_response" or known_response:
+                self._finish_rejected_gap_retry(chunk_id, exc.code)
+                return
         node.status = "failed"
         node.error_code = exc.code if isinstance(exc, BackendError) else "execution_error"
         self.save()
+
+    def _finish_rejected_gap_retry(self, chunk_id: str, code: str) -> None:
+        node = self.state.nodes[chunk_id]
+        node.prose_gap.retry_status = "exhausted"
+        node.status, node.error_code = "quarantined", code
+        self.save()
+        self.event("prose_gap_retry_failed", chunk_id=chunk_id, reason=code)
 
     def _write_cache(self, chunk_id: str, response: BackendResponse) -> None:
         if self.trace is not None:
@@ -508,7 +585,11 @@ class ExecutionSession:
         node.parallel_unconfirmed = False
         node.cache_hash = digest(response.model_dump(mode="json"))
         node.status, node.error_code = "completed", None
+        if node.prose_gap:
+            node.prose_gap.retry_status = "recovered"
         self.save()
+        if node.prose_gap:
+            self.event("prose_gap_recovered", chunk_id=chunk_id)
 
     def subdivide(self, chunk_id: str, *, syntax_receipt: dict | None = None) -> list[str]:
         node = self.state.nodes[chunk_id]
@@ -597,7 +678,7 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
                           "context": (context or ContextOptions()).model_dump(),
                           "structure": structure.model_dump(mode="json") if structure is not None else None}
     if task.input_materials is not None:
-        identity["simple_task_revision"] = SIMPLE_TASK_REVISION
+        identity["simple_task_revision"] = simple_task_revision(task)
     if routed is not None:
         identity["table_routing"] = {"mode": "auto", "revision": routing_revision(routed)}
     transport = {key: getattr(backend, key, None) for key in (
@@ -630,13 +711,13 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
         # the processing loop can mark a still-unreserved retry as failed.
         raise ConfigurationError("This checkpoint contains planned table retries; use retry_tables=True or --retry-tables with an explicit cumulative budget to execute them.")
     if resume_from and task.statement_protocol == "source-v2":
-        from .prose_syntax_retry import split_verified_syntax_failure
+        from .prose_syntax_retry import split_verified_syntax_failure, verify_saved_prose_gaps
+        verify_saved_prose_gaps(session)
         failing = [key for key in session.leaves() if session.state.nodes[key].status == "failed"]
-        if retry_prose_syntax and len(failing) != 1:
-            raise ConfigurationError("Explicit prose syntax recovery requires one failed prose leaf.")
-        planned = [key for key in failing if split_verified_syntax_failure(session, key)]
-        if retry_prose_syntax and not planned:
-            raise ConfigurationError("This recovery requires one failed prose leaf with two known JSON syntax failures and a valid subdivision.")
+        split = [key for key in failing if split_verified_syntax_failure(session, key)]
+        session.resumed_prose_gaps = {key for key in session.leaves() if session.state.nodes[key].status == "quarantined"}
+        if retry_prose_syntax and not (split or session.resumed_prose_gaps):
+            raise ConfigurationError("This recovery requires a verified double prose JSON syntax failure.")
     if retry_tables:
         from .table_retry import select_table_retries
         select_table_retries(session)

@@ -56,12 +56,15 @@ def read_recovery_cache(checkpoint, key, entry, primary):
 def merge_recovered(bundle, task):
     from .pipeline import _RawResponse, _parse_response, _check_task_records
 
+    # The migration reinterprets rejected relation words using the open relation
+    # contract. The archived source-v1 request never asked about fixed attributes.
+    reading_task = task.model_copy(update={"subject_layout": None})
     merged, positions, origins = [], {}, []
     for attempt, item in enumerate(bundle["attempts"], 1):
         response = BackendResponse.model_validate(item["response"])
         raw = _parse_response(response.text, output_protocol="flat-v1",
                               row_relation_protocol=task.row_relation_protocol)
-        _check_task_records(raw, task, trace=None, chunk_id=bundle["chunk_id"], format_attempt=attempt)
+        _check_task_records(raw, reading_task, trace=None, chunk_id=bundle["chunk_id"], format_attempt=attempt)
         body = response.text.strip()
         fence = re.fullmatch(r"```(?:json)?\s*\n([\s\S]*?)\n```", body, flags=re.IGNORECASE)
         original = load_json(fence.group(1) if fence else body)["records"]
@@ -85,6 +88,9 @@ def _verify_source(directory, state, session, identity, generation):
 
     old = _json(directory, "task.json")
     expected = dict(identity["task"], statement_protocol="source-v1", row_relation_protocol="evidence-v1")
+    # A source-v1 task cannot enable concrete-v1. Reproduce its exact serialized
+    # contract before comparing the archived task, fingerprint and wire requests.
+    expected.pop("subject_layout", None)
     document = Document.model_validate(_json(directory, "document.json"))
     if document.text != session.text or document.source_name != identity["source_name"]:
         raise ValueError("source mismatch")
@@ -93,12 +99,15 @@ def _verify_source(directory, state, session, identity, generation):
     structure = routing_structure(session.text, mode, document.structure) or document.structure
     original_identity = dict(identity, task=old, context=old_context.model_dump(),
                              structure=structure.model_dump(mode="json") if structure else None)
+    old_task = TaskSpec.model_validate(old)
+    if old_task.input_materials is not None:
+        from .execution import simple_task_revision
+        original_identity["simple_task_revision"] = simple_task_revision(old_task)
     if (old != expected or state.fingerprint != digest(original_identity)
             or state.engine_revision != session.state.engine_revision
             or state.output_protocol != "flat-v1" or state.roots != session.state.roots
             or set(state.nodes) != set(state.roots) or state.history or state.migrations):
         raise ValueError("source, task, model, generation, or plan mismatch")
-    old_task = TaskSpec.model_validate(old)
     old_chunks = {c.chunk_id: c for c in plan_chunks(session.text, old_task, generation, session.options,
                   max_chars=identity["max_chars"], table_rows_per_chunk=identity["table_rows_per_chunk"],
                   context=old_context, structure=structure, table_mode=mode)}

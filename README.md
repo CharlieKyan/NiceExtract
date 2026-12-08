@@ -21,9 +21,15 @@ niceextract demo --output result.json
 
 Open `result.json` in the current folder. The demo replays fixed responses for a research excerpt and a purchase request. In the research example, sample A has the same pressure, 12 bar, at 25 °C and 50 °C. Each candidate keeps its temperature and source sentence. [Source passage](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/src/niceextract/examples/ccus.txt) · [Saved research example](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/examples/ccus-result.json)
 
-To use the newer GitHub build with parallel extraction, install `niceextract` from the [v0.1.0a4 tag](https://github.com/CharlieKyan/NiceExtract/tree/v0.1.0a4) with `python -m pip install "niceextract @ git+https://github.com/CharlieKyan/NiceExtract.git@v0.1.0a4"`.
+For the research-table preview, download the wheel from the [0.1.0a5 GitHub Release](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a5). Once this version is listed on PyPI, you can also install it with `python -m pip install "niceextract==0.1.0a5"`. For a folder of Markdown papers and an existing task, run the command below after you have configured a model. Add `--check` to preview the jobs and call limits offline.
 
-If you already downloaded the wheel, run `python -m pip install ./niceextract-0.1.0a1-py3-none-any.whl` in its download folder. The release also includes the source distribution and SHA-256 checksums. [Release files](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a1)
+```sh
+niceextract extract --input papers --task task.json --passes 2 --table-name "Measurements"
+```
+
+Open `index.html` in the printed batch directory for links to the final CSVs by article title. A partial table is labeled. The first pass and its evidence remain available for review. [Research tables and passes](docs/dataset-assembly.md)
+
+If you already downloaded the wheel, run `python -m pip install ./niceextract-0.1.0a5-py3-none-any.whl` in its download folder. The release also includes the source distribution and SHA-256 checksums. [Release files](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a5)
 
 ## Why NiceExtract?
 

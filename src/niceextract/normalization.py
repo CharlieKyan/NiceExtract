@@ -35,6 +35,18 @@ def latex_spans(text: str) -> list[tuple[int, int]]:
     return [match.span() for match in _LATEX.finditer(text)]
 
 
+def evidence_quote(entry):
+    """Prefer a uniquely mapped raw spelling at the assigned position. Callers verify the source slice."""
+    quote = entry.get("quote")
+    matches = entry.get("source_matches", [])
+    if (entry.get("location_status") == "normalized" and len(matches) == 1
+            and len(entry.get("matches", [])) <= 1 and entry.get("span") == matches[0].get("span")):
+        original = matches[0].get("source_quote")
+        if isinstance(original, str) and original.replace(r"\~", "~").replace(r"\%", "%") == quote:
+            return original
+    return quote
+
+
 def normalized_view(text: str, *, offset: int = 0) -> SearchView:
     """Collapse whitespace and map an explicit punctuation list outside math."""
     protected = bytearray(len(text))

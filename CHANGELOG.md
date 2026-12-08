@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0a5
+
+- Collect source-linked measurements into research tables with their conditions, original subjects and qualifications. Use the per-row evidence to review a reading.
+- Use `extract --passes 2` to reread eligible prose for missed findings within a budget. Use a project file for per-paper settings and `--check` to preview the run offline.
+- Find a paper’s final CSV from the batch index. Generated folders include the local start time, table name and article title. Partial tables are marked.
+- For scripts that read per-field review explanations from the a4 main CSV, read `main.annotated.csv` in the same dataset directory. The compact `main.csv` is intended for reading and analysis.
+
 ## 0.1.0a4
 
 - Extract multiple papers and tasks in one run. A shared `--max-concurrency` limit covers model requests for prose, tables, retries and optional analysis. Each task keeps its own call budget and checkpoint.

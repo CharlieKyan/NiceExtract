@@ -147,10 +147,25 @@ def validate_compiled_task(task: TaskSpec) -> None:
         raise ValueError("Prepared field types must preserve the user's declarations and identify model suggestions.")
 
 
-def compile_task(*, prompt_description: str, field_list: dict[str, str], examples=None, field_types=None) -> TaskSpec:
+def compile_task(*, prompt_description: str | None = None, field_list=None, columns=None, row_definition=None,
+                 examples=None, field_types=None) -> TaskSpec:
     """Compile the declared scope without semantic inference or model calls."""
+    formal = columns is not None or row_definition is not None or prompt_description is None
+    if columns is not None:
+        if field_list is not None:
+            raise TaskValidationError("Pass columns or field_list, not both.")
+        field_list = columns
+    if isinstance(field_list, (tuple, list)):
+        if (not all(isinstance(name, str) and name.strip() for name in field_list)
+                or len(set(field_list)) != len(field_list)):
+            raise TaskValidationError("columns must contain distinct nonblank names.")
+        field_list = {name: name for name in field_list}
+    if prompt_description is None:
+        prompt_description = "Extract the requested attributes with original source evidence for each observation."
     materials = _validate(TaskInputMaterials, {
         "prompt_description": prompt_description, "field_list": field_list,
+        "row_definition": row_definition,
+        "compiler_revision": "formal-rows-v1" if formal else "simple-observation-v1",
         "examples": [] if examples is None else examples,
         "field_types": {} if field_types is None else field_types,
     })
@@ -163,10 +178,11 @@ def compile_task(*, prompt_description: str, field_list: dict[str, str], example
 
 
 def resolve_task(task: TaskSpec | dict[str, Any] | None = None, *,
-                 prompt_description=None, field_list=None, examples=None, field_types=None) -> TaskSpec:
+                 prompt_description=None, field_list=None, examples=None, field_types=None,
+                 columns=None, row_definition=None) -> TaskSpec:
     """Accept exactly one legacy/compiled task or one set of simple inputs."""
     if task is not None:
-        if any(value is not None for value in (prompt_description, field_list, examples, field_types)):
+        if any(value is not None for value in (prompt_description, field_list, examples, field_types, columns, row_definition)):
             raise TaskValidationError("Pass task or prompt_description/field_list/examples, not both")
         if isinstance(task, TaskSpec):
             return _validate(TaskSpec, task.model_dump(mode="python"))
@@ -176,14 +192,19 @@ def resolve_task(task: TaskSpec | dict[str, Any] | None = None, *,
             if any(name in task for name in ("prompt_description", "field_list", "examples")):
                 raise TaskValidationError("Do not mix record_types with simple task inputs")
             return _validate(TaskSpec, task)
+        if "columns" in task or "row_definition" in task or "field_list" in task and "prompt_description" not in task:
+            allowed = {"columns", "row_definition", "prompt_description", "field_list", "field_types", "examples"}
+            if task.keys() - allowed:
+                raise TaskValidationError("Unexpected key in the column task.")
+            return compile_task(**task)
         if "field_list" in task or "prompt_description" in task or "examples" in task:
             inputs = _validate(SimpleTaskInput, task)
             return compile_task(**inputs.model_dump(mode="python"))
         return _validate(TaskSpec, task)
-    if prompt_description is None or field_list is None:
-        raise TaskValidationError("Provide task, or both prompt_description and field_list; examples are optional")
+    if field_list is None and columns is None:
+        raise TaskValidationError("Provide task, columns or field_list; examples are optional")
     return compile_task(prompt_description=prompt_description, field_list=field_list, examples=examples,
-                        field_types=field_types)
+                        field_types=field_types, columns=columns, row_definition=row_definition)
 
 
 def task_from_json(text: str) -> TaskSpec:
@@ -197,7 +218,7 @@ def task_from_json(text: str) -> TaskSpec:
             "measurement_groups", "value_field", "unit_field", "input_materials",
             "input_version", "compiler_revision", "prompt_description", "field_list",
             "examples", "text", "extractions", "field", "entity", "unit", "conditions", "quotes",
-            "field_types", "kind", "shapes", "source",
+            "field_types", "kind", "shapes", "source", "role", "columns", "row_definition",
         })
     except JSONValidationError as exc:
         error = exc.diagnostic["errors"][0]

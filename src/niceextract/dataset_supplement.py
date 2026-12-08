@@ -83,13 +83,13 @@ def _open_ledger(path, document):
     return db
 
 
-def _reserve(db, job, provider, maximum):
+def _reserve(db, job, provider, maximum, retry_failed=True):
     """Commit a credit before dispatch; concurrent clients and interrupted calls retain their costs."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM attempts WHERE job=? AND provider=? "
                          "ORDER BY id DESC LIMIT 1", (job, provider)).fetchone()
-        if row and row[0] in {"complete", "started", "uncertain"}:
+        if row and (not retry_failed or row[0] in {"complete", "started", "uncertain"}):
             return None
         used, = db.execute("SELECT COALESCE(SUM(calls), 0) FROM attempts").fetchone()
         if used >= maximum:
@@ -99,9 +99,18 @@ def _reserve(db, job, provider, maximum):
 
 
 def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
+    statements = pack["kind"] in {"qualitative_statements", "source_findings"}
+    if pack["kind"] == "source_findings":
+        from .dataset_statement_review import DISCOVERY_INSTRUCTIONS, SourceFindings, checked_statements
+        instructions, schema = DISCOVERY_INSTRUCTIONS, SourceFindings.model_json_schema()
+    elif statements:
+        from .dataset_statement_review import INSTRUCTIONS, Statements, checked_statements
+        instructions, schema = INSTRUCTIONS, Statements.model_json_schema()
+    else:
+        instructions, schema = _INSTRUCTIONS, Review.model_json_schema()
     request = ExtractionRequest(chunk_id=job, messages=[
-        {"role": "system", "content": _INSTRUCTIONS + "\nResponse schema: " + _json(Review.model_json_schema())},
-        {"role": "user", "content": _json(pack)}], output_schema=Review.model_json_schema())
+        {"role": "system", "content": instructions + "\nResponse schema: " + _json(schema)},
+        {"role": "user", "content": _json(pack)}], output_schema=schema)
     usage, calls = {}, 1
     try:
         raw = backend.generate(request)
@@ -110,6 +119,14 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
         can_retry = (isinstance(exc, BackendError) and exc.retryable
                      and (exc.http_diagnostics or {}).get("request_outcome") != "unknown")
         state, detail = ("failed" if can_retry else "uncertain"), type(exc).__name__
+        if isinstance(exc, BackendError):
+            diagnostics = exc.http_diagnostics or {}
+            detail = {"reason": "BackendError", "code": exc.code, "http_status": exc.status_code}
+            for name in ("phase", "request_outcome", "model_post_attempts"):
+                if name in diagnostics:
+                    detail[name] = diagnostics[name]
+            if diagnostics.get("request_outcome") == "not_sent":
+                state = "failed"
     else:
         try:
             response = BackendResponse.model_validate(raw)
@@ -117,7 +134,8 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
             usage = {redact_text(key, secrets): value for key, value in usage.items()}
             if calls != 1:
                 raise ValueError("backend_hidden_retry")
-            detail = validate_response(source, pack, response.text, conflicts)
+            detail = checked_statements(source, pack, response.text) if statements else validate_response(
+                source, pack, response.text, conflicts)
             serialized = _json(detail)
             if redact_text(serialized, secrets) != serialized:
                 # Reject instead of masking decision text, which could make an exact citation
@@ -131,13 +149,28 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
     with db:
         if isinstance(detail, str):
             detail = redact_text(detail, secrets)
+        elif isinstance(detail, dict):
+            detail = {k: redact_text(v, secrets) if isinstance(v, str) else v for k, v in detail.items()}
         db.execute("UPDATE attempts SET state=?, detail=?, usage=?, calls=? WHERE id=?",
                    (state, _json(detail), _json(usage), calls, reservation))
     if calls > 1:
         raise ValueError("Supplement backend violated its single-attempt contract; actual attempts are recorded.")
 
 
-def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, backend=None, secrets=()) -> dict:
+def supplement_provider(backend):
+    if backend is None:
+        return None
+    adapter_type = type(backend)
+    module = _LEDGER_MODULES.get(adapter_type, adapter_type.__module__)
+    return digest([module, adapter_type.__qualname__, getattr(backend, "name", None),
+                   getattr(backend, "base_url", None), getattr(backend, "model", None),
+                   getattr(backend, "provider_options", None), getattr(backend, "structured_output", None),
+                   getattr(backend, "cache_identity", None)])
+
+
+def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, backend=None, secrets=(),
+                   statements=False, discovery=False, dispatch_limit=None, retry_failed=True,
+                   previous_windows=None) -> dict:
     """Review difficult relations and source gaps; return a separate model-attributed sidecar.
 
     The SQLite ledger is specific to one document. The cap counts every dispatch across
@@ -158,31 +191,48 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
     if backend is not None and (getattr(backend, "max_attempts", 1) != 1
                                 or getattr(backend, "name", None) == "automatic"):
         raise ValueError("Supplement review requires a single-attempt backend without routing or internal retries.")
-    adapter_type = type(backend)
-    module = _LEDGER_MODULES.get(adapter_type, adapter_type.__module__)
-    provider = digest([module, adapter_type.__qualname__, getattr(backend, "name", None),
-                       getattr(backend, "base_url", None), getattr(backend, "model", None),
-                       getattr(backend, "provider_options", None), getattr(backend, "structured_output", None),
-                       getattr(backend, "cache_identity", None)]) if backend is not None else None
+    provider = supplement_provider(backend)
+    if dispatch_limit is not None and (type(dispatch_limit) is not int or dispatch_limit < 0):
+        raise ValueError("dispatch_limit must be a nonnegative integer.")
+    if statements and discovery:
+        raise ValueError("Choose one supplement protocol.")
     conflicts = {frozenset((r["source_id"], r["target_id"])) for r in dataset.get("lineage", {}).get("relations", [])
                  if r["predicate"] == "different_from"}
     jobs, oversized, decisions, failures, pending = [], set(), [], [], []
     usage = Counter()
     document_id = dataset["document_id"]
     with closing(_open_ledger(ledger_path, digest([document_id, source_hash]))) as db:
-        for pack in review_packs(dataset, source):
-            job = "supplement-" + digest([PROTOCOL_VERSION, pack, sorted(sorted(c) for c in conflicts)])[:32]
+        if discovery or statements:
+            from .dataset_statement_review import statement_packs
+            packs = statement_packs(dataset, source, discovery=discovery)
+        else:
+            packs = review_packs(dataset, source)
+        windows = {}
+        if previous_windows is not None:
+            if not (discovery or statements):
+                raise ValueError("Source window ordering requires a source reading protocol.")
+            known = {tuple(pair) for pair in previous_windows}
+            def window(pack):
+                return pack["sentences"][0]["start"], pack["sentences"][-1]["end"]
+            packs = sorted(packs, key=lambda pack: window(pack) in known)
+        dispatched = 0
+        protocol = "source-findings-v1" if discovery else "statement-review-json-v2" if statements else PROTOCOL_VERSION
+        for pack in packs:
+            job = "supplement-" + digest([protocol, pack, sorted(sorted(c) for c in conflicts)])[:32]
             jobs.append(job)
+            if previous_windows is not None:
+                windows[job] = window(pack)
             serialized = _json(pack)
             if redact_text(serialized, secrets) != serialized:
                 raise ValueError("A supplement packet contains a configured credential.")
             if len(serialized) > 48000:
                 oversized.add(job)
                 continue
-            if max_calls:
-                reservation = _reserve(db, job, provider, max_calls)
+            if max_calls and (dispatch_limit is None or dispatched < dispatch_limit):
+                reservation = _reserve(db, job, provider, max_calls, retry_failed)
                 if reservation is not None:
                     _review(db, reservation, job, pack, backend, source, conflicts, secrets)
+                    dispatched += 1
         rows = db.execute("SELECT id,job,provider,state,detail,usage,calls FROM attempts ORDER BY id").fetchall()
     active = set(jobs)
     latest = {}
@@ -197,12 +247,16 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
             decisions.extend({**entry, "job_id": job, "attempt": number, "provider_id": adapter}
                              for entry in json.loads(payload))
         else:
+            failure = json.loads(payload) if payload else "reserved_without_confirmed_outcome"
             failures.append({"job_id": job, "attempt": number, "state": state, "provider_id": adapter,
-                             "reason": json.loads(payload) if payload else "reserved_without_confirmed_outcome"})
+                             **(failure if isinstance(failure, dict) else {"reason": failure})})
     for job in jobs:
         if latest.get(job) != "complete":
             pending.append({"job_id": job, "reason": "packet_size_limit" if job in oversized
                             else latest.get(job, "not_dispatched")})
-    return {"protocol_version": PROTOCOL_VERSION, "document_id": document_id, "source_sha256": source_hash,
+    report = {"protocol_version": PROTOCOL_VERSION, "document_id": document_id, "source_sha256": source_hash,
             "max_calls": max_calls, "attempts_used": sum(row[6] for row in rows), "usage": dict(usage),
             "decisions": decisions, "failures": failures, "pending": pending}
+    if previous_windows is not None:
+        report["attempted_windows"] = [list(windows[job]) for job in latest]
+    return report

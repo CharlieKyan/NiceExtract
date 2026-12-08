@@ -56,7 +56,7 @@ def test_bearing_under_motor_retains_direct_object_and_explanation(tmp_path, cap
     assert "下属 | Bearing B7" in capsys.readouterr().out
     assert main(["query-dataset", "--dataset", str(path), "--subject", "motor M4", "--self-only"]) == 0
     assert not capsys.readouterr().out
-    assert "The named bearing is installed in motor M4." in (path / "main.csv").read_text("utf-8-sig")
+    assert "The named bearing is installed in motor M4." in (path / "main.annotated.csv").read_text("utf-8-sig")
 
 
 def test_bearing_temperature_cannot_fill_whole_machine_mean():
@@ -139,7 +139,7 @@ def test_unmapped_row_subject_has_its_own_csv_column_and_decisive_link_needs_no_
                      backend_identity="decisive-reading", table_subject="Named motors", observation_protocol="source-v2")
     assert result.analysis["budget"]["reserved"] == 0 and len(backend.requests) == 1
     path = save_dataset(result.dataset, tmp_path / "delivery")
-    with (path / "main.csv").open(encoding="utf-8-sig", newline="") as stream:
+    with (path / "main.annotated.csv").open(encoding="utf-8-sig", newline="") as stream:
         row, = csv.DictReader(stream)
     assert (row["主表主体"], row["直接对象"], row["temperature"]) == ("motor M4", "Bearing B7", "60")
 

@@ -37,6 +37,7 @@ from .run_output import prepare_run_directory, save_run_result
 from .registry import BackendRegistry, default_registry
 from .automatic import AutomaticBackend, ModelConnection, build_automatic_backend
 from .task_input import task_summary
+from .output_names import article_names, article_title, batch_name, main_table, table_names, task_file_label
 
 
 def _output_token_limit(value: str) -> int | str:
@@ -72,6 +73,8 @@ def _parser() -> argparse.ArgumentParser:
     assemble.add_argument("--result", type=Path, help="Override the result.json path")
     assemble.add_argument("--analysis", type=Path, help="Override the analysis.json path")
     assemble.add_argument("--reading-review", type=Path, help="Apply saved source-grounded reading decisions to the frozen observations")
+    assemble.add_argument("--organize-subjects", action="store_true", help="Organize a historical run into concrete-subject rows")
+    assemble.add_argument("--subject-decisions", type=Path, help="Optional JSON list of source-bound identity decisions")
     assemble.add_argument("--raw-only", action="store_true", help="Explicitly assemble from raw candidates without analysis")
     assemble.add_argument("--dataset-config", type=Path, help="JSON with row subject, identity options and field policies")
 
@@ -91,6 +94,7 @@ def _parser() -> argparse.ArgumentParser:
     supplement.add_argument("--max-calls", type=int, required=True, help="Cumulative generation limit, including previous attempts")
     supplement.add_argument("--model-id", help="Built-in provider:model preset; required with a positive budget")
     supplement.add_argument("--env-file", type=Path, help="Explicit credentials file")
+    supplement.add_argument("--statements-out", type=Path, help="Review qualitative findings and write a new source-bound reading-review JSON")
 
     jev = commands.add_parser("review-dataset", help="Score every pending observation using local Intern-Decision-4B and write a new final table")
     jev.add_argument("--input", required=True, type=Path, help="Original UTF-8 source")
@@ -99,6 +103,9 @@ def _parser() -> argparse.ArgumentParser:
     jev.add_argument("--output-dir", required=True, type=Path, help="Fresh final dataset directory outside the baseline")
     jev.add_argument("--ledger", type=Path, help="Reusable local .sqlite ledger; defaults to a sibling of the output")
     jev.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    jev.add_argument("--jev-trial-axis", action="append", default=[],
+                     choices=("direct_owner", "row_subject", "field_fit", "same_measurement", "shared_scope"),
+                     help="Include this axis in the experimental decisions report of a formal dataset")
 
     review = commands.add_parser("export-review", help="Export compact expert review rows from an existing result; no model calls")
     review.add_argument("--input", type=Path, required=True, help="Saved result.json or its run directory")
@@ -123,14 +130,26 @@ def _parser() -> argparse.ArgumentParser:
     d1.add_argument("--output", type=Path, help="Write archive JSON here instead of printing it")
 
     live = commands.add_parser("extract", help="Extract UTF-8 text or Markdown using a configured model")
-    live.add_argument("--input", type=Path, action="append", required=True, help="PDF, UTF-8 .txt/.md, or a directory; repeat for several inputs")
+    live.add_argument("--input", type=Path, action="append", help="PDF, UTF-8 .txt/.md, or a directory; repeat for several inputs")
+    live.add_argument("--project", type=Path, help="Run the documents and individual budgets in a project JSON file")
+    live.add_argument("--passes", type=int, default=1, metavar="N",
+                      help="Maximum reading rounds including the initial extraction (default: 1)")
+    live.add_argument("--pass-calls", type=int, metavar="N",
+                      help="Maximum additional requests per rereading round; 0 only rebuilds the final table")
+    live.add_argument("--pass-read-timeout", type=float, metavar="SECONDS",
+                      help="HTTP read timeout for supplemental rounds only (default: inherit extraction timeout)")
+    live.add_argument("--pass-mode", choices=("discovery", "statements"), default="discovery",
+                      help="Look for missing values and findings, or use the qualitative-only reread")
+    live.add_argument("--final-dataset-config", type=Path,
+                      help="Row options for the final research table after all requested rounds")
     live.add_argument("--recursive", action="store_true", help="Include source files in subdirectories")
     live.add_argument("--mineru-executable", type=Path, help="MinerU 3.4.4 executable in the PDF environment")
     live.add_argument("--pdf-backend", choices=("pipeline", "hybrid-engine", "auto"), default="pipeline",
                       help="Use the CPU pipeline by default; select hybrid-engine for GPU parsing")
     live.add_argument("--ocr-language", default="ch", help="MinerU OCR language")
     live.add_argument("--pdf-method", choices=("auto", "ocr", "txt"), default="auto")
-    live.add_argument("--task", type=Path, action="append", required=True,
+    live.add_argument("--table-name", help="Table label in output directory names (one task)")
+    live.add_argument("--task", type=Path, action="append",
                       help="Task JSON (field list or TaskSpec); repeat to run each target table on every input")
     live.add_argument("--max-concurrency", type=int,
                       help="Maximum simultaneous model requests across all inputs, tasks and chunks (default: single 1, multiple 4)")
@@ -256,7 +275,7 @@ def _write(payload: dict, output: Path | None, *, announce: bool = True) -> None
             print(f"Wrote {output}", file=sys.stderr)
 
 
-def _default_outputs(args: argparse.Namespace) -> Path | None:
+def _default_outputs(args: argparse.Namespace, naming_trace: RunTrace) -> Path | None:
     if args.output_dir is not None:
         if any(value is not None for value in (args.output, args.report, args.log_dir)):
             raise ConfigurationError("--output-dir cannot be combined with --output, --report or --log-dir.")
@@ -267,10 +286,12 @@ def _default_outputs(args: argparse.Namespace) -> Path | None:
         return directory
     if args.output is not None:
         return
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
     source_directory = args.input.resolve().parent
     root = source_directory.parent if source_directory.name.casefold() == "inputs" else source_directory
-    directory = root / "outputs" / stamp
+    parent = root / "outputs"
+    label = naming_trace._mask_text(args.table_name or task_file_label(args.task))
+    directory = parent / batch_name([label], article=naming_trace._mask_text(article_title(args.input)),
+                                    parent=parent)
     args.output = directory / "result.json"
     if args.report is None:
         args.report = directory / "report.md"
@@ -291,7 +312,7 @@ def _check_output_paths(args: argparse.Namespace, *, require_parents: bool = Tru
         protected.add(args.env_file.resolve())
     if args.config is not None:
         protected.add(args.config.resolve())
-    for name in ("mineru_content_list", "structure_hints", "dataset_config"):
+    for name in ("mineru_content_list", "structure_hints", "dataset_config", "final_dataset_config"):
         path = getattr(args, name, None)
         if path is not None:
             protected.add(path.resolve())
@@ -312,7 +333,8 @@ def _resume_command(args: argparse.Namespace, checkpoint: Path) -> str:
     import shlex
 
     command = [str(Path(sys.executable).resolve()), "-m", "niceextract", "extract"]
-    omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax", "check", "input_origin"}
+    omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax",
+               "check", "input_origin", "compiled_task", "row_options"}
     for name, value in vars(args).items():
         if name in omitted or value is None:
             continue
@@ -336,6 +358,9 @@ def _resume_command(args: argparse.Namespace, checkpoint: Path) -> str:
         directory = args.output_dir.resolve()
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
         destination = directory.with_name(f"{directory.name}-resume-{stamp}")
+        if os.name == "nt" and len(str(destination).encode("utf-16-le")) // 2 + 84 > 259:
+            # Keep enough room for the resumed run's nested diagnostics.
+            destination = directory.with_name("r-" + stamp[-8:])
         command.extend(["--output-dir", str(destination)])
     if any(any(ord(ch) < 32 for ch in part) for part in command):
         return "Resume command unavailable: an argument contains control characters; use the saved checkpoint path."
@@ -486,6 +511,14 @@ def _offline_decisions(args: argparse.Namespace) -> int:
     return code
 
 
+def _show_readable_table(directory):
+    for name in ("annotation.json", "annotation.partial.json"):
+        path = directory / name
+        if path.is_file():
+            print("Readable main table:", path)
+            return
+
+
 def _dataset_summary(dataset: dict) -> str:
     rows = dataset["lineage"]["rows"]
     confirmed = sum(row["delivery"] == "confirmed" for row in rows)
@@ -506,6 +539,8 @@ def _supplement_dataset(args: argparse.Namespace, registry: BackendRegistry | No
                  args.env_file, args.dataset_config]
     if ledger.suffix.lower() != ".sqlite" or ledger in [path.resolve() for path in protected if path is not None]:
         raise ConfigurationError("Use a separate .sqlite path for the supplement ledger.")
+    if args.statements_out and args.statements_out.exists():
+        raise ConfigurationError("Choose a new path for --statements-out.")
     data = assemble_from_files(args.input, args.run_dir, raw_only=args.raw_only, **load_dataset_options(args.dataset_config))
     source = args.input.read_bytes().decode("utf-8")
     backend = None
@@ -518,9 +553,15 @@ def _supplement_dataset(args: argparse.Namespace, registry: BackendRegistry | No
     import sqlite3
     try:
         report = run_supplement(data, source, ledger_path=ledger, max_calls=args.max_calls,
-                                backend=backend, secrets=trace._secrets)
+                                backend=backend, secrets=trace._secrets, statements=bool(args.statements_out))
     except sqlite3.Error as exc:
         raise ConfigurationError("Could not access the supplement ledger.") from exc
+    if args.statements_out:
+        readings = [{**{k: v for k, v in d.items() if k not in {"attempt", "provider_id", "job_id"}},
+                     "review_job_id": d["job_id"], "review_provider_id": d["provider_id"]} for d in report["decisions"]]
+        with args.statements_out.open("x", encoding="utf-8") as stream:
+            json.dump({"source_sha256": data["source_sha256"], "reviewed_by": args.model_id or "saved statement review",
+                       "readings": readings}, stream, ensure_ascii=False, indent=2)
     print(trace._mask_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)))
     unresolved_failures = {entry["job_id"] for entry in report["failures"]} & {
         entry["job_id"] for entry in report["pending"]}
@@ -532,6 +573,8 @@ def _prepare_task(args, registry, environment, command_trace):
     task = load_task(args.task)
     if not task.input_materials:
         raise ConfigurationError("prepare-task requires a field_list task.")
+    from .dataset_io import run_row_options
+    row_options = run_row_options(task, None, None)
     missing = missing_types(task)
     backend = config = None
     key = None
@@ -553,6 +596,8 @@ def _prepare_task(args, registry, environment, command_trace):
     (args.output_dir / "task.json").write_text(prepared.model_dump_json(indent=2), encoding="utf-8")
     receipt = {"calls_reserved": int(bool(missing)), "model_id": args.model_id if missing else None,
                "user_fields": list(task.input_materials.field_types), "model_fields": missing}
+    if row_options is not None:
+        receipt["row_contract"] = row_options
     (args.output_dir / "preparation.json").write_text(trace._mask_text(json.dumps(receipt, ensure_ascii=False, indent=2)), encoding="utf-8")
     trace.finish(receipt)
     print(trace._mask_text(f"Prepared {args.output_dir / 'task.json'}; model calls reserved: {receipt['calls_reserved']}"))
@@ -573,8 +618,18 @@ def _pdf_options(args):
                 language=args.ocr_language, method=args.pdf_method, offline=args.check)
 
 
+def _output_environment(args, trace):
+    environment = load_env_file(args.env_file) if args.env_file else os.environ
+    trace.add_env_secrets(os.environ, args.api_key_env, args.fallback_api_key_env)
+    trace.add_env_secrets(environment, args.api_key_env, args.fallback_api_key_env)
+    if args.config is not None and args.profile is not None:
+        profile = load_profile(args.config, args.profile)
+        trace.add_env_secrets(environment, profile.get("api_key_env"))
+    return environment
+
+
 def _multiple_extract(args, registry, limit: int, sources, batch_trace: RunTrace) -> int:
-    from .parallel_runtime import job_directory, run_jobs
+    from .parallel_runtime import run_jobs
     from .input_paths import load_source, write_batch, default_path_output, needs_attention
 
     inputs, tasks = args.input, args.task
@@ -584,18 +639,29 @@ def _multiple_extract(args, registry, limit: int, sources, batch_trace: RunTrace
         raise ConfigurationError("To resume, select the one --input and --task belonging to the saved checkpoint.")
     if len(inputs) > 1 and (args.mineru_content_list or args.structure_hints):
         raise ConfigurationError("Source-specific structure sidecars require a single --input.")
-    environment = load_env_file(args.env_file) if args.env_file else os.environ
-    batch_trace.add_env_secrets(environment, args.api_key_env, args.fallback_api_key_env)
-    if args.config is not None and args.profile is not None:
-        profile = load_profile(args.config, args.profile)
-        batch_trace.add_env_secrets(environment, profile.get("api_key_env"))
+    environment = _output_environment(args, batch_trace)
     directory = args.output_dir
     has_pdf = any(path.suffix.lower() == ".pdf" for path in inputs)
-    if (sources.folder or has_pdf) and directory is None:
-        directory = default_path_output(args.input_origin)
-    root = prepare_run_directory(directory) if directory is not None else None
-    if root is not None:
-        write_batch(root, sources, [], trace=batch_trace)
+    labels = [batch_trace._mask_text(args.table_name or task_file_label(task)) for task in tasks]
+    tables = table_names(labels)
+    if directory is None:
+        root = default_path_output(args.input_origin, labels)
+        root.mkdir(parents=True, exist_ok=False)
+    else:
+        root = prepare_run_directory(directory)
+    titles = {p: batch_trace._mask_text(article_title(p)) for p in inputs}
+    articles = article_names(inputs, titles=titles, parent=root, child_names=tables)
+    write_batch(root, sources, [], trace=batch_trace)
+    from .dataset_io import load_dataset_options, run_row_options
+    shared_options = load_dataset_options(args.dataset_config) if args.dataset_config else None
+    task_inputs = {}
+    for task_path in tasks:
+        try:
+            compiled = load_task(task_path)
+            contract = run_row_options(compiled, shared_options, args.table_subject)
+            task_inputs[task_path] = (compiled, contract, None)
+        except (NiceExtractError, OSError, ValueError) as exc:
+            task_inputs[task_path] = (None, None, str(exc))
     key_lock = threading.Lock()
     entered_key = None
 
@@ -609,18 +675,20 @@ def _multiple_extract(args, registry, limit: int, sources, batch_trace: RunTrace
 
     def prepare(di):
         if inputs[di].suffix.lower() == ".pdf":
-            return load_source(inputs[di], root / f"document-{di + 1:04d}" / "source", **_pdf_options(args))
+            return load_source(inputs[di], root / articles[di] / "source", **_pdf_options(args))
         return None
 
     def run_one(di, ti, source=None):
         item = argparse.Namespace(**vars(args))
         item.input, item.task = inputs[di], tasks[ti]
+        item.compiled_task, item.row_options, error = task_inputs[item.task]
+        if error:
+            return {"input": str(item.input), "task": str(item.task), "exit_code": 1, "output_dir": None, "error": error}
         item.max_concurrency = limit
-        if root is not None:
-            item.output_dir = job_directory(root, di, ti)
+        item.output_dir = root / articles[di] / tables[ti]
         plans = []
         errors = []
-        tables = []
+        fallbacks = []
         document = None
         if source is not None:
             try:
@@ -633,18 +701,18 @@ def _multiple_extract(args, registry, limit: int, sources, batch_trace: RunTrace
                         "output_dir": None, "error": f"Source preparation: {type(exc).__name__}"}
         try:
             code = _run_command(item, registry, plans=plans, prompt_key=prompt_once,
-                                prepared=document, errors=errors, fallback_summary=tables,
+                                prepared=document, errors=errors, fallback_summary=fallbacks,
                                 batch_trace=batch_trace, batch_environment=environment)
         except Exception as exc:
             # Third-party backends may include credentials in exception messages.
             errors.append(type(exc).__name__)
             code = 1
-        row = {"input": str(item.input), "task": str(item.task), "exit_code": code,
+        row = {"input": str(item.input), "task": str(item.task), "table_label": labels[ti], "exit_code": code,
                "output_dir": str(item.output.parent) if item.output else None}
         if plans:
             row["plan"] = plans[0]
-        if tables:
-            row["table_fallbacks"] = tables
+        if fallbacks:
+            row["table_fallbacks"] = fallbacks
         if code:
             row["error"] = errors[0] if errors else {
                 2: "Extraction or analysis failed; see the saved diagnostics.",
@@ -653,18 +721,23 @@ def _multiple_extract(args, registry, limit: int, sources, batch_trace: RunTrace
             }.get(code, "Job failed; see the saved diagnostics.")
         return row
 
-    results = run_jobs(len(inputs), len(tasks), limit, run_one, prepare=prepare if has_pdf else None)
-    if root is not None:
-        write_batch(root, sources, [{k: v for k, v in row.items() if k != "plan"} for row in results], trace=batch_trace)
+    prepare_pdf = has_pdf and any(error is None for _, _, error in task_inputs.values())
+    results = run_jobs(len(inputs), len(tasks), limit, run_one, prepare=prepare if prepare_pdf else None)
+    for row in results:
+        row["article_title"] = titles[Path(row["input"])]
+        if not args.check:
+            row.update(main_table(row["output_dir"], passes=args.passes > 1 or args.final_dataset_config is not None))
+    write_batch(root, sources, [{k: v for k, v in row.items() if k != "plan"} for row in results],
+                table_label=args.table_name, trace=batch_trace)
     attention = batch_trace._mask(needs_attention(results))
     if args.check:
         print(json.dumps({"mode": "local_check", "network_calls": 0, "max_concurrency": limit,
                           "job_count": len(results), "jobs": batch_trace._mask(results),
                           "needs_attention": attention,
                           "skipped": batch_trace._mask(sources.skipped)}, ensure_ascii=False, indent=2))
-    elif args.progress != "quiet" and root is not None:
+    elif args.progress != "quiet":
         print(f"Batch: {len(results)} job(s), {len(attention)} need attention. "
-              f"See {batch_trace._mask_text(str(root / 'batch-inputs.json'))}", file=sys.stderr)
+              f"See {batch_trace._mask_text(str(root / 'index.html'))}", file=sys.stderr)
     for row in attention:
         print(f"input={row['input']}  task={row['task']}  exit={row['exit_code']}  output={row['output_dir']}", file=sys.stderr)
         if row.get("error"):
@@ -676,14 +749,33 @@ def _multiple_extract(args, registry, limit: int, sources, batch_trace: RunTrace
 
 
 def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = None) -> int:
-    args = _parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    parser = _parser()
+    args = parser.parse_args(argv)
     if args.command != "extract":
         return _run_command(args, registry)
+    if args.passes < 1:
+        parser.error("--passes must be at least 1 (the initial extraction).")
+    if args.pass_calls is not None and args.pass_calls < 0:
+        parser.error("--pass-calls must be zero or greater.")
+    if args.pass_read_timeout is not None and not 0 < args.pass_read_timeout <= 600:
+        parser.error("--pass-read-timeout must be greater than zero and at most 600 seconds.")
+    if args.project is None and not (args.input and args.task):
+        parser.error("extract requires --input and --task, or --project.")
+    if args.table_name is not None and (not args.table_name.strip() or len(args.task or []) != 1):
+        parser.error("--table-name requires exactly one task and a nonempty table label.")
     from .parallel_runtime import run_scope, validate_concurrency
 
     batch_trace = RunTrace(None)
     batch_trace.add_env_secrets(os.environ, args.api_key_env, args.fallback_api_key_env)
     try:
+        if args.project is not None:
+            if any(arg.startswith("-") and arg.partition("=")[0] not in {"--project", "--passes", "--check"}
+                   for arg in argv):
+                raise ConfigurationError("Only --passes and --check can override a project. Put other options in the project file.")
+            from .extract_project import run_project
+            return run_project(args.project, passes=args.passes, check=args.check,
+                               run_command=lambda command: main(command, registry=registry), trace=batch_trace)
         from .input_paths import discover_inputs
         args.input_origin = args.input[0]
         sources = discover_inputs(args.input, args.recursive, exclude=args.output_dir)
@@ -699,7 +791,7 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
             with run_scope(args.max_concurrency):
                 return _run_command(args, registry)
         return _run_command(args, registry)
-    except (ConfigurationError, OSError) as exc:
+    except (ConfigurationError, OSError, ValueError) as exc:
         print(batch_trace._mask_text(f"niceextract: {exc}"), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -710,6 +802,44 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
 def _table_fallback_message(table):
     page = f" page={table['page']}" if table.get("page") is not None else ""
     return f"{table['table_id']}{page}  {table['reason']}  route={table['route']}"
+
+
+def _finish_passes(args, text, final_options, calls_per_pass, registry, config, api_key, secrets):
+    from .diagnostics import redact_text
+    from .extraction_passes import run_extraction_passes
+    from .execution import _checkpoint_path
+
+    run = args.output.resolve().parent
+    source = args.input
+    if source.suffix.lower() == ".pdf":
+        source = run / "source" / "source.md"
+        if not source.is_file():  # Multi-task PDF jobs share the prepared document.
+            source = run.parent / "source" / "source.md"
+        if source.read_bytes().decode("utf-8") != text:
+            raise ConfigurationError("Prepared PDF text differs from the original extraction.")
+    ledger = None
+    if args.resume:
+        original = _checkpoint_path(args.resume).parents[2] / "passes"
+        receipt = original / "pass-config.json"
+        # All continuations share reservations, even if an earlier worker was interrupted.
+        if receipt.is_file():
+            ledger = Path(json.loads(receipt.read_bytes())["ledger"])
+    backend = None
+    if args.passes > 1 and calls_per_pass:
+        settings = {"max_attempts": 1, "format_retries": 0}
+        if args.pass_read_timeout is not None:
+            settings["read_timeout"] = args.pass_read_timeout
+        backend = (registry or default_registry()).create(
+            config.adapter, config=config.model_copy(update=settings),
+            api_key=api_key, trace=None)
+    summary = run_extraction_passes(source, run, output_dir=run / "passes", passes=args.passes,
+        calls_per_pass=calls_per_pass, mode=args.pass_mode, dataset_options=final_options, backend=backend,
+        secrets=secrets, ledger_path=ledger, raw_only=args.table_subject is None)
+    if args.progress != "quiet" or summary["status"] != "complete":
+        location = main_table(run, passes=True)["main_table"] or "unavailable"
+        print(f"Final table: {redact_text(location, secrets)} "
+              f"({summary['stop_reason']}, {summary['attempts_used']} supplemental calls)", file=sys.stderr)
+    return summary["review_status"] == "complete"
 
 
 def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared=None, errors=None,
@@ -737,17 +867,26 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             else:
                 scope = {"self": "本级", "descendant": "下属", "associated": "关联", "pending": "归属待定"}
                 for item in query_dataset(dataset, args.subject, **filters):
-                    print(f"{scope[item['query_scope']]} | {item['entity']} | {item['field']} | "
-                          f"{item['value']} {item.get('unit') or ''} | {item['observation_id']}")
+                    subject = (item.get("research_subject") or {}).get("direct_label") or item["entity"]
+                    notes = [n["text"] for n in item.get("research_notes", ())]
+                    line = (f"{scope[item['query_scope']]} | {subject} | {item['field']} | "
+                            f"{item['value']} {item.get('unit') or ''} | {item['observation_id']}")
+                    print(" | ".join([line, *notes]))
             return 0
         if args.command == "assemble-dataset":
             from .dataset_io import assemble_from_files, load_dataset_options
             options = load_dataset_options(args.dataset_config)
             if args.reading_review is not None:
                 options["reading_review"] = args.reading_review
+            if args.organize_subjects or args.subject_decisions:
+                options["organize_subjects"] = True
+            if args.subject_decisions:
+                options["subject_decisions"] = json.loads(args.subject_decisions.read_bytes().decode("utf-8-sig"),
+                                                          object_pairs_hook=_unique_object, parse_constant=_reject_constant)
             dataset = assemble_from_files(args.input, args.run_dir, result_path=args.result,
                 analysis_path=args.analysis, output_dir=args.output_dir, raw_only=args.raw_only, **options)
             print(f"Wrote {len(dataset['rows'])} rows and {len(dataset['observations'])} observations to {args.output_dir}")
+            _show_readable_table(args.output_dir)
             print(_dataset_summary(dataset))
             return 0
         if args.command == "review-dataset":
@@ -763,11 +902,12 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             try:
                 output, report = review_dataset(args.input, args.dataset, args.output_dir,
                                                 LocalJev(checkpoint, device=args.device),
-                                                ledger_path=args.ledger, progress=notify)
+                                                ledger_path=args.ledger, progress=notify, trial_axes=args.jev_trial_axis)
             except (sqlite3.Error, RuntimeError) as exc:
                 raise ConfigurationError(f"Local Jev review stopped; completed ledger entries can be reused: {exc}") from exc
             print(f"Wrote {output} | rows {report['baseline_rows']} -> {report['final_rows']} | scored {report['scored']}/{report['queued']} | "
                   f"cached {report['cached']} | errors {report['errors']}")
+            _show_readable_table(output)
             return 2 if report["errors"] else 0
         if args.command == "export-review":
             return _export_review(args)
@@ -804,7 +944,19 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             _write(payload, args.output)
             return 0
 
-        default_directory = _default_outputs(args)
+        naming_trace = batch_trace or RunTrace(None)
+        if args.output_dir is None and args.output is None:
+            batch_environment = _output_environment(args, naming_trace)
+        default_directory = _default_outputs(args, naming_trace)
+        multi_pass = args.passes > 1 or args.final_dataset_config is not None
+        if multi_pass:
+            run = args.output.resolve().parent
+            if (args.output.name != "result.json" or args.log_dir is None
+                    or args.log_dir.resolve() != run / "diagnostics"):
+                raise ConfigurationError("Rereading needs a saved run. Use --output-dir or omit output options.")
+            if (run / "passes").exists() or any(
+                    path and path.resolve().is_relative_to(run / "passes") for path in (args.output, args.report)):
+                raise ConfigurationError("Rereading needs a new, separate passes/ directory.")
         if args.recover_format_from is not None and args.resume is not None:
             raise ConfigurationError("Choose either --recover-format-from or --resume.")
         prior = args.resume or args.recover_format_from
@@ -869,14 +1021,27 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                                                     config_path=args.config, profile=args.profile)
             trace.add_secrets(environment.get(profile_config.api_key_env))
         trace.event("configuration", "task_validation_started")
-        task = load_task(args.task)
+        task = getattr(args, "compiled_task", None) or load_task(args.task)
         from .field_planning import inherited_preparation, account_preparation, missing_types
         preparation_receipt = None
         if args.resume:
             task, preparation_receipt = inherited_preparation(task, args.resume)
-        from .dataset_io import load_dataset_options, check_dataset_request
-        dataset_options = load_dataset_options(args.dataset_config) if args.dataset_config else None
-        check_dataset_request(task, dataset_options)
+        from .dataset_io import load_dataset_options, run_row_options
+        if hasattr(args, "row_options"):
+            dataset_options = args.row_options
+        else:
+            dataset_options = load_dataset_options(args.dataset_config) if args.dataset_config else None
+            dataset_options = run_row_options(task, dataset_options, args.table_subject, prior)
+        final_options = None
+        if multi_pass:
+            final_overrides = load_dataset_options(args.final_dataset_config) if args.final_dataset_config else {}
+            final_options = run_row_options(task, {**(dataset_options or {}), "row_policy": "research",
+                                                   **final_overrides}, args.table_subject)
+            if final_options["row_policy"] != "research":
+                raise ConfigurationError("Final pass tables require row_policy=research.")
+            if dataset_options is None and args.final_dataset_config is None:
+                # Ask for source ownership on the first read of a legacy field list too.
+                dataset_options = final_options
         trace.write_json("task.json", task.model_dump(mode="json"))
         automatic_backend = None
         automatic = (registry is None and args.base_url is not None and args.model is not None
@@ -943,6 +1108,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                            args.output.with_name(args.output.name + ".source"))
             prepared = load_source(args.input, destination, prior=prior, **_pdf_options(args))
         text = prepared.text if prepared is not None else args.input.read_bytes().decode("utf-8")
+        # Estimate a bounded number of packets from the same immutable text in check and live modes.
+        calls_per_pass = args.pass_calls if args.pass_calls is not None else max(1, (len(text) + 2999) // 3000)
         sidecars = {}
         for name in ("mineru_content_list", "structure_hints"):
             path = getattr(args, name)
@@ -1019,6 +1186,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             pending_plan = bool(registry is None and prior is None and task.statement_protocol == "source-v2"
                                 and missing_types(task))
             preparation_cost = int(pending_plan) if not preparation_receipt else preparation_receipt["calls_reserved"]
+            preparation_bound = (len(backend.routes) if pending_plan and automatic and args.max_model_calls is None
+                                 else preparation_cost)
             execution = account_preparation(execution, preparation_cost)
             if args.table_subject is not None:
                 from .pipeline import validate_analysis_request
@@ -1081,6 +1250,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                     "notice": "Local validation only; credentials, endpoint availability and model output are not verified."}
             if pending_plan or preparation_receipt:
                 plan["field_preparation"] = {"additional_calls": int(pending_plan),
+                                             "generation_reservations_upper_bound": preparation_bound,
                                              "prior_calls_reserved": preparation_receipt["calls_reserved"] if preparation_receipt else 0,
                                              "fields_needing_interpretation": missing_types(task)}
                 if pending_plan and plan["max_http_attempts_upper_bound"] is not None:
@@ -1119,7 +1289,17 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             if args.table_subject is not None or dataset_options is not None:
                 plan["dataset"] = {"output": str(args.output.resolve().parent / "dataset"),
                                    "additional_model_calls": 0}
+                if dataset_options and dataset_options.get("row_policy") in ("formal", "research"):
+                    plan["dataset"]["row_contract"] = {k: dataset_options[k] for k in (
+                        "subject_label_field", "row_subject", "context_fields", "row_policy")}
             plan["max_concurrency"] = args.max_concurrency or 1
+            if multi_pass:
+                extra = (args.passes - 1) * calls_per_pass
+                analysis_limit = args.max_analysis_calls if args.table_subject is not None else 0
+                plan["passes"] = {"max_passes": args.passes, "first_pass_included": True,
+                                  "calls_per_pass": calls_per_pass, "max_additional_calls": extra,
+                                  "mode": args.pass_mode, "combined_generation_limit":
+                                      session.state.max_model_calls + preparation_bound + analysis_limit + extra}
             trace.checked(plan)
             if plans is None:
                 print(json.dumps(trace._mask(plan), ensure_ascii=False, indent=2))
@@ -1168,7 +1348,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                 save_analysis(result.analysis, args.output.resolve().parent / "analysis", secrets=trace._secrets)
             if result.dataset is not None:
                 from .dataset_io import save_dataset
-                save_dataset(trace._mask(result.dataset), args.output.resolve().parent / "dataset")
+                save_dataset(trace._mask(result.dataset), args.output.resolve().parent / "dataset",
+                             document=trace._mask(result.source.name))
                 if args.progress != "quiet":
                     print(_dataset_summary(result.dataset), file=sys.stderr)
             if trace is not None:
@@ -1177,6 +1358,10 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             if trace.directory is not None and args.progress != "quiet":
                 print(trace._mask_text(f"Run diagnostics: {trace.directory}"), file=sys.stderr)
                 print(trace._mask_text(f"Resume checkpoint: {trace.directory / 'execution/checkpoint.json'}"), file=sys.stderr)
+        passes_complete = True
+        if multi_pass:
+            passes_complete = _finish_passes(args, text, final_options, calls_per_pass,
+                                            registry, config, api_key, trace._secrets)
         if result.format_status in ("partial_execution", "failed_execution"):
             failed_chunks = ", ".join(f"{item['chunk_id']} ({item['code']})" for item in result.chunk_failures)
             failed_chunks = trace._mask_text(failed_chunks)
@@ -1188,13 +1373,29 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                 print(trace._mask_text(f"Checkpoint: {trace.directory / 'execution/checkpoint.json'}"), file=sys.stderr)
             from .models import only_table_fallback_failures
             if (result.analysis and result.analysis["status"] != "complete" and
-                    only_table_fallback_failures(result.format_status, result.chunk_failures)):
+                    only_table_fallback_failures(result.format_status, result.chunk_failures, result.prose_gaps)):
                 from .analysis import only_analysis_review_remains
                 if not only_analysis_review_remains(result.analysis):
                     return _incomplete_analysis_exit(args, trace, result.analysis)
             return 4 if result.format_status == "partial_execution" else 2
+        if result.prose_gaps:
+            print(f"niceextract: partial extraction; {len(result.prose_gaps)} uncovered prose chunk(s). "
+                  "See result.json (prose_gaps) for source ranges and recovery state.", file=sys.stderr)
+            if trace is not None and trace.directory is not None:
+                checkpoint = trace.directory / "execution/checkpoint.json"
+                if checkpoint.is_file() and any(gap["retry_status"] == "available" for gap in result.prose_gaps):
+                    state = _read_state(json.loads(checkpoint.read_bytes()))
+                    if state.calls_used < state.max_model_calls:
+                        print(trace._mask_text(_resume_command(args, checkpoint)), file=sys.stderr)
+                    else:
+                        print(f"Cumulative budget exhausted ({state.calls_used}/{state.max_model_calls}). "
+                              "An additional recovery call requires an explicitly larger --max-model-calls.",
+                              file=sys.stderr)
+            return 4
         if result.format_status != "complete":
             print("niceextract: " + result.format_status + "; legal records saved; inspect table_results.rejections.", file=sys.stderr)
+            return 2
+        if not passes_complete:
             return 2
         if result.analysis is not None and result.analysis["status"] != "complete":
             from .analysis import is_review_only_partial

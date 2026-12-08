@@ -4,10 +4,10 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
 
 from .documents import Document
 from .errors import ConfigurationError
+from .output_names import batch_name
 
 
 @dataclass
@@ -65,8 +65,9 @@ def discover_inputs(inputs, recursive=False, *, exclude=None):
     return SourceFiles(paths, sorted(skipped, key=lambda item: item["path"]), folder)
 
 
-def default_path_output(path):
-    return Path(path).resolve().parent / "outputs" / ("extract-" + uuid4().hex[:12])
+def default_path_output(path, table_labels, *, article=None):
+    parent = Path(path).resolve().parent / "outputs"
+    return parent / batch_name(table_labels, article=article, parent=parent)
 
 
 def needs_attention(jobs):
@@ -77,7 +78,9 @@ def needs_attention(jobs):
             or job.get("status") not in (None, "complete")]
 
 
-def write_batch(root, sources, jobs, *, trace=None):
+def write_batch(root, sources, jobs, *, table_label=None, trace=None):
+    from .result_index import write_result_index
+
     payload = {"inputs": [str(p) for p in sources.paths], "skipped": sources.skipped, "jobs": jobs,
                "needs_attention": needs_attention(jobs)}
     if trace is not None:
@@ -86,6 +89,7 @@ def write_batch(root, sources, jobs, *, trace=None):
     scratch = target.with_suffix(".tmp")
     scratch.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     scratch.replace(target)
+    write_result_index(root, jobs, table_label=table_label, trace=trace)
 
 
 def load_source(path, destination, *, prior=None, offline=False, executable=None,
@@ -107,7 +111,8 @@ def load_source(path, destination, *, prior=None, offline=False, executable=None
         diagnostics = _checkpoint_path(prior).parent.parent
         run = diagnostics.parent
         candidates = [run / "source", diagnostics / "source"]
-        if run.name.startswith("task-") and run.parent.name.startswith("document-"):
+        if ((run.parent.parent / "batch-inputs.json").is_file()
+                or run.name.startswith("task-") and run.parent.name.startswith("document-")):
             candidates.append(run.parent / "source")
         reuse = next((p for p in candidates if p.is_dir()), None)
     return prepare_pdf(path, destination, executable=executable, backend=backend,

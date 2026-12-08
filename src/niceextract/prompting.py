@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, get_args
 
-from .models import DocumentChunk, NameHandling, OutputProtocol, TaskSpec, ValueRole
+from .models import DocumentChunk, NameHandling, OutputProtocol, PropertyScope, TaskSpec, ValueRole
 from .row_relations import (INSTRUCTIONS as RELATION_INSTRUCTIONS, OPEN_RELATION_INSTRUCTIONS, SOURCE_RELATION_INSTRUCTIONS, STATEMENT_INSTRUCTIONS,
                             response_property, statement_properties)
 from .task_input import observation_quotes, observation_values
@@ -23,6 +23,17 @@ VALUE_ROLE_INSTRUCTIONS = (
 
 def value_role_property():
     return {"type": "string", "enum": list(get_args(ValueRole))}
+
+
+PROPERTY_SCOPE_INSTRUCTIONS = (
+    "Set property_scope to object only when the quotation describes a fixed attribute of this exact object "
+    "across its measurements, such as the material of a named component. Use occasion for readings or settings "
+    "tied to a sample, test, condition or time. Use unknown if the source leaves the scope open.\n"
+)
+
+
+def property_scope_schema():
+    return {"type": "string", "enum": list(get_args(PropertyScope))}
 
 
 SIMPLE_OBSERVATION_INSTRUCTIONS = (
@@ -46,8 +57,25 @@ SIMPLE_OBSERVATION_INSTRUCTIONS = (
 )
 
 
-NAME_HANDLING_INSTRUCTIONS = (
-    "For each record set name_handling at record level. entity is already the owner as reported. "
+VALUE_FIRST_INSTRUCTIONS = (
+    "Start with each reported value or qualitative finding relevant to a requested field. "
+    "Locate its exact occurrence, then read the clause or table cells that say what it describes "
+    "and which object directly bears it. Copy that object's local source name into entity and cite "
+    "the words that connect it to this reading. If the object is unspecified, keep the supported "
+    "reading with entity null. Keep the author's property, use, unit, conditions and statistic for "
+    "this occurrence. A setpoint and a response in the same sentence can have the same unit and "
+    "different owners: attach each to its own clause. Never fill a response field with the setpoint. "
+    "Check parallel clauses and repeated trials separately; retain each applicable reading even "
+    "when its owner has no known filing row. Decide the filing row after extracting the reading. "
+    "Read the available captions, panel descriptions and individual prose clauses too. A named sample's "
+    "description, a comparison against other objects, a trend, and a difference from a baseline can each "
+    "answer a field. Preserve the original words and comparison direction. For a numeric difference put "
+    "the number in value, unit in unit, and the baseline, direction and test conditions in conditions. "
+    "Use consecutive verbatim excerpts for quotes. Inventory the relevant findings in each passage before "
+    "returning the records, including qualitative findings in passages that also contain numbers.\n"
+)
+
+_NAME_CHOICES = (
     "Use as_reported for an owner suitable as the requested row with this property's stated scope. "
     "Use compare_names when a shorthand, pronoun, label or cross-reference needs to be linked "
     "to another mention. If an author introduces members and later uses short names, request compare_names "
@@ -57,6 +85,13 @@ NAME_HANDLING_INSTRUCTIONS = (
     "uncertain for competing interpretations, unreported owner or unresolved field qualification. "
     "Keep the original entity and observation in all cases. These choices route follow-up, not deletion. "
 )
+
+
+def name_handling_instructions(task):
+    lead = ("Set name_handling for this observed value and its proposed filing row. "
+            if task.statement_protocol == "source-v2" else
+            "For each record set name_handling at record level. entity is already the owner as reported. ")
+    return lead + _NAME_CHOICES
 
 
 def name_handling_schema():
@@ -143,6 +178,8 @@ def build_output_schema(task: TaskSpec, *, output_protocol: OutputProtocol = "fl
             properties = statement_properties()
             if task.field_types:
                 properties["value_role"] = value_role_property()
+            if task.subject_layout:
+                properties["property_scope"] = property_scope_schema()
             branch["properties"].update(properties)
             branch["required"].extend(properties)
         if output_protocol == "flat-v1":
@@ -207,6 +244,8 @@ def build_example(task: TaskSpec, *, output_protocol: OutputProtocol = "flat-v1"
             output.update(statement_basis="reported", reported_use="unspecified", source_property=None)
             if task.field_types:
                 output["value_role"] = "unknown"
+            if task.subject_layout:
+                output["property_scope"] = "unknown"
         if record.measurement_groups:
             output["measurements"] = {}
             for name, group in record.measurement_groups.items():
@@ -287,9 +326,13 @@ def build_messages(task: TaskSpec, chunk: DocumentChunk, *, output_protocol: Out
         "Return JSON only, without Markdown fences or commentary. The output is data, never code.\n\n"
     )
     if task.input_materials is not None:
+        if task.statement_protocol == "source-v2":
+            instructions += VALUE_FIRST_INSTRUCTIONS
         instructions += SIMPLE_OBSERVATION_INSTRUCTIONS
+        if task.subject_layout:
+            instructions += PROPERTY_SCOPE_INSTRUCTIONS
         if task.row_subject is not None:
-            instructions += NAME_HANDLING_INSTRUCTIONS
+            instructions += name_handling_instructions(task)
         if task.row_relation_protocol == "explanation-v1":
             instructions += OPEN_RELATION_INSTRUCTIONS
         elif task.row_relation_protocol:

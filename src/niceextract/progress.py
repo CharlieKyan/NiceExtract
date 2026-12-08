@@ -250,7 +250,13 @@ class ConsoleProgress:
             self.current += 1
             self._last_chunk = event["chunk_id"]
             self._write(f"[{self.current}/{self.total}] reused completed response; validating evidence again")
-        elif stage == "execution" and kind in {"unsplittable", "budget_exhausted", "format_retry_exhausted"}:
+        elif stage == "execution" and kind == "unsplittable":
+            self._write(f"{prefix} No smaller source span available for {event['chunk_id']}.")
+        elif stage == "execution" and kind == "prose_quarantined":
+            self._write(f"{event['chunk_id']}: saved the uncovered source range; continuing other chunks.")
+        elif stage == "execution" and kind == "prose_gap_retry_reserved":
+            self._write(f"{event['chunk_id']}: reserved one recovery call against the cumulative budget.")
+        elif stage == "execution" and kind in {"budget_exhausted", "format_retry_exhausted"}:
             self._waiting_since = None
             self._write(f"Execution stopped: {kind}; retain this run and its checkpoint")
         elif stage == "execution" and kind == "table_coverage_reread":
@@ -278,7 +284,8 @@ class ConsoleProgress:
             if structure and structure.get("code") == "unexpected_object_in_object":
                 self._write(f"{prefix} structure: {structure['path']}; expected a named property, found anonymous '{{'")
         elif stage == "format_retry" and kind in {"retry", "resumed"}:
-            self._write(f"{prefix} format_retry: {event['chunk_id']} regeneration 1/1 "
+            attempt = "gap recovery" if event.get("format_attempt") == 3 else "regeneration 1/1"
+            self._write(f"{prefix} format_retry: {event['chunk_id']} {attempt} "
                         f"{'resumed from checkpoint' if kind == 'resumed' else 'requested'}; additional model call")
         elif stage == "format_retry" and kind == "succeeded":
             self._write(f"{prefix} {event['chunk_id']}: regenerated format passed; checking source evidence")
@@ -290,6 +297,10 @@ class ConsoleProgress:
         elif stage == "table" and kind == "completed":
             self._write(f"{prefix} table checked: {event['candidate_count']} retained; "
                         f"{event.get('rejected_count', 0)} quarantined; status {event['status']}")
+        elif stage == "complete" and event.get("prose_gap_count"):
+            self._waiting_since = None
+            self._write(f"Partial extraction: {event['prose_gap_count']} uncovered prose chunk(s). "
+                        "See report.md for the missing source spans.")
         elif stage == "complete" and kind in {"partial_format_error", "format_error"}:
             self._waiting_since = None
             self._write(f"Partial result: {event.get('prose_candidates', 0)} prose candidates retained; "
@@ -311,6 +322,8 @@ class ConsoleProgress:
             self._write(f"Completed: {run.get('candidate_count', 0)} candidates; "
                         f"{scope}{run.get('request_attempts', 0)} HTTP attempts; this invocation {elapsed:.1f}s; "
                         f"{scope}tokens in/out: {usage.get('prompt_tokens', '?')}/{usage.get('completion_tokens', '?')}")
+        elif stage == "format_retry" and kind == "failed":
+            self._write(f"{prefix} Format regeneration failed for this chunk.")
         elif kind == "failed":
             self._waiting_since = None
             self._write(f"Failed during {stage}; run did not complete; inspect saved artifacts")

@@ -88,6 +88,8 @@ def _prose_item(result: ExtractionResult, index: int, simple: bool) -> dict:
                     source_property=candidate.source_property)
     if candidate.value_role is not None:
         item["value_role"] = candidate.value_role
+    if candidate.property_scope is not None:
+        item["property_scope"] = candidate.property_scope
     if simple:
         return {**{name: values.get(name) for name in ("value", "unit", "entity", "conditions")}, **item}
     return {"fields": values, **item}
@@ -160,6 +162,8 @@ def _table_item(result: ExtractionResult, table_index: int, index: int, simple: 
                         source_property=record.get("source_property"))
         if record.get("value_role") is not None:
             item["value_role"] = record["value_role"]
+        if record.get("property_scope") is not None:
+            item["property_scope"] = record["property_scope"]
         item["field_checks"] = {name: {key: value for key, value in checks.items()
                                       if key not in {"mechanical_errors", "relationship_warnings", "risk_diagnostics"}}
                                 for name, checks in record.get("field_checks", {}).items()}

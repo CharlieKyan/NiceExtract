@@ -378,3 +378,39 @@ jobs:
               assert analysis["modes"]["json_object"]["json_object_prompt_gate"]
               assert analysis["package_version"] == expected_version
               assert_installed_module(analysis)
+      - name: Save the tested NiceExtract preview distributions
+        if: github.repository == 'CharlieKyan/NiceExtract' && github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0a5' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: niceextract-0.1.0a5
+          path: |
+            dist/niceextract-0.1.0a5-py3-none-any.whl
+            dist/niceextract-0.1.0a5.tar.gz
+          if-no-files-found: error
+
+  github-preview:
+    needs: test
+    if: github.repository == 'CharlieKyan/NiceExtract' && github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0a5'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: niceextract-0.1.0a5
+          path: dist
+      - name: Publish tested packages on GitHub
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum niceextract-0.1.0a5-py3-none-any.whl niceextract-0.1.0a5.tar.gz > SHA256SUMS.txt
+          cat > "${RUNNER_TEMP}/release.md" <<'NOTES'
+          This alpha adds research tables with source-linked values, units, conditions and notes.
+          Use `niceextract extract --passes 2` for a budgeted reread of eligible prose. Open the batch's `index.html` to find each paper's final or partial CSV.
+
+          Download the wheel below and run `python -m pip install ./niceextract-0.1.0a5-py3-none-any.whl`.
+          Check the installation with `niceextract --version` and `niceextract demo --output result.json`.
+          NOTES
+          gh release create v0.1.0a5 niceextract-0.1.0a5-py3-none-any.whl niceextract-0.1.0a5.tar.gz SHA256SUMS.txt \
+            --repo CharlieKyan/NiceExtract --verify-tag --prerelease --title 'NiceExtract 0.1.0a5' --notes-file "${RUNNER_TEMP}/release.md"

@@ -21,9 +21,15 @@ niceextract demo --output result.json
 
 打开当前文件夹中的 `result.json`。演示用科研片段和采购需求两份合成材料回放预设回答。科研示例里，样品 A 在 25 °C 和 50 °C 下的压力都是 12 bar，结果中的两条候选各自保留了对应温度和原句。[示例原文](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/src/niceextract/examples/ccus.txt) · [科研示例 JSON](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/examples/ccus-result.json)
 
-要使用 GitHub 版本的并行抽取，可执行 `python -m pip install "niceextract @ git+https://github.com/CharlieKyan/NiceExtract.git@v0.1.0a4"` 安装 [v0.1.0a4](https://github.com/CharlieKyan/NiceExtract/tree/v0.1.0a4)。
+要使用科研主表预览版，可以从 [GitHub 预发布页](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a5) 下载 wheel。PyPI 列出这个版本后，也可以运行 `python -m pip install "niceextract==0.1.0a5"`。配置好模型后，将 Markdown 论文放进 `papers`，用已有的 `task.json` 运行下面这条命令。在末尾加 `--check`，可以离线查看每篇的任务和调用上限。
 
-如果已经下载了 wheel，可以在安装包所在目录运行 `python -m pip install ./niceextract-0.1.0a1-py3-none-any.whl`。发布页也提供源码分发包和 SHA-256 校验清单。[发布附件](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a1)
+```sh
+niceextract extract --input papers --task task.json --passes 2 --table-name "实验读数"
+```
+
+打开终端显示的批次目录中的 `index.html`，按论文标题点开最终 CSV。页面会标出部分主表。首轮结果和证据可供对照。[科研主表与补读](docs/dataset-assembly.md)
+
+如果已经下载了 wheel，可以在安装包所在目录运行 `python -m pip install ./niceextract-0.1.0a5-py3-none-any.whl`。发布页也提供源码分发包和 SHA-256 校验清单。[发布附件](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a5)
 
 ## 为什么选择 NiceExtract？
 

@@ -108,6 +108,15 @@ def render_markdown_report(result: ExtractionResult, *, secrets: Iterable[str] =
             entries.append(f"- {cell(table['table_id'])}　{page}原文字符 [{table['start']}, {table['end']})，"
                            f"{cell(table['reason'])}，待复核候选 {len(table.get('candidates', []))} 条。")
         lines[2:2] = [*entries, ""]
+    if result.prose_gaps:
+        missing = ["## 部分完成", "",
+                   "以下正文范围尚未取得合法回答。其余已处理片段的候选保存在本次结果中。", ""]
+        for gap in result.prose_gaps:
+            spans = ", ".join(f"[{s['start']}, {s['end']})" for s in gap["body_segments"])
+            status = {"available": "可在剩余预算内补抽一次", "exhausted": "补抽次数已用完",
+                      "outcome_unknown": "补抽已发起，送达情况未知"}.get(gap.get("retry_status"), "待核对")
+            missing.append(f"- {cell(gap['chunk_id'])}　原文字符 {spans}，{status}。")
+        lines[2:2] = [*missing, ""]
     if result.chunk_failures:
         missing = ["## 抽取未完成", "", "以下任务未取得可用结果，位置使用原文字符偏移。", ""]
         for failure in result.chunk_failures:

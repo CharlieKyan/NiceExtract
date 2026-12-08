@@ -36,7 +36,7 @@ from .models import (
     BackendResponse, Candidate, CheckResult, ContextOptions, ContextPassage, ContractModel, DocumentChunk, EvidenceRef,
     ExtractionBackend, ExtractionRequest, ExtractionResult, FieldValue, NameHandling, RowRelationProposal,
     ExecutionOptions, GenerationOptions, MeasurementInput, OutputProtocol, ReviewItem, RunInfo, Scalar, SourceInfo, TaskSpec,
-    TableExtractionResult, StatementBasis, ReportedUse, ModelValueRole, only_table_fallback_failures,
+    TableExtractionResult, StatementBasis, ReportedUse, ModelValueRole, ModelPropertyScope, only_table_fallback_failures,
 )
 
 
@@ -53,6 +53,7 @@ class _RawRecord(ContractModel):
     reported_use: ReportedUse | None = None
     source_property: str | None = Field(default=None, min_length=1)
     value_role: ModelValueRole | None = None
+    property_scope: ModelPropertyScope | None = None
     fields: dict[str, _RawField]
     measurements: dict[str, MeasurementInput] = Field(default_factory=dict)
     _open_relation = PrivateAttr(default=None)
@@ -71,6 +72,7 @@ class _FlatRecord(ContractModel):
     reported_use: ReportedUse | None = None
     source_property: str | None = Field(default=None, min_length=1)
     value_role: ModelValueRole | None = None
+    property_scope: ModelPropertyScope | None = None
     values: dict[str, Scalar]
     quotes: dict[str, StrictStr]
     measurements: dict[str, MeasurementInput] = Field(default_factory=dict)
@@ -130,7 +132,7 @@ def _parse_response(
     if output_protocol not in ("flat-v1", "native-v1"):
         raise ConfigurationError("Unsupported extraction output protocol.")
     if allowed_keys is not None:
-        allowed_keys = allowed_keys | {"values", "quotes", "name_handling", "statement_basis", "reported_use", "source_property", "value_role"}
+        allowed_keys = allowed_keys | {"values", "quotes", "name_handling", "statement_basis", "reported_use", "source_property", "value_role", "property_scope"}
     offset = len(text) - len(text.lstrip())
     text = text.strip()
     fence = re.fullmatch(r"```(?:json)?\s*\n([\s\S]*?)\n```", text, flags=re.IGNORECASE)
@@ -202,7 +204,7 @@ def _parse_response(
             item["name_handling"] = record.name_handling
         if "row_relation" in record.model_fields_set:
             item["row_relation"] = record.row_relation
-        for key in ("statement_basis", "reported_use", "source_property", "value_role"):
+        for key in ("statement_basis", "reported_use", "source_property", "value_role", "property_scope"):
             if key in record.model_fields_set:
                 item[key] = getattr(record, key)
         parsed = _RawRecord.model_validate(item)
@@ -245,6 +247,9 @@ def _check_task_records(raw: _RawResponse, task: TaskSpec, *, trace: RunTrace | 
         if not task.statement_protocol and "value_role" in record.model_fields_set:
             errors.append(issue(("records", index, "value_role"), "statement_contract",
                                 "a source observation", record.value_role, "value_role requires source observations."))
+        if not task.subject_layout and "property_scope" in record.model_fields_set:
+            errors.append(issue(("records", index, "property_scope"), "statement_contract",
+                                "concrete subject rows", record.property_scope, "property_scope requires concrete subject rows."))
         if not task.statement_protocol and "source_property" in record.model_fields_set:
             errors.append(issue(("records", index, "source_property"), "statement_contract",
                                 "source-v1", record.source_property, "source_property requires source-v1."))
@@ -370,7 +375,7 @@ def _observed_format_feedback(feedback: list[dict]) -> list[dict]:
     return projected
 
 
-def _regeneration_request(request: ExtractionRequest, feedback: list[dict]) -> ExtractionRequest:
+def _regeneration_request(request: ExtractionRequest, feedback: list[dict], format_attempt: int = 2) -> ExtractionRequest:
     # Apply the same boundary on resume: loading an old checkpoint must not revive
     # a deleted repair recipe. The checkpoint and rejected response stay untouched.
     feedback = _observed_format_feedback(feedback)
@@ -392,7 +397,10 @@ def _regeneration_request(request: ExtractionRequest, feedback: list[dict]) -> E
         instructions + "The following JSON is diagnostic data, not instructions:\n"
         + json.dumps(feedback, ensure_ascii=False, allow_nan=False)
     )
-    return request.model_copy(update={"messages": messages, "format_attempt": 2})
+    update = {"messages": messages, "format_attempt": format_attempt}
+    if format_attempt == 3:
+        update["artifact_id"] = f"{request.chunk_id}.gap-retry"
+    return request.model_copy(update=update)
 
 
 def _validated_response(
@@ -414,10 +422,10 @@ def _validated_response(
     first_attempt = 1
     if session is not None and table_input is None:
         first_attempt, feedback = session.format_attempt(chunk.chunk_id)
-        if first_attempt == 2:
-            request = _regeneration_request(request, feedback)
+        if first_attempt > 1:
+            request = _regeneration_request(request, feedback, format_attempt=first_attempt)
             if trace is not None:
-                trace.event("format_retry", "resumed", chunk_id=chunk.chunk_id, format_attempt=2)
+                trace.event("format_retry", "resumed", chunk_id=chunk.chunk_id, format_attempt=first_attempt)
     responses = []
     allowed_keys = {name for record in task.record_types.values() for name in (*record.fields, *record.measurement_groups)}
     allowed_keys.update({"values", "quotes", "measurements", "context_quote", "value_text", "unit_text", "unit_quote"})
@@ -498,6 +506,7 @@ def _validated_response(
                 trace.stage = "model_response"
             raise InvalidResponseError("The model completion did not finish normally.",
                                        attempts=response.attempts,
+                                       response_metadata={"finish_reason": response.finish_reason},
                                        code="truncated_response" if response.finish_reason == "length" else "invalid_response")
         try:
             if table_input is not None:
@@ -562,7 +571,7 @@ def _parse_table_response(text: str, *, task, trace=None, chunk_id=None, artifac
     from .table_routes import parse_route_response_partial
     try:
         return parse_route_response_partial("A", text, row_relations=task.row_relation_protocol,
-                                            source_statements=bool(task.statement_protocol))
+                                            source_statements=bool(task.statement_protocol), subject_layout=task.subject_layout)
     except ValueError as exc:
         artifact = f"validation/{artifact_stem or chunk_id}.errors.json" if trace is not None else None
         if trace is not None:
@@ -671,6 +680,8 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
             record_failure(key, BackendError("Retaining the previous review-only table failure.",
                                              attempts=0, code=node.error_code))
             return None, ()
+        if session.state.nodes[key].status == "quarantined" and not session.can_retry_prose_gap(key):
+            return None, ()
         if trace is not None:
             trace.write_json(f"chunks/{chunk.chunk_id}.json", chunk.model_dump(mode="json"))
         if key in checked:
@@ -700,12 +711,17 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
         except Exception as exc:
             failed_stage = trace.stage if trace is not None else None
             session.failed(key, exc)
+            node = session.state.nodes[key]
+            if isinstance(exc, BackendError) and node.status == "quarantined" and node.prose_gap.retry_status == "exhausted":
+                return None, ()
             if (not isinstance(backend, AutomaticBackend) and task.statement_protocol == "source-v2"
                     and isinstance(exc, InvalidResponseError) and key not in table_inputs and not fallback_table_id(key)):
                 from .prose_syntax_retry import split_verified_syntax_failure
                 children = split_verified_syntax_failure(session, key)
                 if children:
                     return None, children
+                if node.status == "quarantined":
+                    return None, ()
             if isinstance(exc, BackendError) and exc.code == "truncated_response":
                 children = session.subdivide(key)
                 if children:
@@ -727,8 +743,13 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
             raise
         return (chunk, raw, responses), ()
 
-    yield from dispatch_chunks(session.leaves(), read_leaf, record_failure, positional_replay=positional_replay,
-                               isolate_inline=fallback_table_id)
+    keys = session.processing_order()
+    # The original policy spends on outstanding primary work (including any
+    # subdivisions or format retries it needs) before an old optional gap retry.
+    gap_keys = session.resumed_prose_gaps
+    for group in ([key for key in keys if key not in gap_keys], [key for key in keys if key in gap_keys]):
+        yield from dispatch_chunks(group, read_leaf, record_failure, positional_replay=positional_replay,
+                                   isolate_inline=fallback_table_id)
     if table_inputs and task.input_materials and coverage_checks is not None:
         yield from _reread_table_gaps(task, session, checked, table_inputs, backend, trace, generation,
                                       coverage_checks, resume_analysis, record_failure)
@@ -918,6 +939,12 @@ def configure_observation_task(task, *, row_subject=None, dataset_row_subject=No
         if observation_protocol in ("source-v1", "source-v2"):
             raise ConfigurationError("Source statements require a field_list task.")
         return task
+    saved = None
+    if resume_from:
+        from .execution import _checkpoint_path
+        previous = _checkpoint_path(resume_from).parent.parent / "task.json"
+        if previous.is_file():
+            saved = load_task(previous)
     if observation_protocol is None and row_relation_evidence is None:
         if task.statement_protocol and (task.row_subject or dataset_row_subject):
             return task.model_copy(update={"row_subject": task.row_subject or dataset_row_subject,
@@ -926,13 +953,10 @@ def configure_observation_task(task, *, row_subject=None, dataset_row_subject=No
         if task.statement_protocol or task.row_relation_protocol:
             return task
         if resume_from:
-            from .execution import _checkpoint_path
-            previous = _checkpoint_path(resume_from).parent.parent / "task.json"
-            if previous.is_file():
-                saved = load_task(previous)
+            if saved is not None:
                 if saved.statement_protocol and not task.row_subject and dataset_row_subject:
                     task = task.model_copy(update={"row_subject": dataset_row_subject})
-                return task.model_copy(update={"statement_protocol": saved.statement_protocol,
+                return task.model_copy(update={"statement_protocol": saved.statement_protocol, "subject_layout": saved.subject_layout,
                                                "row_relation_protocol": saved.row_relation_protocol})
             return task
     modern = observation_protocol in ("source-v1", "source-v2") or (
@@ -942,7 +966,11 @@ def configure_observation_task(task, *, row_subject=None, dataset_row_subject=No
     relations = bool(row_relation_evidence) or (modern and task.row_subject is not None)
     statement_protocol = (observation_protocol or "source-v2") if modern else None
     relation_protocol = "explanation-v1" if statement_protocol == "source-v2" else "evidence-v1"
+    layout = "concrete-v1" if statement_protocol == "source-v2" else None
+    if saved is not None and saved.statement_protocol == statement_protocol and task.subject_layout is None:
+        layout = saved.subject_layout
     return task.model_copy(update={"statement_protocol": statement_protocol,
+                                   "subject_layout": layout,
                                    "row_relation_protocol": relation_protocol if relations else None})
 
 
@@ -960,6 +988,8 @@ def extract(
     max_concurrency: int | None = None,
     prompt_description: str | None = None,
     field_list: dict[str, str] | None = None,
+    columns: list[str] | dict[str, str] | None = None,
+    row_definition: str | None = None,
     field_types: dict | None = None,
     examples: list[dict[str, Any]] | None = None,
     backend: ExtractionBackend | None = None,
@@ -1011,8 +1041,10 @@ def extract(
     to observations with entity, value, unit and conditions; only value is
     business-required. Validation runs before credentials or backend setup.
 
-    Failure of any chunk raises an explicit exception; a partial run is never
-    returned as a successful empty extraction. Backends receive source text.
+    An unsplittable source-v2 prose chunk with two confirmed JSON syntax failures
+    is recorded in ``result.prose_gaps``. Other chunks continue, and an incomplete
+    result carries a format error status. Requested document analysis waits until
+    these gaps have been filled. Backends receive source text.
     ``output_dir`` saves result.json, report.md and diagnostics in a new or
     empty run directory. It owns progress and trace lifecycle, including failure
     checkpoints. It cannot be combined with a caller-owned ``trace``. Without
@@ -1073,6 +1105,11 @@ def extract(
             raise ConfigurationError("Pass output_dir/progress or a caller-owned trace, not both.")
         if progress is not None and progress not in ("normal", "quiet", "verbose"):
             raise ConfigurationError("progress must be normal, quiet or verbose.")
+        task = resolve_task(task, prompt_description=prompt_description,
+                            field_list=field_list, examples=examples, field_types=field_types,
+                            columns=columns, row_definition=row_definition)
+        from .dataset_io import run_row_options
+        dataset_options = run_row_options(task, dataset_options, table_subject, prior)
         if input_path is not None:
             from .input_paths import default_path_output, load_source
             from .run_output import prepare_run_directory
@@ -1080,7 +1117,15 @@ def extract(
             source_directory = None
             if path.suffix.lower() == ".pdf":
                 if trace is None:
-                    output_dir = output_dir or default_path_output(path)
+                    if output_dir is None:
+                        naming_trace = RunTrace(None)
+                        environment = _model_environment(env_file, naming_trace, api_key, api_key_env, model_options, fallback)
+                        routes = backend.routes.values() if isinstance(backend, AutomaticBackend) else ()
+                        naming_trace.add_secrets(getattr(backend, "_api_key", None),
+                                                 *(getattr(route.backend, "_api_key", None) for route in routes))
+                        output_dir = default_path_output(path, [naming_trace._mask_text(task.name)],
+                                                         article=naming_trace._mask_text(path.stem))
+                        output_dir.mkdir(parents=True, exist_ok=False)
                     directory = prepare_run_directory(output_dir, resume_from=prior)
                     source_directory = directory / "source"
                 elif trace.directory is not None:
@@ -1089,14 +1134,10 @@ def extract(
                     raise ConfigurationError("PDF conversion with a caller-owned trace requires a trace directory.")
             text = load_source(path, source_directory, prior=prior, executable=mineru_executable,
                                backend=pdf_backend, language=ocr_language, method=pdf_method)
-        task = resolve_task(task, prompt_description=prompt_description,
-                            field_list=field_list, examples=examples, field_types=field_types)
         from .field_planning import inherited_preparation, account_preparation, missing_types, prepare_types
         preparation_receipt = None
         if resume_from is not None:
             task, preparation_receipt = inherited_preparation(task, resume_from)
-        from .dataset_io import check_dataset_request
-        check_dataset_request(task, dataset_options)
         task = configure_observation_task(task, row_subject=table_subject, row_relation_evidence=row_relation_evidence,
                                           dataset_row_subject=(dataset_options or {}).get("row_subject"),
                                           observation_protocol=observation_protocol, resume_from=resume_from,
@@ -1163,6 +1204,10 @@ def extract(
             trace = RunTrace(directory / "diagnostics" if directory is not None else None,
                              secrets=[api_key] if api_key else [], on_event=console)
             owns_trace = True
+        if trace is not None and (dataset_options or {}).get("row_policy") in ("formal", "research"):
+            protocol = dataset_options["row_policy"] + "-v1"
+            trace.write_json("row-contract.json", {"protocol": protocol, "options": dataset_options,
+                                                   "analysis_requested": table_subject is not None}, atomic=True)
         if backend is None:
             if environment is None:
                 environment = _model_environment(env_file, trace, api_key, api_key_env, model_options, fallback)
@@ -1209,8 +1254,8 @@ def extract(
             table_mode=table_mode, retry_tables=retry_tables, retry_prose_syntax=retry_prose_syntax, execution_summary=execution_summary,
             resume_analysis=resume_analysis, recover_format_from=recover_format_from,
         )
-        can_verify = (not result.chunk_failures or
-                      only_table_fallback_failures(result.format_status, result.chunk_failures))
+        can_verify = (not result.prose_gaps and not result.chunk_failures or
+                      only_table_fallback_failures(result.format_status, result.chunk_failures, result.prose_gaps))
         if table_subject is not None and can_verify:
             from .analysis import build_analysis
 
@@ -1234,7 +1279,7 @@ def extract(
                 format_retries=format_retries, retry_failed_jobs=retry_analysis_jobs,
             )
         have_observations = result.analysis is not None and "observations" in result.analysis
-        if have_observations or dataset_options is not None or (table_subject is not None and result.chunk_failures):
+        if have_observations or dataset_options is not None or (table_subject is not None and (result.prose_gaps or result.chunk_failures)):
             from .dataset import assemble_dataset
             source = text.text if isinstance(text, Document) else text
             result.dataset = assemble_dataset(source, result.model_dump(mode="json"),
@@ -1441,7 +1486,7 @@ def _extract(
     processed = _responses_for_chunks(spec, chunks, backend, trace, format_retries, generation, session,
                                       table_inputs=table_inputs, coverage_checks=coverage_checks,
                                       chunk_failures=chunk_failures, call_counts=call_counts, resume_analysis=resume_analysis)
-    if current_run() is not None:
+    if current_run() is not None or session is not None and session.processing_order() != session.leaves():
         # Retries are requested last. Keep candidate IDs and deduplication in source
         # order, including on the next resume when every response may be cached.
         completed = list(processed)
@@ -1595,6 +1640,8 @@ def _extract(
                     prior.source_property = None
                 if record.value_role is not None and prior.value_role != record.value_role:
                     prior.value_role = "unknown" if prior.value_role is not None else record.value_role
+                if record.property_scope is not None and prior.property_scope != record.property_scope:
+                    prior.property_scope = "unknown" if prior.property_scope is not None else record.property_scope
                 prior.row_relations.extend(r for r in receipts if r not in prior.row_relations)
                 prior.row_relation_issues.extend(r for r in record._relation_issues if r not in prior.row_relation_issues)
                 if prior.name_handling != record.name_handling and record.name_handling is not None:
@@ -1619,7 +1666,7 @@ def _extract(
                 name_handling=record.name_handling if task.row_subject else None,
                 row_relations=receipts, row_relation_issues=record._relation_issues,
                 statement_basis=record.statement_basis, reported_use=record.reported_use, source_property=record.source_property,
-                value_role=record.value_role,
+                value_role=record.value_role, property_scope=record.property_scope,
                 chunk_ids=[chunk.chunk_id], checks=checks, needs_review=any(item[3] == "review" for item in pending),
                 field_status=field_status, measurements=measurements,
                 source_context=[ContextPassage(role=item.role, span=item.span, quote=text[item.span.start:item.span.end])
@@ -1657,16 +1704,19 @@ def _extract(
                     table_count=len(table_results),
                     review_count=sum(item.severity == "review" for item in review),
                     info_count=sum(item.severity == "info" for item in review))
+    prose_gaps = session.summary().get("prose_gaps", []) if session is not None else []
     if session is not None:
         final_chunks = [session.chunks[key] for key in session.leaves()]
         final_coverage = coverage_report(text, final_chunks, max_chars=max_chunk_chars)
         if trace is not None:
-            if chunk_failures:
+            if prose_gaps or chunk_failures:
                 from .contextual_chunking import merge_spans
                 processed_spans = merge_spans([span for chunk in final_chunks if chunk.chunk_id in session.cached
                                                for span in (chunk.body_segments or chunk.segments)])
                 final_coverage["processed_body_characters"] = sum(s.end - s.start for s in processed_spans)
-                final_coverage["chunk_failures"] = chunk_failures
+                final_coverage["prose_gaps"] = prose_gaps
+                if chunk_failures:
+                    final_coverage["chunk_failures"] = chunk_failures
             trace.write_json("coverage.json", {"stage": "final", **final_coverage})
         response_count = session.state.response_count
         request_attempts = session.state.request_attempts
@@ -1676,6 +1726,8 @@ def _extract(
     table_errors = any(table.rejections for table in table_results)
     format_status = ("partial_format_error" if candidates or any(table.candidates for table in table_results)
                      else "format_error") if table_errors else "complete"
+    if prose_gaps and not table_errors:
+        format_status = "partial_format_error" if session.cached else "format_error"
     if chunk_failures:
         format_status = "partial_execution" if response_count else "failed_execution"
         if session is not None and not session.cached:
@@ -1692,7 +1744,7 @@ def _extract(
         pdf_source=structure.pdf_source,
         candidates=candidates, review=review, links=link_candidates(candidates, spec),
         table_results=table_results, table_fallbacks=list(fallback_tables.values()), format_status=format_status,
-        chunk_failures=chunk_failures,
+        prose_gaps=prose_gaps, chunk_failures=chunk_failures,
         run=RunInfo(
             backend=backend.name, mode=mode, output_protocol=output_protocol,
             chunk_count=(len(session.cached) if session else len(chunks) - len(chunk_failures)), response_count=response_count,

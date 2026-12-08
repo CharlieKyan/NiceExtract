@@ -6,6 +6,7 @@ from hashlib import sha256
 from .analysis import _input_observations, _prepare_extraction_assignments
 from .analysis_export import _validate
 from .models import ExtractionResult
+from .normalization import evidence_quote
 from .value_location import locate_value
 
 
@@ -15,16 +16,12 @@ def reconcile_presentation_checks(source, item):
         return item
     resolved_fields = set()
     for ref in item["source_evidence"]:
-        matches = ref.get("source_matches", [])
-        if len(matches) != 1 or ref.get("location_status") != "normalized":
-            continue
         span = ref.get("span")
-        if not span or matches[0].get("span") != span:
+        if not span:
             continue
         start, end = span["start"], span["end"]
         original = source[start:end]
-        if (original != matches[0].get("source_quote") or original == ref["quote"] or
-                original.replace(r"\~", "~").replace(r"\%", "%") != ref["quote"]):
+        if original == ref["quote"] or original != evidence_quote(ref):
             continue
         for field in ref["fields"]:
             # Two citations for the same field may represent different assignments.
@@ -104,7 +101,7 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None, *, label_
         for field in ("candidate_id", "source_record", "record_type", "source_kind", "entity", "value",
                       "unit", "conditions", "source_evidence", "evidence_ids", "name_handling", "row_relations",
                       "statement_basis", "reported_use", "source_property", "source_property_evidence_ids",
-                      "value_role", "row_relation_issues"):
+                      "value_role", "property_scope", "row_relation_issues"):
             if raw.get(field) != item.get(field):
                 raise ValueError(f"Frozen candidate {raw['candidate_id']} differs in {field}.")
         if any(issue not in item["blockers"] for issue in raw["blockers"]):

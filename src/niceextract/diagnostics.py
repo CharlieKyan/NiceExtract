@@ -183,6 +183,7 @@ class RunTrace:
         format_status = result_payload.get("format_status", "complete")
         status = "succeeded" if format_status == "complete" else format_status
         failures = result_payload.get("chunk_failures", [])
+        gaps = result_payload.get("prose_gaps", [])
         if failures:
             self._manifest.update(format_status=format_status, chunk_failures=failures)
         if analysis is not None:
@@ -195,16 +196,18 @@ class RunTrace:
                 from .models import only_table_fallback_failures
                 if format_status == "complete" and is_review_only_partial(analysis):
                     status = "analysis_review_required"
-                elif only_table_fallback_failures(format_status, failures) and only_analysis_review_remains(analysis):
+                elif only_table_fallback_failures(format_status, failures, gaps) and only_analysis_review_remains(analysis):
                     status = format_status
-        if result_payload.get("table_fallbacks") and status == "succeeded":
+        if gaps:
+            self._manifest["prose_gaps"] = gaps
+        if result_payload.get("table_fallbacks") and not gaps and status == "succeeded":
             status = "table_review_required"
         self._manifest.update(
             status=status, finished_at=_now(),
             package_version=result_payload.get("package_version"), run=result_payload.get("run"),
         )
         tables = result_payload.get("table_results", [])
-        self.event("complete", status, run=result_payload.get("run", {}),
+        self.event("complete", status, run=result_payload.get("run", {}), prose_gap_count=len(gaps),
                    prose_candidates=len(result_payload.get("candidates", [])),
                    table_candidates=sum(len(table.get("candidates", [])) for table in tables),
                    quarantined_records=sum(len(table.get("rejections", [])) for table in tables))
