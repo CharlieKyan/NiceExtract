@@ -1,5 +1,7 @@
 # 每次修改的审查摘要
 
+[2026-12-08 科研主表、补读与结果索引](2026-12-08-niceextract-a5.md) 记录 NiceExtract 0.1.0a5 的移植范围、a4 兼容检查、离线验收和分发核对。
+
 [2026-12-03 并行、PDF 输入及坏表隔离](2026-12-03-parallel-pdf-integration.md) 记录 NiceExtract 0.1.0a4 的集成审阅、模拟 HTTP 和本地 MinerU 验收。
 
 [2026-12-01 双语首页的 PyPI 安装入口](2026-12-01-pypi-quick-start.md) 记录正式 PyPI 安装和两个离线示例的验收结果。
