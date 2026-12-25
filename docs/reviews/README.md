@@ -1,5 +1,7 @@
 # 每次修改的审查摘要
 
+[2026-12-25 双语首页 Logo 与配置示例链接](2026-12-25-readme-assets.md) 记录图片加载故障、原图一致性和配置示例入口核验。
+
 [2026-12-08 科研主表、补读与结果索引](2026-12-08-niceextract-a5.md) 记录 NiceExtract 0.1.0a5 的移植范围、a4 兼容检查、离线验收和分发核对。
 
 [2026-12-03 并行、PDF 输入及坏表隔离](2026-12-03-parallel-pdf-integration.md) 记录 NiceExtract 0.1.0a4 的集成审阅、模拟 HTTP 和本地 MinerU 验收。

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/niceextract-logo.png" alt="NiceExtract. Turn research papers into datasets you can verify." width="560">
+  <img src="https://cdn.jsdelivr.net/gh/CharlieKyan/NiceExtract@v0.1.0a5/docs/assets/niceextract-logo.png" alt="NiceExtract. Turn research papers into datasets you can verify." width="560">
 </p>
 
 # NiceExtract
@@ -170,7 +170,7 @@ print(result.model_dump_json(indent=2))
 niceextract extract --input paper.md --task task.json --env-file .env --base-url https://gateway.example/v1 --model lab-model --api-key-env LAB_MODEL_KEY --output gateway.json
 ```
 
-**Named configurations.** If your team shares endpoints, timeouts or generation settings, store them as named profiles in a TOML file. For this example, save the linked configuration as `backends.toml` alongside `task.json`. Its `qwen` profile reads `DASHSCOPE_API_KEY` from your environment or private `.env`. [Download example configuration](https://raw.githubusercontent.com/CharlieKyan/NiceExtract/v0.1.0a1/examples/backends.toml) · [Provider and profile guide](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/docs/BACKENDS.md)
+**Named configurations.** If your team shares endpoints, timeouts or generation settings, store them as named profiles in a TOML file. For this example, save the linked configuration as `backends.toml` alongside `task.json`. Its `qwen` profile reads `DASHSCOPE_API_KEY` from your environment or private `.env`. [View example configuration](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/examples/backends.toml) · [Provider and profile guide](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/docs/BACKENDS.md)
 
 ```sh
 niceextract extract --input paper.md --task task.json --env-file .env --config backends.toml --profile qwen --output profile-result.json
