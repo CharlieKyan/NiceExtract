@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/niceextract-logo.png" alt="NiceExtract：将科研论文整理成可核查的数据集。" width="560">
+  <img src="https://cdn.jsdelivr.net/gh/CharlieKyan/NiceExtract@v0.1.0a5/docs/assets/niceextract-logo.png" alt="NiceExtract：将科研论文整理成可核查的数据集。" width="560">
 </p>
 
 # NiceExtract
@@ -170,7 +170,7 @@ print(result.model_dump_json(indent=2))
 niceextract extract --input paper.md --task task.json --env-file .env --base-url https://gateway.example/v1 --model lab-model --api-key-env LAB_MODEL_KEY --output gateway.json
 ```
 
-**团队共用配置。** 如果要共用端点、超时或生成参数，可以把它们存成 TOML 文件里的命名配置。要运行下面的示例，请把链接中的配置文件保存为 `backends.toml`，与 `task.json` 放在同一目录。其中的 `qwen` 配置从环境变量或私有 `.env` 中读取 `DASHSCOPE_API_KEY`。[下载配置文件示例](https://raw.githubusercontent.com/CharlieKyan/NiceExtract/v0.1.0a1/examples/backends.toml) · [模型与配置指南](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/docs/BACKENDS.md)
+**团队共用配置。** 如果要共用端点、超时或生成参数，可以把它们存成 TOML 文件里的命名配置。要运行下面的示例，请把链接中的配置文件保存为 `backends.toml`，与 `task.json` 放在同一目录。其中的 `qwen` 配置从环境变量或私有 `.env` 中读取 `DASHSCOPE_API_KEY`。[查看配置文件示例](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/examples/backends.toml) · [模型与配置指南](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/docs/BACKENDS.md)
 
 ```sh
 niceextract extract --input paper.md --task task.json --env-file .env --config backends.toml --profile qwen --output profile-result.json
