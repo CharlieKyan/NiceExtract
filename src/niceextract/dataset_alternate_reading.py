@@ -8,7 +8,7 @@ from .dataset_identity import literal_name
 from .dataset_reading_review import apply_reading_review
 from .dataset_subject_identity import _field_refs, _spans, verified_value_occurrences
 from .value_location import locate_value
-from .verification_sources import eligible_region
+from .verification_sources import evidence_exclusions, eligible_region
 
 
 _POINT = r"[+−-]?\d+(?:\.\d+)?"
@@ -98,7 +98,7 @@ def alternate_readings(source, data, identity_fields, context_fields):
         if len(proof) != 1 or not value_refs:
             continue
         ref, = proof
-        if not eligible_region(ref["start"], ref["end"], len(source), data.get("table_fallbacks", ())):
+        if not eligible_region(ref["start"], ref["end"], len(source), evidence_exclusions(data)):
             continue
         hit = locate_value(source, obs["value"], ref["start"], ref["end"])
         found = hit and _independent_report(source, obs, (data.get("field_definitions") or {}).get(obs["field"]), ref, hit)

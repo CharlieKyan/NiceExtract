@@ -6,6 +6,7 @@ import re
 
 from .dataset_citation import TableCitations, check_reading
 from .dataset_identity import literal_name
+from .dataset_measurement_use import source_measurement_use
 from .evidence import is_missing
 from .execution import digest
 from .filing_evidence import filing_citation_problem
@@ -123,17 +124,23 @@ class FilingContext:
                 obs["original_citation_check"] = {k: obs[k] for k in repair}
                 obs.update(repair, citation_reason="引文已找回（模型查证所引原文）")
         obs["statement_basis"] = obs.get("statement_basis") or "unknown"
-        if obs.get("reported_use") not in (None, "unspecified"):
-            obs["measurement_use"] = obs["reported_use"]
+        obs["measurement_use"], local_method = source_measurement_use(obs, self.source)
+        if local_method:
+            obs["measurement_method_local"] = local_method
         obs["filing_subjects"] = []
         if self.current:
             if any(b.get("code") == "value_only_in_context" for b in obs.get("blockers", [])):
                 obs.update(filing_suppressed=True, eligible=False, projection_reason="value_only_in_context")
                 return
-        if (not same_task or obs.get("corroborates") or not obs.get("entity")
+        if (not same_task or obs.get("corroborates")
                 or is_missing(obs.get("value")) or obs["field"] in policies and
                 any(reason in policies[obs["field"]] for reason in obs.get("fit_blockers", []))):
             obs["filing_suppressed"] = True
+            return
+        if not obs.get("entity"):
+            obs["filing_suppressed"] = True
+            if self.current and obs.get("reported_use") == "process_setting":
+                obs["missing_setting_owner"] = True
             return
         name = obs["entity"]
         bound = obs.get("subject_id") if obs.get("binding_status") == "supported" else None

@@ -62,7 +62,7 @@ def _validate_endpoint(base_url: str) -> None:
         raise ConfigurationError("DeepSeek Responses requires https://api.deepseek.com with an optional /v1 prefix.")
 
 
-def _output_text(output: Any) -> tuple[str, str | None]:
+def _output_text(output: Any, *, cutoff=False) -> tuple[str, str | None]:
     """Collect only verbatim assistant text, also flagging unsupported output.
 
     Keep available text for diagnosis even if another item is invalid. Never
@@ -76,7 +76,8 @@ def _output_text(output: Any) -> tuple[str, str | None]:
         if not isinstance(item, dict):
             error = error or "unsupported_response"
             continue
-        if item.get("status") not in (None, "completed"):
+        interrupted_text = cutoff and item.get("type") == "message" and item.get("status") == "incomplete"
+        if item.get("status") not in (None, "completed") and not interrupted_text:
             error = error or "unsupported_response"
         if item.get("type") == "reasoning":
             continue
@@ -140,6 +141,7 @@ class DeepSeekResponsesBackend(OpenAICompatibleBackend):
         output_token_parameter: Literal["max_output_tokens"] = "max_output_tokens",
         tls_mode: Literal["auto", "1.2", "auto_fallback", "tls12_fallback"] = "tls12_fallback",
         read_timeout: float | None = None,
+        retry_unsent: bool = False,
     ) -> None:
         _validate_endpoint(base_url)
         super().__init__(
@@ -147,6 +149,7 @@ class DeepSeekResponsesBackend(OpenAICompatibleBackend):
             sleep_fn=sleep_fn, trace=trace, structured_output=structured_output,
             provider_options=_validate_options(provider_options),
             output_token_parameter=output_token_parameter, tls_mode=tls_mode, read_timeout=read_timeout,
+            retry_unsent=retry_unsent,
         )
 
     def prepare_payload(self, request: ExtractionRequest) -> dict[str, Any]:
@@ -197,13 +200,13 @@ class DeepSeekResponsesBackend(OpenAICompatibleBackend):
         if not isinstance(payload, dict):
             raise InvalidResponseError("The Responses endpoint returned an invalid response object.",
                                        attempts=attempt, status_code=response.status_code)
-        content, output_error = _output_text(payload.get("output"))
         status = payload.get("status")
         details = payload.get("incomplete_details")
         reason = details.get("reason") if isinstance(details, dict) else None
         finish_reason = "stop" if status == "completed" else None
         if status == "incomplete":
             finish_reason = {"max_output_tokens": "length", "content_filter": "content_filter"}.get(reason) if isinstance(reason, str) else None
+        content, output_error = _output_text(payload.get("output"), cutoff=finish_reason == "length")
         reported = payload.get("model")
         reported = reported if isinstance(reported, str) and reported.strip() else None
         request_id = None
@@ -262,6 +265,11 @@ class DeepSeekResponsesBackend(OpenAICompatibleBackend):
                 "unsupported_response": "The Responses output contains unsupported items or did not complete normally.",
                 "empty_response": "The Responses output has no nonempty assistant text.",
             }
+            partial = None
+            if (error == "truncated_response" and self._trace is not None and chunk_id is not None
+                    and content and not output_error and payload.get("error") is None and payload.get("object") == "response"):
+                partial = f"responses/{artifact_stem or chunk_id}.txt"
             raise InvalidResponseError(messages[error], code=error, attempts=attempt,
-                                       status_code=response.status_code, response_metadata=metadata)
+                                       status_code=response.status_code, response_metadata=metadata,
+                                       truncated_artifact=partial)
         return BackendResponse(text=content, **metadata)

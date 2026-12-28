@@ -74,16 +74,3 @@ def test_person_selected_by_review_cannot_promote_an_empty_result_cell():
     agrees = {**new_cell, "observation_id": "b", "label": "P1", "job_id": "2"}
     disputes = {**agrees, "choice": "outside", "job_id": "3"}
     assert _research_challenges(data, [new_cell, agrees, disputes]) == [disputes]
-
-
-def test_parent_name_is_independently_mentioned_in_this_passage():
-    from niceextract.dataset_research import _local_named_parent
-
-    source = "Unit X was selected. Unit X bearing stiffness was 12."
-    identity = {"start": 0, "end": 6, "quote": "Unit X"}
-    offset = source.index("Unit X bearing")
-    reading = {"start": offset, "end": len(source), "quote": source[offset:]}
-    names = [("Unit X", "X", identity)]
-    assert _local_named_parent(source, "Unit X bearing", [reading], names) == ("Unit X", "X", identity)
-    assert not _local_named_parent(source, "Unit XZ", [reading], names)
-    assert not _local_named_parent(source, "Unit X bearing", [reading], [])

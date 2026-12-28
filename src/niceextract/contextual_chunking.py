@@ -11,7 +11,7 @@ def extraction_context(task, *, resume_from=None, mode=None, neighbor_chars=None
     """Use the saved policy on resume and neighbor context for new observation runs."""
     policy = ContextOptions(mode="neighbors" if task.statement_protocol == "source-v2" else "none")
     if resume_from is not None:
-        from .execution import _checkpoint_path
+        from .diagnostics import _checkpoint_path
         path = _checkpoint_path(resume_from).parent.parent / "context-policy.json"
         if path.is_file():
             policy = ContextOptions.model_validate_json(path.read_bytes())

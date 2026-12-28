@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "niceextract"
-version = "0.1.0a5"
+version = "0.1.0"
 description = "Extract observations from research text and tables into JSON with source-linked evidence."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,7 +13,6 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = ["pydantic>=2.8,<3", "httpx>=0.27,<1", "certifi"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",

@@ -64,7 +64,7 @@ class TableWindowMigration:
         from .document_routing import table_input_for_chunk
         from .pipeline import _request
         from .schema_diagnostics import schema_request_info
-        from .table_routes import build_route_request
+        from .table_routes import _build_table_request
 
         directory = checkpoint.parent.parent
         truncations = {}
@@ -82,7 +82,8 @@ class TableWindowMigration:
             table = table_input_for_chunk(self.text, chunk, self.structure)
             request = _request(self.task, chunk, generation, state.output_protocol)
             if table is not None:
-                request = build_route_request("A", self.task.model_dump(mode="json"), table, chunk_id=key)
+                request = _build_table_request(self.task.model_dump(mode="json"), table,
+                                               chunk_id=key, revision="dev31-table-a-3")
                 request = request.model_copy(update={"generation": generation})
             if _read(directory, f"requests/{stem}.request.json") != backend.prepare_payload(request):
                 raise ValueError("legacy request missing, redacted or incompatible")

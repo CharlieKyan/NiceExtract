@@ -1,0 +1,35 @@
+{
+  "joint": {
+    "tables": [
+      {
+        "id": "cycles",
+        "name": "电芯循环性能",
+        "task": "cycles.json",
+        "subject": "电芯名称",
+        "instructions": "按电芯、实验、循环次数和测试倍率区分记录。每个性能读数用原文中的循环次数标记测点。测试设定可另列，只有明确适用于该电芯时才关联。保持率与基准成对记录。不要将材料属性当成电芯性能。",
+        "partners": {"容量保持率": "保持率基准"},
+        "context": ["循环次数", "测试倍率"],
+        "units": ["测试倍率", "放电容量", "容量保持率"],
+        "shared": ["测试倍率"],
+        "required": ["放电容量"],
+        "permitted_uses": {"放电容量": ["measured"], "容量保持率": ["measured"]}
+      },
+      {
+        "id": "materials",
+        "name": "材料基本信息",
+        "task": "materials.json",
+        "subject": "材料名称",
+        "instructions": "每种正极材料记一行。晶型和化学式属于材料，无需实验或测点。"
+      }
+    ]
+  },
+  "options": {
+    "model_id": "deepseek:deepseek-flash",
+    "max_attempts": 1,
+    "max_model_calls": 3,
+    "max_analysis_calls": 1,
+    "pass_calls": 1
+  },
+  "output_root": "outputs/joint",
+  "documents": [{"id": "demo", "input": "paper.md"}]
+}

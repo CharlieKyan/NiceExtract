@@ -22,6 +22,7 @@ _BOUND = re.compile(
     r"(?P<lt><|小于|低于|\b(?:below|less than)\b)", re.I)
 _OPERATOR = {"ge": ">=", "le": "<=", "gt": ">", "lt": "<"}
 _TYPICAL = re.compile(r"通常|一般|\b(?:usually|generally|typically)\b", re.I)
+_APPROXIMATE = re.compile(r"(?:≈|大约(?:为)?|约为|(?<![\u3400-\u9fff])约|\b(?:about|approximately|roughly)\b)\s*$", re.I)
 _QUALIFIED_BOUND = re.compile(
     r"\b(?:not|never|no|possibly|perhaps|might|hypothetically)\b|\b(?:cannot|could not)\b"
     r"|并非|不是|未|不|可能|假如|假设", re.I)
@@ -189,10 +190,18 @@ def value_statistic(source, obs, path, contexts=None, *, numeric_spelling=None):
         return "bound", bounds
     if "min" in parts:
         return "range", parts
+    # A short numeric value may omit an approximation printed immediately
+    # before it. Only carry it from the cited occurrence, never another reading.
+    if not path and len(contexts) == 1:
+        context = contexts[0]
+        approx = _APPROXIMATE.search(context)
+        if approx and not _QUALIFIED_BOUND.search(context[:approx.start()]):
+            parts["qualifier"] = approx[0].strip()
     kinds = {kind for kind, pattern in _LABELS.items() if any(re.search(pattern, s, re.I) for s in contexts)}
     if len(kinds) == 1:
         kind = kinds.pop()
-        return kind, {kind: parts["value"]}
+        parts[kind] = parts.pop("value")
+        return kind, parts
     return "value", parts
 
 

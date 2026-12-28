@@ -19,8 +19,8 @@ from .diagnostics import RunTrace, redact_text
 from .http_diagnostics import describe_http_error, is_json_prompt_requirement_error
 from .models import BackendResponse, ExtractionRequest
 from .schema_diagnostics import assess_schema_compliance, schema_request_info
-from .transport import (bounded_timeout, connection_signature, safe_to_retry, timeout_phase,
-                        tls_context, tls_fallback_reason, transport_details)
+from .transport import (bounded_timeout, connection_signature, failed_before_send, reconnect_before_send,
+                        safe_to_retry, timeout_phase, tls_context, tls_fallback_reason, transport_details)
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 429, 500, 502, 503, 504})
 _RESERVED_OPTIONS = frozenset({
@@ -83,7 +83,9 @@ class OpenAICompatibleBackend:
     ``base_url`` includes the API prefix, such as ``https://host.example/v1``.
     A request makes at most ``max_attempts`` attempts, each with an HTTPX
     bounded phase timeouts. Only safe connection failures and designated
-    transient HTTP statuses are retried; uncertain POST outcomes stop. Raw bodies and endpoint URLs are
+    transient HTTP statuses are retried; uncertain POST outcomes stop. With
+    ``retry_unsent``, a failed TCP/TLS connection may be re-established once
+    before sending anything to the model. Raw bodies and endpoint URLs are
     omitted; bounded, redacted server error fields are available separately.
     """
 
@@ -108,6 +110,7 @@ class OpenAICompatibleBackend:
         output_token_parameter: Literal["max_tokens", "max_completion_tokens"] = "max_tokens",
         tls_mode: Literal["auto", "1.2", "auto_fallback", "tls12_fallback"] = "tls12_fallback",
         read_timeout: float | None = None,
+        retry_unsent: bool = False,
     ) -> None:
         if not isinstance(base_url, str) or not base_url.strip():
             raise ConfigurationError("A nonempty HTTP(S) API base URL is required.")
@@ -145,6 +148,8 @@ class OpenAICompatibleBackend:
             raise ConfigurationError("max_attempts must be a positive integer.")
         if not callable(sleep_fn):
             raise ConfigurationError("sleep_fn must be callable.")
+        if type(retry_unsent) is not bool:
+            raise ConfigurationError("retry_unsent must be a boolean.")
         if structured_output not in ("off", "json_object", "json_schema"):
             raise ConfigurationError("structured_output must be 'off', 'json_object', or 'json_schema'.")
         if output_token_parameter not in self.output_token_parameters:
@@ -159,6 +164,7 @@ class OpenAICompatibleBackend:
         self.timeout = float(timeout) if timeout is not None else None
         self.read_timeout = float(read_timeout) if read_timeout is not None else None
         self.max_attempts = max_attempts
+        self.retry_unsent = retry_unsent
         self.structured_output = structured_output
         self.provider_options = _validate_provider_options(provider_options)
         check_structured_output(self.base_url, self.model, self.structured_output,
@@ -267,7 +273,7 @@ class OpenAICompatibleBackend:
             self.effective_tls_mode = self._tls_selection[1]
             return
         self._tls_selection = None
-        modes = ("1.2", "auto") if self.tls_mode == "tls12_fallback" else ("auto", "1.2")
+        modes = ["1.2", "auto"] if self.tls_mode == "tls12_fallback" else ["auto", "1.2"]
         fallback_reason = None
         for index, mode in enumerate(modes):
             self.effective_tls_mode = mode
@@ -283,10 +289,15 @@ class OpenAICompatibleBackend:
             except httpx.TransportError as exc:
                 observed = self._publish_connection(observation, request, self.last_probe_requests,
                                                     request_kind="tls_probe", request_status="transport_failure")
+                reconnect = self._request_state.reconnect and reconnect_before_send(exc, observed)
                 diagnostic, artifact = self._transport_failure(exc, request, 0, started=started, preflight=True,
-                                                              observation=observed)
+                                                              observation=observed, reconnect=reconnect)
+                if reconnect:
+                    self._reconnect(request, observed)
+                    modes.insert(index + 1, mode)
+                    continue
                 reason = tls_fallback_reason(exc, policy=self.tls_mode)
-                if index == 0 and reason is not None:
+                if fallback_reason is None and reason is not None:
                     fallback_reason = reason
                     continue
                 raise BackendError(
@@ -304,13 +315,22 @@ class OpenAICompatibleBackend:
             if self._trace is not None:
                 self._trace.event("transport", "tls_selected", chunk_id=request.chunk_id,
                                   configured_tls_mode=self.tls_mode, effective_tls_mode=mode,
-                                  fallback=index > 0, fallback_reason=fallback_reason,
+                                  fallback=fallback_reason is not None, fallback_reason=fallback_reason,
                                   probe_requests=self.last_probe_requests,
                                   probe_http_status=status, certificate_verification=True)
             return
 
+    def _reconnect(self, request, observation):
+        self._request_state.reconnect = False
+        if self._trace is not None:
+            self._trace.event("http", "reconnect_unsent", chunk_id=request.chunk_id,
+                              format_attempt=request.format_attempt, request_kind=observation["request_kind"],
+                              failure_phase=observation["failure_phase"])
+        self._pause(1)
+
     def generate(self, request: ExtractionRequest) -> BackendResponse:
         self.last_connection_observations = []
+        self._request_state.reconnect = self.retry_unsent is True
         payload = self.prepare_payload(request)
         context = {"chunk_id": request.chunk_id, "format_attempt": request.format_attempt}
         schema_info = schema_request_info(request.output_schema, self.structured_output)
@@ -338,7 +358,8 @@ class OpenAICompatibleBackend:
             verify=tls_context(self.effective_tls_mode) if self.effective_tls_mode in ("auto", "1.2") else True,
             follow_redirects=False,
         ) as client:
-            for attempt in range(1, self.max_attempts + 1):
+            attempt = 1
+            while attempt <= self.max_attempts:
                 observation = ConnectionObservation(self.base_url + self.endpoint_path, method="POST",
                                                     custom_transport=self._transport is not None)
                 client.event_hooks["response"] = [observation.response]
@@ -353,16 +374,24 @@ class OpenAICompatibleBackend:
                         extensions={"trace": observation.trace},
                     )
                 except httpx.TransportError as exc:
+                    # A failed setup consumes no model POST. Persist it under
+                    # its own name so a later interrupted reply stays visible.
+                    reconnect = (self._request_state.reconnect and self.max_attempts == 1
+                                 and reconnect_before_send(exc, observation.snapshot(request_status="transport_failure")))
                     observed = self._publish_connection(observation, request, attempt,
-                                                        request_kind="model_post", request_status="transport_failure")
+                                                        request_kind="unsent_connection" if reconnect else "model_post",
+                                                        request_status="transport_failure")
                     diagnostic, artifact = self._transport_failure(exc, request, attempt, started=started,
-                                                                  observation=observed)
-                    retryable = safe_to_retry(exc)
+                                                                  observation=observed, reconnect=reconnect)
+                    if reconnect:
+                        self._reconnect(request, observed)
+                        continue
+                    retryable = diagnostic["automatic_retry_allowed"]
                     timed_out = isinstance(exc, httpx.TimeoutException)
                     if attempt == self.max_attempts or not retryable:
                         message = (f"The model request timed out after {attempt} attempt(s)." if timed_out
                                    else f"The model request failed in transport after {attempt} attempt(s).")
-                        if not retryable:
+                        if diagnostic["request_outcome"] == "unknown":
                             message += " The server may have processed the request; it was not automatically retried."
                         raise BackendError(
                             message,
@@ -374,6 +403,7 @@ class OpenAICompatibleBackend:
                         self._trace.event("http", "retry", **context, attempt=attempt,
                                           reason="timeout" if timed_out else "transport")
                     self._pause(attempt)
+                    attempt += 1
                     continue
                 except httpx.DecodingError:
                     self._publish_connection(observation, request, attempt,
@@ -430,6 +460,7 @@ class OpenAICompatibleBackend:
                             self._trace.event("http", "retry", **context,
                                               attempt=attempt, status_code=response.status_code)
                         self._pause(attempt)
+                        attempt += 1
                         continue
                     message = (f"The model endpoint returned HTTP {response.status_code} "
                                f"after {attempt} attempt(s).")
@@ -461,6 +492,8 @@ class OpenAICompatibleBackend:
         self.last_connection_observations.append(observed)
         if self._trace is not None:
             suffix = f"probe-{attempt}" if request_kind == "tls_probe" else f"attempt-{attempt}"
+            if request_kind == "unsent_connection":
+                suffix += ".unsent"
             artifact = f"http/{request.artifact_stem}.{suffix}.connection.json"
             self._trace.write_json(artifact, observed)
             if self._trace.directory is not None:
@@ -471,25 +504,33 @@ class OpenAICompatibleBackend:
 
     def _transport_failure(self, exc: Exception, request: ExtractionRequest,
                            attempt: int, *, started: float, preflight: bool = False,
-                           observation: dict[str, Any] | None = None) -> tuple[dict[str, Any], str | None]:
+                           observation: dict[str, Any] | None = None,
+                           reconnect: bool = False) -> tuple[dict[str, Any], str | None]:
         with self._tls_lock:
             self._tls_selection = None
         diagnostic = transport_details(exc, tls_mode=self.tls_mode, attempt=attempt)
         active_timeout = httpx.Timeout(5.0) if preflight else self.effective_timeout
+        retryable = safe_to_retry(exc, observation)
+        posts = 0 if reconnect else attempt
         diagnostic.update(custom_transport=self._transport is not None,
                           effective_tls_mode=self.effective_tls_mode,
                           phase="preflight" if preflight else timeout_phase(exc),
                           timeout=active_timeout.as_dict(), elapsed_seconds=time.perf_counter() - started,
-                          probe_requests=self.last_probe_requests, model_post_attempts=attempt,
-                          request_outcome="not_sent" if preflight or safe_to_retry(exc) else "unknown",
-                          automatic_retry_allowed=False if preflight else safe_to_retry(exc))
+                          probe_requests=self.last_probe_requests, model_post_attempts=posts,
+                          request_outcome="not_sent" if preflight or failed_before_send(exc, observation) else "unknown",
+                          automatic_retry_allowed=reconnect if preflight else retryable)
         if observation is not None:
             diagnostic["connection_observation"] = observation
+            # The immediate reconnect allowance and a later, explicit resume
+            # are separate. Retain the cause even when that allowance is spent.
+            diagnostic["transient_before_send"] = reconnect_before_send(exc, observation)
         if self._transport is not None or self.effective_tls_mode == "not_applicable":
             diagnostic["certificate_verification"] = None  # Controlled by the injected transport.
         artifact = None
         if self._trace is not None and self._trace.directory is not None:
             suffix = f"probe-{self.last_probe_requests}" if preflight else f"attempt-{attempt}"
+            if reconnect and not preflight:
+                suffix += ".unsent"
             artifact = f"http/{request.artifact_stem}.{suffix}.transport.json"
             self._trace.write_json(artifact, diagnostic)
             self._trace.describe_artifact(artifact, "transport_error_details")
@@ -498,7 +539,7 @@ class OpenAICompatibleBackend:
                               format_attempt=request.format_attempt, attempt=attempt,
                               phase=diagnostic["phase"], request_outcome=diagnostic["request_outcome"],
                               automatic_retry_allowed=diagnostic["automatic_retry_allowed"],
-                              probe_requests=self.last_probe_requests, model_post_attempts=attempt,
+                              probe_requests=self.last_probe_requests, model_post_attempts=posts,
                               read_timeout=active_timeout.read, elapsed_seconds=diagnostic["elapsed_seconds"])
         return diagnostic, artifact
 
@@ -592,10 +633,18 @@ class OpenAICompatibleBackend:
                 code = "truncated_response"
             elif finish_reason == "content_filter":
                 code = "refusal"
+            partial = None
+            if (code == "truncated_response" and self._trace is not None and chunk_id is not None
+                    and payload.get("error") is None
+                    and isinstance(diagnostic_message, dict) and isinstance(diagnostic_message.get("content"), str)
+                    and diagnostic_message.get("role", "assistant") == "assistant"
+                    and not any(diagnostic_message.get(k) for k in ("refusal", "tool_calls", "function_call"))):
+                partial = f"responses/{artifact_stem or chunk_id}.txt"
             raise InvalidResponseError(
                 ("The model completion was truncated (finish_reason=length); the partial response was retained, not accepted."
                  if code == "truncated_response" else "The model completion was refused or did not finish normally."),
                 attempts=attempt, code=code, status_code=response.status_code, response_metadata=metadata,
+                truncated_artifact=partial,
             )
         message = choice.get("message")
         if not isinstance(message, dict):

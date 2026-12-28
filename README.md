@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/gh/CharlieKyan/NiceExtract@v0.1.0a5/docs/assets/niceextract-logo.png" alt="NiceExtract. Turn research papers into datasets you can verify." width="560">
+  <img src="https://cdn.jsdelivr.net/gh/CharlieKyan/NiceExtract@v0.1.0/docs/assets/niceextract-logo.png" alt="NiceExtract. Turn research papers into datasets you can verify." width="560">
 </p>
 
 # NiceExtract
@@ -12,24 +12,48 @@ NiceExtract is a Python framework that uses language models to extract observati
 
 ## Quick start
 
-Activate a fresh Python 3.11+ virtual environment. Install NiceExtract from [PyPI](https://pypi.org/project/niceextract/) and run the two bundled examples. The demo runs offline and requires no API key.
+Download the wheel from [GitHub Release 0.1.0](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0). In a fresh Python 3.11+ virtual environment, run these commands in the download folder. The demo uses synthetic examples offline and needs no credentials.
 
 ```sh
-pip install niceextract
+python -m pip install ./niceextract-0.1.0-py3-none-any.whl
+niceextract --version
 niceextract demo --output result.json
 ```
 
-Open `result.json` in the current folder. The demo replays fixed responses for a research excerpt and a purchase request. In the research example, sample A has the same pressure, 12 bar, at 25 °C and 50 °C. Each candidate keeps its temperature and source sentence. [Source passage](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/src/niceextract/examples/ccus.txt) · [Saved research example](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/examples/ccus-result.json)
+## Quality-first extraction for one paper
 
-For the research-table preview, download the wheel from the [0.1.0a5 GitHub Release](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a5). Once this version is listed on PyPI, you can also install it with `python -m pip install "niceextract==0.1.0a5"`. For a folder of Markdown papers and an existing task, run the command below after you have configured a model. Add `--check` to preview the jobs and call limits offline.
+`quality` reads the prose and tables, independently rereads the paper, then checks field meaning, shared conditions, participants and measurement events. Save `Fan A is rated at 30 W. At low speed, Fan A drew 12 W.` as UTF-8 in `paper.md`. Save the following as `task.json`. The task asks for the measured 12 W at low speed and excludes the 30 W rating.
+
+```json
+{
+  "prompt_description": "Report measured power for each device and setting. Preserve units. Exclude rated power.",
+  "field_list": {"power": "Power measured during operation"}
+}
+```
+
+```sh
+niceextract quality --input paper.md --task task.json --output draft.json --check
+```
+
+Use `--check` offline first. It counts first-read calls only. Review calls vary with the document. A live run sends the paper, task and related candidates to your provider and may incur substantial charges. Replace `MODEL` and the example URL with a JSON-capable model and its HTTPS endpoint. Store the key in the environment variable `MODEL_API_KEY`. The sample limit of 100 covers reading and review. Exhausting it can stop the run.
+
+```sh
+niceextract quality --input paper.md --task task.json --output draft.json --model-id MODEL --base-url https://provider.example/v1 --api-key-env MODEL_API_KEY --max-calls 100
+```
+
+Choose a new output filename. Review each observation against its `value_span`, `evidence` and conditions in `draft.json`. Other cells stay empty. A complete run returns `needs_review`. A partial run saves `partial` and exits with code 3. Both require review.
+
+Python users can call [`niceextract.extract_quality`](docs/observation-review.md). The existing `extract` batch CSV command, [joint extraction](docs/joint-extraction.md) and [`extract_table`](docs/core-runtime.md) remain available. Use [task confirmation](docs/task-chat.md) if you only have field names.
+
+## Batch CSV
+
+For several papers, configure a model and use the existing batch command. Append `--check` to preview the jobs offline.
 
 ```sh
 niceextract extract --input papers --task task.json --passes 2 --table-name "Measurements"
 ```
 
 Open `index.html` in the printed batch directory for links to the final CSVs by article title. A partial table is labeled. The first pass and its evidence remain available for review. [Research tables and passes](docs/dataset-assembly.md)
-
-If you already downloaded the wheel, run `python -m pip install ./niceextract-0.1.0a5-py3-none-any.whl` in its download folder. The release also includes the source distribution and SHA-256 checksums. [Release files](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a5)
 
 ## Why NiceExtract?
 

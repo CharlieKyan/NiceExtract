@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from .errors import TaskValidationError
 from .json_validation import JSONValidationError, load_json
 from .models import (
-    DocumentChunk, FieldSpec, RecordSpec, SimpleTaskInput, SourceSpan,
+    DEFAULT_DESCRIPTION, DocumentChunk, FieldSpec, RecordSpec, SimpleTaskInput, SourceSpan,
     TaskExampleExtraction, TaskInputMaterials, TaskSpec,
 )
 from .validation import error_path
@@ -139,12 +139,21 @@ def validate_compiled_task(task: TaskSpec) -> None:
     if materials is None:
         return
     _check_materials(materials, emit_warnings=False)
+    if materials.description_source == "default" and materials.prompt_description.strip() != DEFAULT_DESCRIPTION:
+        raise ValueError("Default task description does not match the compiler text.")
     if (task.name != _COMPILED_NAME or task.description != materials.prompt_description
             or task.record_types != _records(materials)):
         raise ValueError("input_materials do not match the compiled task; update the simple task inputs and compile again")
     if (any(task.field_types.get(k) != v for k, v in materials.field_types.items())
             or any(v.source != "model" for k, v in task.field_types.items() if k not in materials.field_types)):
         raise ValueError("Prepared field types must preserve the user's declarations and identify model suggestions.")
+
+
+def needs_confirmation(task) -> bool:
+    """Bare columns need a scope or row rule before the first reading."""
+    compiled = task if isinstance(task, TaskSpec) else resolve_task(task)
+    inputs = compiled.input_materials
+    return bool(inputs and inputs.description_source == "default" and not inputs.row_definition)
 
 
 def compile_task(*, prompt_description: str | None = None, field_list=None, columns=None, row_definition=None,
@@ -160,11 +169,13 @@ def compile_task(*, prompt_description: str | None = None, field_list=None, colu
                 or len(set(field_list)) != len(field_list)):
             raise TaskValidationError("columns must contain distinct nonblank names.")
         field_list = {name: name for name in field_list}
+    description_source = "default" if prompt_description is None else "user"
     if prompt_description is None:
-        prompt_description = "Extract the requested attributes with original source evidence for each observation."
+        prompt_description = DEFAULT_DESCRIPTION
     materials = _validate(TaskInputMaterials, {
         "prompt_description": prompt_description, "field_list": field_list,
         "row_definition": row_definition,
+        "description_source": description_source,
         "compiler_revision": "formal-rows-v1" if formal else "simple-observation-v1",
         "examples": [] if examples is None else examples,
         "field_types": {} if field_types is None else field_types,

@@ -90,7 +90,7 @@ def coverage_targets(task, table, parsed):
 
 def _receipt_key(record, lookup):
     """An identical claim needs the same source selections, scope, values and bindings."""
-    from .execution import digest
+    from .json_validation import digest
     from .table_routes import _resolve
 
     binding = record["fields"].get("value", {})

@@ -18,7 +18,7 @@ from .evidence import is_missing
 from .execution import digest
 from .filing_evidence import filing_citation_problem
 from .value_location import locate_value
-from .verification_sources import eligible_region
+from .verification_sources import evidence_exclusions, eligible_region, touches_unread
 
 
 _PAIR_AXES = {"same_measurement", "shared_scope"}
@@ -28,7 +28,7 @@ _PRIOR_KEYS = ("rows", "subject_label_field", "identity_fields", "row_identity_l
                "annotation_columns", "statistic_columns")
 
 
-def _review_index(decisions, source, observations, source_hash):
+def _review_index(decisions, source, observations, source_hash, *, unread=()):
     indexed = defaultdict(dict)
     for decision in decisions:
         oid, axis = decision.get("observation_id"), decision.get("axis")
@@ -49,6 +49,9 @@ def _review_index(decisions, source, observations, source_hash):
         if key in indexed[oid]:
             raise ValueError("Repeated evidence review decision.")
         indexed[oid][key] = decision
+    if unread:
+        for oid, choices in indexed.items():
+            indexed[oid] = {k: v for k, v in choices.items() if not touches_unread(v["evidence"], unread)}
     return indexed
 
 
@@ -427,7 +430,7 @@ def project_formal_rows(dataset, source, *, subject_label_field, context_fields=
     identities = list(dict.fromkeys([subject_label_field, *data.get("identity_fields", [])]))
     validate_dataset_options(data["schema"], subject_label_field=subject_label_field, identity_fields=identities,
                              row_policy="formal", context_fields=context_fields)
-    damaged = data.get("table_fallbacks", ())
+    damaged = evidence_exclusions(data)
     sentences = list(_sentence_spans(source, damaged))
     additions = alternate_readings(source, data, identities, context_fields)
     data["observations"].extend(additions)
@@ -437,10 +440,12 @@ def project_formal_rows(dataset, source, *, subject_label_field, context_fields=
     by_id = {o["observation_id"]: o for o in data["observations"]}
     if len(by_id) != len(data["observations"]):
         raise ValueError("Formal projection requires unique observation IDs.")
-    reviews = _review_index(decisions, source, by_id, source_hash)
+    unread = data.get("unread_ranges", ())
+    reviews = _review_index(decisions, source, by_id, source_hash, unread=unread)
     from .dataset_subject_identity import _apply_decisions
     human = {}
-    _apply_decisions(source, source_hash, by_id, data.get("subject_organization", {}).get("decisions", []), human)
+    _apply_decisions(source, source_hash, by_id, data.get("subject_organization", {}).get("decisions", []),
+                     human, unread=unread)
     registry = {o["object_id"]: o for o in data["lineage"].get("objects", [])}
     citations = {r["evidence_id"]: r for r in data["lineage"].get("evidence", [])}
     edges = defaultdict(list)

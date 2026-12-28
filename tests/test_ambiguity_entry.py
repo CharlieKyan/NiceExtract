@@ -27,7 +27,7 @@ def test_ambiguous_object_and_its_binding_isolated_other_proposals_retained(tmp_
 
 
 @pytest.mark.parametrize("case, max_calls, expected_jobs, expected_calls", [
-    ("hard", 2, ["failed", "pending"], ["extraction", "decide"]),
+    ("hard", 2, ["failed", "completed"], ["extraction", "decide", "decide"]),
     ("pending", 1, ["review_required", "pending"], ["extraction", "decide"]),
     ("limited", 8, ["limited", "limited"], ["extraction"] + ["search"] * 8),
 ])
@@ -45,12 +45,13 @@ def test_cli_review_exit_does_not_hide_hard_pending_or_limited_work(tmp_path, ca
     if case == "pending":
         assert len(analysis["objects"]) == 5
         assert sum(item["binding_status"] == "supported" for item in analysis["observations"]) == 5
-    else:
+    elif case == "limited":
         assert analysis["objects"] == []
         assert all(item["subject_id"] is None for item in analysis["observations"])
     if case == "hard":
         assert analysis["status"] == "failed"
         assert analysis["jobs"][0]["steps"][-1]["error_code"] != "quote_ambiguous"
+        assert {obj["name"] for obj in analysis["objects"]} == {f"A{n:02d}" for n in range(7, 13)}
 
 
 def test_python_without_output_retains_review_material_for_later_manual_export(tmp_path):

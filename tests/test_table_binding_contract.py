@@ -71,7 +71,7 @@ def test_simple_task_receives_complete_format_example_separate_from_actual_sourc
     index = build_table_input(SOURCE)
     request = build_route_request("A", task().model_dump(mode="json"), index)
     payload = json.loads(request.messages[1]["content"])
-    assert payload["table_request_revision"] == TABLE_REQUEST_REVISION == "dev31-table-a-3"
+    assert payload["table_request_revision"] == TABLE_REQUEST_REVISION == "dev31-table-a-4"
     assert payload["schema"] == request.output_schema
     assert payload["table"] == index
     assert set(payload["task"]["record_types"]) == {"pressure", "temperature"}
@@ -134,3 +134,37 @@ def test_repeated_object_in_other_section_is_not_silently_rebound():
                for issue in result["issues"])
     assert result["candidates"][0]["original_records"] == [before]
     assert record == before
+
+
+def test_per_source_relations_validate_repeated_readings_in_their_own_cells():
+    source = "Table 1 Gauge tests\n<table><tr><td>Gauge</td><td>North</td><td>South</td></tr>" \
+             "<tr><td>Pressure (kPa)</td><td>7</td><td>7</td></tr></table>"
+    index = build_table_input(source)
+    entries = index["entries"]
+    start = source.index("Table 1")
+    title = {"ref": "neighbor_before", "quote": "Table 1 Gauge tests"}
+    entries.append({**title, "kind": "neighbor_before", "start": start, "end": start + len(title["quote"])})
+    north, south, metric, value, other = [{k: e[k] for k in ("ref", "quote")} for e in entries[1:6]]
+    row = {"record_id": "north", "record_type": "pressure", "scope": "individual", "scope_sources": [],
+           "anchors": [value], "fields": {
+               "value": {"value": "7", "sources": [value], "relation": "anchor"},
+               "entity": {"value": "North", "sources": [north], "relation": "column"},
+               "unit": {"value": "kPa", "sources": [metric], "relation": "row"},
+               "conditions": {"value": "Gauge tests", "relation": "context",
+                              "sources": [{**metric, "relation": "row"}, {**title, "relation": "context"}]}}}
+    def evaluate(record):
+        parsed = parse_route_response_partial("A", json.dumps({"records": [record]}))
+        assert not parsed["rejections"]
+        return evaluate_route("A", parsed, index, task().model_dump(mode="json"))
+
+    evaluation = evaluate(row)
+    assert not evaluation["issues"]
+    second = deepcopy(row)
+    second["fields"]["value"]["sources"] = second["anchors"] = [other]
+    assert "relation_geometry_mismatch" in {i["code"] for i in evaluate(second)["issues"]}
+    second["fields"]["entity"].update(value="South", sources=[south])
+    assert not evaluate(second)["issues"]
+    second["fields"]["conditions"]["sources"][0]["relation"] = "column"
+    assert "relation_geometry_mismatch" in {i["code"] for i in evaluate(second)["issues"]}
+    second["anchors"][0] = {**other, "relation": "anchor"}
+    assert parse_route_response_partial("A", json.dumps({"records": [second]}))["rejections"]

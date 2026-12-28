@@ -83,6 +83,56 @@ def test_explicit_target_is_compared_with_user_field_and_same_value_measurement(
     assert fit["status"] == expected
 
 
+@pytest.mark.parametrize("task,definition,expected", [
+    ("整理强度数据。", "强度", {"80", "73", "70"}),
+    ("整理本次试验的测量结果。保留原单位。", "强度", {"73"}),
+    ("整理数据。", "实验测得的强度", {"73"}),
+    ("整理数据。", "Strength determined by physical testing; exclude design targets", {"73"}),
+    ("材料的设计强度与实测强度均收。", "强度", {"80", "73", "70"}),
+    ("整理数据。", "强度，包括设计值、实测值或原文未说明方法的强度", {"80", "73", "70"}),
+])
+def test_requested_measurement_use_in_the_main_table(task, definition, expected):
+    claims = ["A 板的强度设计目标为80 MPa。", "A 板的强度实际测得73 MPa。", "B 板的强度为70 MPa。"]
+    records = []
+    for entity, value, claim in zip(("A 板", "A 板", "B 板"), ("80", "73", "70"), claims):
+        readings = {"entity": entity, "value": value, "unit": "MPa", "conditions": None}
+        records.append({"record_type": "强度", "name_handling": "as_reported", "values": readings,
+                        "quotes": {k: claim if v else "" for k, v in readings.items()}})
+    run = extract("".join(claims), prompt_description=task, field_list={"id": "试板", "强度": definition},
+                  table_subject="试板", dataset_options={"subject_label_field": "id"},
+                  backend=ReplayBackend([{"records": records}], output_protocol="flat-v1"))
+    assert {row["强度"] for row in run.dataset["rows"] if row["强度"]} == expected
+    uses = {obs["value"]: obs["measurement_use"] for obs in run.dataset["observations"]}
+    assert uses == {"80": "design_target", "73": "measured", "70": "unspecified"}
+
+
+def test_measured_or_modeled_is_not_a_measured_only_instruction():
+    from niceextract.dataset_field_fit import _measurement_field, _measurement_task
+    assert not _measurement_field("实测值或模型结果均可")
+    assert not _measurement_task("整理本次试验的测量结果。实测值或模型结果均可。")
+
+
+@pytest.mark.parametrize("definition,second,expected", [
+    ("Surface flow rate (SFR)", "Panels A and B ran under a SFR of 8 L/s.", True),
+    ("Surface flow rate (SFR)", "Panels A and B ran under a SFR of 2 L/s at a pressure of 8 Pa.", False),
+    ("Flux; exclude SFR", "Panels A and B ran under a SFR of 8 L/s.", False),
+    ("Flux", "Panels A and B ran under a SFR of 8 L/s.", False),
+])
+def test_source_and_task_must_agree_on_abbreviation_at_the_reading(definition, second, expected):
+    from niceextract.dataset_resolution import resolve_observations
+    from test_dataset_resolution import _observation
+    first = "The loop ran at 4 L/s (surface flow rate)."
+    text = first + "\n" + second
+    known = _observation(text, "known", first, "loop", "4", source_property="surface flow rate")
+    pending = _observation(text, "pending", second, "Panel A", "8", target_match="unknown", property_name=None)
+    analysis = {"observations": [known, pending], "task": {"fields": {"mass": definition}},
+                "table_subject": "panels", "objects": [], "relations": [], "evidence": []}
+    fit = resolve_observations(text, {}, analysis, identity_fields=[], row_subject="panels")["pending"]["fit"]
+    assert (fit["reason"] == "task_abbreviation_at_value") is expected
+    if expected:
+        assert {ref["quote"] for ref in fit["evidence"]} == {first, second}
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 def test_relation_cell_needs_its_own_header_within_one_simple_panel(transpose):
     def path(grid, *, include_role=True, two_targets=False):

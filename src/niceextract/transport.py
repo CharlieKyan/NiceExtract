@@ -13,7 +13,31 @@ from urllib.request import getproxies
 import certifi
 import httpx
 
-from .errors import ConfigurationError
+from .errors import BackendError, ConfigurationError
+
+
+TRANSPORT_FAILURE_LIMIT = 3
+
+
+def service_failure(exc) -> bool:
+    """A different packet cannot fix an access, billing or certificate error."""
+    if not isinstance(exc, BackendError):
+        return False
+    if exc.status_code in {401, 402, 403} or exc.code in {
+            "authentication_error", "billing_error", "permission_denied"}:
+        return True
+    details = exc.http_diagnostics or {}
+    return any(cause.get("type") in {"SSLCertVerificationError", "PermissionError"}
+               or cause.get("reason") == "CERTIFICATE_VERIFY_FAILED"
+               for cause in details.get("causes", []) if isinstance(cause, dict))
+
+
+def pause_after_failure(backend, streak: int) -> None:
+    """Space independent work after an outage without replaying the failed POST."""
+    if streak and getattr(backend, "retry_unsent", False) is True:
+        pause = getattr(backend, "_pause", None)
+        if callable(pause):
+            pause(streak + 1)
 
 
 def bounded_timeout(timeout: float | None = None, read_timeout: float | None = None) -> httpx.Timeout:
@@ -73,9 +97,38 @@ def connection_signature(base_url: str, mode: str, transport: object) -> tuple:
     return base_url, mode, id(transport), tuple(sorted(getproxies().items())), tuple(certificates)
 
 
-def safe_to_retry(exc: httpx.TransportError) -> bool:
-    # Read/write failures can occur after the provider has started generation.
-    return isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout))
+def failed_before_send(exc: httpx.TransportError, observation: dict[str, Any] | None) -> bool:
+    # An observed send or response overrides an apparent connection error.
+    if not isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout)):
+        return False
+    if observation is not None and (
+        observation["headers_received"] or observation["body_complete"]
+        or any(observation["phase_seconds"][phase] is not None for phase in
+               ("request_headers", "request_body", "response_headers", "response_body"))
+    ):
+        return False
+    return not any(isinstance(item, (httpx.ProxyError, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError,
+                                     httpx.ReadTimeout, httpx.WriteTimeout))
+                   for item in exception_chain(exc))
+
+
+def safe_to_retry(exc: httpx.TransportError, observation: dict[str, Any] | None = None) -> bool:
+    return failed_before_send(exc, observation) and not any(
+        isinstance(item, (ssl.SSLCertVerificationError, PermissionError))
+        or isinstance(item, ssl.SSLError) and getattr(item, "reason", None) == "CERTIFICATE_VERIFY_FAILED"
+        for item in exception_chain(exc))
+
+
+def reconnect_before_send(exc: httpx.TransportError, observation: dict[str, Any]) -> bool:
+    """Require an observed TCP/TLS failure before spending the one extra connection attempt."""
+    if (observation["custom_transport"] or observation["failure_phase"] not in {"tcp_connect", "tls_handshake"}
+            or not safe_to_retry(exc, observation)):
+        return False
+    # Retry interrupted connections with the same trust settings. TLS version
+    # compatibility is handled separately by the unauthenticated probe.
+    return all(not isinstance(item, ssl.SSLError) or isinstance(item, ssl.SSLEOFError)
+               or getattr(item, "reason", None) == "UNEXPECTED_EOF_WHILE_READING"
+               for item in exception_chain(exc))
 
 
 def timeout_phase(exc: BaseException) -> str | None:

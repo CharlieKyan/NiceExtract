@@ -27,7 +27,7 @@ def _read_value_role(value):
 
 # This optional interpretation is independent of the original value and its evidence.
 ModelValueRole = Annotated[ValueRole, BeforeValidator(_read_value_role)]
-ReportedUse = Literal["measured", "model_input", "model_output", "process_setting", "derived_setting",
+ReportedUse = Literal["measured", "indirect", "model_input", "model_output", "process_setting", "derived_setting",
                       "boundary_condition", "classification_threshold", "sensitivity_input_range", "unspecified"]
 
 
@@ -246,8 +246,24 @@ class SimpleTaskInput(ContractModel):
         return result
 
 
+DEFAULT_DESCRIPTION = "Extract the requested attributes with original source evidence for each observation."
+
+
 class TaskInputMaterials(SimpleTaskInput):
     """Versioned inputs bound to a deterministically compiled task."""
+
+    # Old archives stored the prompt alone. Persist the origin only where
+    # needed to distinguish an explicit copy of the default from a bare list.
+    description_source: Literal["user", "default"] = "user"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _restore_description_source(cls, data):
+        if isinstance(data, dict) and "description_source" not in data:
+            prompt = data.get("prompt_description")
+            default = isinstance(prompt, str) and prompt.strip() == DEFAULT_DESCRIPTION
+            return {**data, "description_source": "default" if default else "user"}
+        return data
 
     input_version: Literal["0.1"] = "0.1"
     compiler_revision: Literal["simple-observation-v1", "formal-rows-v1"] = "simple-observation-v1"
@@ -256,6 +272,8 @@ class TaskInputMaterials(SimpleTaskInput):
     @model_serializer(mode="wrap")
     def _serialize_materials(self, handler):
         result = self._serialize_inputs(handler)
+        if self.description_source == "default" or self.prompt_description.strip() != DEFAULT_DESCRIPTION:
+            result.pop("description_source", None)
         if self.row_definition is None:
             result.pop("row_definition", None)
         return result
@@ -275,6 +293,16 @@ class TaskSpec(ContractModel):
 
     def typed_value(self, record_type: str, field: str) -> bool:
         return field == "value" and record_type in self.field_types
+
+    def accepts_value(self, record_type: str, field: str, value: Scalar) -> bool:
+        """Use the same scalar contract for replies and later evidence validation."""
+        if value is None:
+            return True
+        if self.typed_value(record_type, field) and type(value) in (int, float):
+            return True
+        accepted = {"string": (str,), "integer": (int,), "number": (int, float), "boolean": (bool,)}
+        # A boolean is never a number in the extraction schema.
+        return type(value) in accepted[self.record_types[record_type].fields[field].type]
 
     @model_validator(mode="after")
     def check_names(self) -> TaskSpec:

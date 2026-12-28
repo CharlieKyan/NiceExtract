@@ -6,7 +6,7 @@ import re
 from .evidence import is_missing
 from .execution import digest
 from .structure import build_structure
-from .verification_sources import SourceIndex, eligible_region, outside_fallback_tables
+from .verification_sources import evidence_exclusions, SourceIndex, eligible_region, outside_fallback_tables
 
 
 # A number is a retrieval cue, including a count. Years, figure labels and limits may
@@ -74,7 +74,7 @@ def discover_gaps(source: str, result: dict, analysis: dict) -> list[dict]:
         if diagnostics:
             gaps.append({"kind": "table_coverage", "table_id": table.table_id, "diagnostics": diagnostics,
                          "span": {"start": table.span.start, "end": table.span.end}})
-    for passage in SourceIndex(source, table_fallbacks=result.get("table_fallbacks", ())).passages:
+    for passage in SourceIndex(source, table_fallbacks=evidence_exclusions(result)).passages:
         # Ignore numeric HTML attributes; visible cell text retains its exact offsets.
         visible = re.sub(r"<[A-Za-z/][^<>]*>", lambda tag: " " * len(tag.group()), passage["text"])
         uncovered = []
@@ -149,7 +149,7 @@ def _relation_item(source, observation, table_fallbacks):
 
 def review_packs(dataset, source):
     groups = defaultdict(list)
-    table_fallbacks = dataset.get("table_fallbacks", ())
+    table_fallbacks = evidence_exclusions(dataset)
     for observation in dataset["observations"]:
         prepared = _relation_item(source, observation, table_fallbacks)
         if prepared:

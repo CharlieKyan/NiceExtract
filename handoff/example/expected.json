@@ -1,0 +1,86 @@
+{
+  "schema_version": "1",
+  "engine_version": "@VERSION@",
+  "mode": "replay",
+  "status": "needs_review",
+  "source_sha256": "f8c3cad5c62b0db82e507274fa75c9676113141bc9981588eb305e314396705f",
+  "calls": 5,
+  "columns": [
+    "功率",
+    "转速"
+  ],
+  "rows": [
+    {
+      "id": "f1",
+      "field": "功率",
+      "cells": {
+        "功率": "18",
+        "转速": null
+      },
+      "subject": "晨星号",
+      "unit": "W",
+      "conditions": "低速档",
+      "occasion": null,
+      "scope": null,
+      "review": "pending",
+      "value_span": {
+        "start": 20,
+        "end": 22,
+        "quote": "18"
+      },
+      "evidence": [
+        {
+          "quote": "晨星号在低速档测得功率 18 W。",
+          "start": 8,
+          "end": 25,
+          "roles": [
+            "entity",
+            "value",
+            "unit",
+            "conditions"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f2",
+      "field": "转速",
+      "cells": {
+        "功率": null,
+        "转速": "720"
+      },
+      "subject": "晨星号",
+      "unit": "rpm",
+      "conditions": "高速档",
+      "occasion": null,
+      "scope": null,
+      "review": "pending",
+      "value_span": {
+        "start": 38,
+        "end": 41,
+        "quote": "720"
+      },
+      "evidence": [
+        {
+          "quote": "晨星号在高速档测得转速 720 rpm。",
+          "start": 26,
+          "end": 46,
+          "roles": [
+            "entity",
+            "value",
+            "unit",
+            "conditions"
+          ]
+        }
+      ]
+    }
+  ],
+  "review": {
+    "required": true,
+    "first_read": "complete",
+    "problems": [],
+    "uncertain_chunks": 0,
+    "table_fallbacks": 0,
+    "withheld_first_read": 0
+  }
+}

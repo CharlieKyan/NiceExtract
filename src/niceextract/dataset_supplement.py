@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import closing
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ from .errors import BackendError
 from .execution import digest
 from .models import BackendResponse, ExtractionRequest
 from .responses_backend import DeepSeekResponsesBackend
+from .transport import TRANSPORT_FAILURE_LIMIT, pause_after_failure, service_failure
 
 __all__ = ["discover_gaps", "run_supplement"]
 PROTOCOL_VERSION = "dataset-review-v2"
@@ -83,16 +85,70 @@ def _open_ledger(path, document):
     return db
 
 
-def _reserve(db, job, provider, maximum, retry_failed=True):
+@dataclass
+class SupplementProgress:
+    """State shared by the rounds of one invocation, never by unrelated runs."""
+    total_limit: int
+    retry_through: int | None = None
+    transport_streak: int = 0
+    pause_pending: bool = False
+    service_blocked: bool = False
+
+
+def _unsent_credit(detail):
+    """Only a transient, provably unsent single attempt can lend its reservation."""
+    if (not isinstance(detail, dict) or detail.get("reason") != "BackendError"
+            or detail.get("service_blocked") or detail.get("code") not in ("timeout", "transport_error")
+            or detail.get("http_status") is not None or detail.get("request_outcome") != "not_sent"):
+        return False
+    posts = detail.get("model_post_attempts")
+    phase = detail.get("phase")
+    if type(posts) is not int or "phase" not in detail or "http_status" not in detail:
+        return False
+    if phase == "preflight" and posts == 0:
+        # dev6 recorded probe timeouts before any model POST, but lacked the
+        # transient flag. An unclassified TLS error may be a certificate failure.
+        return detail.get("transient_before_send", detail["code"] == "timeout") is True
+    return (detail.get("transient_before_send") is True and phase in (None, "connect")
+            and posts == 1)
+
+
+def _transferable_credit(db, provider, progress, row, active):
+    # A new analysis can change an adaptive packet's job ID. Only a reservation
+    # whose old packet disappeared is available to a different, unseen packet.
+    candidates = [row] if row else db.execute(
+        "SELECT id,job,state,detail,calls FROM attempts WHERE provider=? AND id<=? "
+        "AND state='failed' AND calls=1 ORDER BY id", (provider, progress.retry_through))
+    for number, previous, state, payload, calls in candidates:
+        if (number > progress.retry_through or state != "failed" or calls != 1
+                or (not row and previous in active) or not _unsent_credit(json.loads(payload or "null"))):
+            continue
+        if not db.execute("SELECT 1 FROM attempts WHERE job=? AND provider=? AND id<>? AND calls>0",
+                          (previous, provider, number)).fetchone():
+            return number
+    return None
+
+
+def _reserve(db, job, provider, maximum, retry_failed, progress, active):
     """Commit a credit before dispatch; concurrent clients and interrupted calls retain their costs."""
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT state FROM attempts WHERE job=? AND provider=? "
+        row = db.execute("SELECT id,job,state,detail,calls FROM attempts WHERE job=? AND provider=? "
                          "ORDER BY id DESC LIMIT 1", (job, provider)).fetchone()
-        if row and (not retry_failed or row[0] in {"complete", "started", "uncertain"}):
+        if not row and not retry_failed and db.execute("SELECT 1 FROM attempts WHERE job=?", (job,)).fetchone():
+            # A different endpoint cannot turn an existing request into an unseen one.
             return None
         used, = db.execute("SELECT COALESCE(SUM(calls), 0) FROM attempts").fetchone()
-        if used >= maximum:
+        if not retry_failed and (row or used == progress.total_limit):
+            if not progress.retry_through or used > progress.total_limit:
+                return None
+            credit = _transferable_credit(db, provider, progress, row, active)
+            if credit is None:
+                return None
+            # Transfer the original credit atomically. Retain the failure for
+            # audit and keep SUM(calls) unchanged, including after a crash.
+            db.execute("UPDATE attempts SET calls=0 WHERE id=?", (credit,))
+        elif used >= maximum or (row and row[2] in {"complete", "started", "uncertain"}):
             return None
         cursor = db.execute("INSERT INTO attempts(job,provider,state) VALUES (?,?,'started')", (job, provider))
         return cursor.lastrowid
@@ -103,6 +159,10 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
     if pack["kind"] == "source_findings":
         from .dataset_statement_review import DISCOVERY_INSTRUCTIONS, SourceFindings, checked_statements
         instructions, schema = DISCOVERY_INSTRUCTIONS, SourceFindings.model_json_schema()
+        if any(s.get("unresolved") for s in pack["sentences"]):
+            instructions += (" An unresolved candidate is a question, not an accepted fact. Check its field and "
+                             "direct owner in the numbered sentence. Return a finding only if that statement "
+                             "supports the suggested assignment with the exact source property, value and conditions.")
     elif statements:
         from .dataset_statement_review import INSTRUCTIONS, Statements, checked_statements
         instructions, schema = INSTRUCTIONS, Statements.model_json_schema()
@@ -112,6 +172,7 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
         {"role": "system", "content": instructions + "\nResponse schema: " + _json(schema)},
         {"role": "user", "content": _json(pack)}], output_schema=schema)
     usage, calls = {}, 1
+    transport_failure = service_blocked = False
     try:
         raw = backend.generate(request)
     except Exception as exc:
@@ -120,9 +181,14 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
                      and (exc.http_diagnostics or {}).get("request_outcome") != "unknown")
         state, detail = ("failed" if can_retry else "uncertain"), type(exc).__name__
         if isinstance(exc, BackendError):
+            service_blocked = service_failure(exc)
+            transport_failure = (not service_blocked and exc.code in {"timeout", "transport_error"}
+                                 and exc.status_code is None)
             diagnostics = exc.http_diagnostics or {}
             detail = {"reason": "BackendError", "code": exc.code, "http_status": exc.status_code}
-            for name in ("phase", "request_outcome", "model_post_attempts"):
+            if service_blocked:
+                detail["service_blocked"] = True
+            for name in ("phase", "request_outcome", "model_post_attempts", "transient_before_send"):
                 if name in diagnostics:
                     detail[name] = diagnostics[name]
             if diagnostics.get("request_outcome") == "not_sent":
@@ -155,6 +221,7 @@ def _review(db, reservation, job, pack, backend, source, conflicts, secrets):
                    (state, _json(detail), _json(usage), calls, reservation))
     if calls > 1:
         raise ValueError("Supplement backend violated its single-attempt contract; actual attempts are recorded.")
+    return transport_failure, service_blocked
 
 
 def supplement_provider(backend):
@@ -170,10 +237,10 @@ def supplement_provider(backend):
 
 def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, backend=None, secrets=(),
                    statements=False, discovery=False, dispatch_limit=None, retry_failed=True,
-                   previous_windows=None) -> dict:
+                   previous_windows=None, adaptive=False, _progress=None) -> dict:
     """Review difficult relations and source gaps; return a separate model-attributed sidecar.
 
-    The SQLite ledger is specific to one document. The cap counts every dispatch across
+    The SQLite ledger is specific to one document. The cap counts reservations across
     invocations, models and protocol revisions. Only explicit attempts may send source
     material. Injected adapters must issue at most one generation request per invocation.
     An injected adapter can supply its credential strings via secrets for output protection.
@@ -194,17 +261,23 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
     provider = supplement_provider(backend)
     if dispatch_limit is not None and (type(dispatch_limit) is not int or dispatch_limit < 0):
         raise ValueError("dispatch_limit must be a nonnegative integer.")
-    if statements and discovery:
+    if statements and discovery or adaptive and not discovery:
         raise ValueError("Choose one supplement protocol.")
     conflicts = {frozenset((r["source_id"], r["target_id"])) for r in dataset.get("lineage", {}).get("relations", [])
                  if r["predicate"] == "different_from"}
     jobs, oversized, decisions, failures, pending = [], set(), [], [], []
     usage = Counter()
     document_id = dataset["document_id"]
+    progress = _progress or SupplementProgress(max_calls)
     with closing(_open_ledger(ledger_path, digest([document_id, source_hash]))) as db:
+        if progress.retry_through is None:
+            # New failures must not become eligible again in a later round.
+            progress.retry_through = 0
+            if not retry_failed and getattr(backend, "retry_unsent", False) is True:
+                progress.retry_through, = db.execute("SELECT COALESCE(MAX(id),0) FROM attempts").fetchone()
         if discovery or statements:
             from .dataset_statement_review import statement_packs
-            packs = statement_packs(dataset, source, discovery=discovery)
+            packs = statement_packs(dataset, source, discovery=discovery, adaptive=adaptive)
         else:
             packs = review_packs(dataset, source)
         windows = {}
@@ -217,8 +290,13 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
             packs = sorted(packs, key=lambda pack: window(pack) in known)
         dispatched = 0
         protocol = "source-findings-v1" if discovery else "statement-review-json-v2" if statements else PROTOCOL_VERSION
-        for pack in packs:
-            job = "supplement-" + digest([protocol, pack, sorted(sorted(c) for c in conflicts)])[:32]
+        relations = sorted(sorted(c) for c in conflicts)
+        packets = (("supplement-" + digest([protocol, pack, relations])[:32], pack) for pack in packs)
+        active = set()
+        if progress.retry_through:
+            packets = list(packets)
+            active = {job for job, _ in packets}
+        for job, pack in packets:
             jobs.append(job)
             if previous_windows is not None:
                 windows[job] = window(pack)
@@ -228,19 +306,31 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
             if len(serialized) > 48000:
                 oversized.add(job)
                 continue
-            if max_calls and (dispatch_limit is None or dispatched < dispatch_limit):
-                reservation = _reserve(db, job, provider, max_calls, retry_failed)
+            if (max_calls and not progress.service_blocked and progress.transport_streak < TRANSPORT_FAILURE_LIMIT
+                    and (dispatch_limit is None or dispatched < dispatch_limit)):
+                if progress.pause_pending:
+                    pause_after_failure(backend, progress.transport_streak)
+                    progress.pause_pending = False
+                reservation = _reserve(db, job, provider, max_calls, retry_failed, progress, active)
                 if reservation is not None:
-                    _review(db, reservation, job, pack, backend, source, conflicts, secrets)
+                    failed, progress.service_blocked = _review(
+                        db, reservation, job, pack, backend, source, conflicts, secrets)
+                    progress.transport_streak = progress.transport_streak + 1 if failed else 0
+                    progress.pause_pending = failed
                     dispatched += 1
+        round_full = dispatched > 0 and dispatched == dispatch_limit
+        retired_credit = (round_full and progress.retry_through
+                          and _transferable_credit(db, provider, progress, None, active) is not None)
         rows = db.execute("SELECT id,job,provider,state,detail,usage,calls FROM attempts ORDER BY id").fetchall()
     active = set(jobs)
     latest = {}
+    deferred_unsent = set()
     for number, job, adapter, state, payload, tokens, calls in rows:
         usage.update(json.loads(tokens or "{}"))
         if job not in active or provider is not None and adapter != provider:
             continue
         latest[job] = state
+        deferred_unsent.discard(job)
         if state == "complete":
             # A read-only call with no adapter can inspect results from several
             # providers. Keep their provenance distinct for comparison.
@@ -248,6 +338,8 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
                              for entry in json.loads(payload))
         else:
             failure = json.loads(payload) if payload else "reserved_without_confirmed_outcome"
+            if state == "failed" and calls == 1 and number <= progress.retry_through and _unsent_credit(failure):
+                deferred_unsent.add(job)
             failures.append({"job_id": job, "attempt": number, "state": state, "provider_id": adapter,
                              **(failure if isinstance(failure, dict) else {"reason": failure})})
     for job in jobs:
@@ -259,4 +351,10 @@ def run_supplement(dataset: dict, source: str, *, ledger_path, max_calls: int, b
             "decisions": decisions, "failures": failures, "pending": pending}
     if previous_windows is not None:
         report["attempted_windows"] = [list(windows[job]) for job in latest]
+    if progress.transport_streak >= TRANSPORT_FAILURE_LIMIT:
+        report["transport_paused"] = True
+    if progress.service_blocked:
+        report["service_blocked"] = True
+    if round_full and (deferred_unsent or (retired_credit and any(p["reason"] == "not_dispatched" for p in pending))):
+        report["deferred_unsent"] = True
     return report

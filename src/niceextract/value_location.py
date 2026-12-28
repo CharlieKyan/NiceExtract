@@ -12,6 +12,7 @@ _QUANTITY = re.compile(rf"(?:{_VALUE}|\({_VALUE}\))(?:×10\^[+−-]?\d+)?(?:{_UN
 _MATH = re.compile(r"(?<![\\$])(?P<delimiter>\$\$|\$)(?!\$)(?P<body>(?:\\[^\r\n]|[^\\$\r\n])+)\1(?!\$)"
                    r"|\\\((?P<inline>[^$\r\n]*?)\\\)|\\\[(?P<display>[^$\r\n]*?)\\\]")
 _SUPERSCRIPTS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+_FOLLOWING_SCALE = re.compile(r"\s*(?:×|\\times)\s*1\s*0\s*\^")
 
 
 def _math_spelling(text):
@@ -19,6 +20,8 @@ def _math_spelling(text):
     if len(text) > 512:
         return None
     text = re.sub(r"\\times\b", "×", text)
+    text = re.sub(r"\\pm\b", "±", text)
+    text = re.sub(r"\^\s*\{\s*\\circ\s*\}", "°", text)
     text = re.sub(r"\\mu\b", "μ", text).replace(r"\%", "%")
     text = re.sub(r"\\mathrm\s*\{\s*([A-Za-z]+)\s*\}", r"\1", text)
     text = re.sub(r"\{\s*(×|[μµ](?:\s*[A-Za-z]+)?)\s*\}", r"\1", text)
@@ -36,6 +39,13 @@ def _math_spelling(text):
     if re.search(r"[A-Za-z]\s+[A-Za-z]", text):
         return None
     spelling = re.sub(r"\s+", "", text).replace("−", "-").replace("µ", "μ")
+    # A parenthetical reading still denotes the full quantity. Scaling outside
+    # parentheses remains part of that quantity. OCR sometimes retains a closing
+    # prose parenthesis in a formula after the final unit of a temperature range.
+    if spelling.startswith("(") and spelling.endswith(")"):
+        spelling = spelling[1:-1]
+    elif spelling.endswith(")") and "(" not in spelling and re.fullmatch(_VALUE, spelling[:-1]):
+        spelling = spelling[:-1]
     return spelling if _QUANTITY.fullmatch(spelling) else None
 
 
@@ -50,7 +60,7 @@ def _literal_pattern(value):
 def _numeric_boundary(source, start, end, value):
     measured = re.match(r"\(?[+−-]?(?:\d|\.\d)", value)
     after = source[end:end + 12]
-    if measured and re.match(r"\s*(?:×|\\times)\s*1\s*0\s*\^", after):
+    if measured and _FOLLOWING_SCALE.match(after):
         return False
     if measured and re.search(r"[A-Za-zµμ%°‰]$", value) and re.match(r"[A-Za-zµμ/·^⁰¹²³⁴⁵⁶⁷⁸⁹]", after):
         return False
@@ -88,6 +98,8 @@ def value_occurrences(source, value, start, end, *, unit=None):
     with_unit = _math_spelling(value + " " + unit) if spelling and unit else None
     if spelling:
         for match in maths:
+            if _FOLLOWING_SCALE.match(source, start + match.end()):
+                continue
             group = match.lastgroup
             original = match[group]
             # A single named equality can provide a measured right-hand side.
@@ -101,9 +113,10 @@ def value_occurrences(source, value, start, end, *, unit=None):
             if complete == spelling or (with_unit and complete == with_unit):
                 spans.add((offset, offset + len(original)) if assignment else
                           (start + match.start(), start + match.end()))
-            elif re.fullmatch(_NUMBER, value) and complete and re.fullmatch(re.escape(spelling) + _UNIT, complete):
-                # Keep the scalar's own source span in an explicitly unit-bearing quantity.
-                # A number from a multiplier, range or identifier cannot pass this check.
+            elif (complete and re.fullmatch(rf"{_NUMBER}(?:(?:~|–|—|-|±){_NUMBER})?", spelling)
+                  and re.fullmatch(re.escape(spelling) + _UNIT, complete)):
+                # Keep a complete magnitude or interval's own span in a unit-bearing quantity.
+                # One endpoint, exponent or multiplier cannot pass this check.
                 run = re.search(re.escape(value), original)
                 if run:
                     spans.add((offset + run.start(), offset + run.end()))

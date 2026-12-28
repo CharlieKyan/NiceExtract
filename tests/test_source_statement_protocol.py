@@ -119,6 +119,60 @@ def test_live_table_and_resume_keep_original_semantics(tmp_path):
         assert (obs["entity"], obs["value"], obs["statement_basis"], obs["reported_use"]) == ("X", "12", "reported", "model_input")
 
 
+@pytest.mark.parametrize("header, proposed, expected, cell", [
+    ("Load", "measured", "table_reported", "12"),
+    ("Measured", "measured", "measured", "12"),
+    ("Measured load (N)", "measured", "measured", "12"),
+    ("Measured load (N)", "indirect", "measured", "12"),
+    ("Measured and estimated loads", "measured", "table_reported", "12"),
+    ("Estimated load", "measured", "indirect", "12"),
+    ("Load", "indirect", "indirect", "12"),
+    ("Measured load", "measured", "table_reported", "12 (estimated from another gauge)"),
+    ("Estimated load", "indirect", "table_reported", "12 (directly measured)"),
+    ("Measured load", "indirect", "table_reported", "12 (at times estimated from a model)"),
+    ("Measured load", "indirect", "table_reported", "12 (occasionally inferred from the setting)"),
+    ("Measured load", "indirect", "measured", "12 (at sampling times estimated from a model)"),
+    ("Measured load", "indirect", "measured", "12 (using a reference estimated from projections)"),
+    ("Measured load", "indirect", "measured", "12 (not estimated from a model)"),
+    ("Load", "indirect", "table_reported", "12 (estimated from a model or directly measured)"),
+])
+def test_table_method_keeps_the_original_caption_and_the_local_heading(tmp_path, header, proposed, expected, cell):
+    from niceextract.dataset_io import dataset_annotation, save_dataset
+
+    title = "Table 2 Load estimates derived from displacement"
+    source = f"{title}\n\n| Sample | {header} |\n|---|---|\n| X | {cell} |"
+    entries = {e["quote"].strip(): {"ref": e["ref"], "quote": e["quote"]}
+               for e in build_table_input(source)["entries"]}
+    fields = {"entity": {"value": "X", "relation": "row", "sources": [entries["X"]]},
+              "value": {"value": "12", "relation": "anchor", "sources": [dict(entries[cell], quote="12")]},
+              "conditions": {"value": header, "relation": "column", "sources": [entries[header]]}}
+    record = {"record_id": "r", "record_type": "load", "scope": "individual", "scope_sources": [],
+              "anchors": [dict(entries[cell], quote="12")], "statement_basis": "reported", "reported_use": proposed,
+              "name_handling": "as_reported", "source_property": header, "fields": fields}
+
+    class TableReplies(FixtureBackend):
+        def generate(self, request):
+            if request.chunk_id.startswith("table-"):
+                return super().generate(request)
+            return BackendResponse(text='{"records":[]}')
+
+    run = extract(source, TASK, backend=TableReplies({"records": [record]}),
+                  dataset_options={"row_subject": "named samples"})
+    obs, = run.dataset["observations"]
+    assert (obs["value"], obs["reported_use"], obs["measurement_use"]) == ("12", proposed, expected)
+    ref, = obs["measurement_method_caption"]
+    assert source[ref["start"]:ref["end"]] == ref["quote"] == title
+    view = dataset_annotation(run.dataset)
+    assert any(item.get("method_context") == title
+               for row in view["records"] for item in row["fields"].get("load", ()))
+    exported = save_dataset(run.dataset, tmp_path / "result")
+    assert title in (exported / "main.annotated.csv").read_text(encoding="utf-8-sig")
+    if cell != "12" and expected == "table_reported":
+        ref, = obs["measurement_method_local"]
+        assert source[ref["start"]:ref["end"]].strip() == ref["quote"].strip() == cell
+        assert cell in (exported / "main.annotated.csv").read_text(encoding="utf-8-sig")
+
+
 def test_cli_check_uses_both_protocols_on_regular_command(tmp_path, monkeypatch):
     monkeypatch.setenv("NICEEXTRACT_API_KEY", "synthetic-local-only")
     source, task, output = tmp_path / "source.md", tmp_path / "task.json", tmp_path / "out"

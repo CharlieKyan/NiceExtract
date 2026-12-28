@@ -41,6 +41,47 @@ def test_model_setting_cannot_enter_an_in_situ_measurement_field():
     assert result["purpose"] == "model_input"
 
 
+@pytest.mark.parametrize(("source", "entity", "value", "definition", "expected"), [
+    ("仿真模型中的组件甲材质设为玻璃。", "组件甲", "玻璃", "材质", "model_input"),
+    ("In the model, Module K finish was set to matte.", "Module K", "matte", "surface finish", "model_input"),
+    ("若模型中的组件甲材质设为玻璃。", "组件甲", "玻璃", "材质", "unspecified"),
+    ("模型中的组件甲材质并非设为玻璃。", "组件甲", "玻璃", "材质", "unspecified"),
+    ("模型中的组件甲已装配，组件乙材质设为玻璃。", "组件甲", "玻璃", "材质", "unspecified"),
+    ("模型完成后，组件甲材质设为玻璃。", "组件甲", "玻璃", "材质", "unspecified"),
+    ("In the model, Module K finish was set to matte.", "Module K", "matte", "mass", "unspecified"),
+    ("In the model, Module K age was set to 12.", "Module K", "12", "voltage", "unspecified"),
+])
+def test_explicit_use_without_row_registration_never_grants_a_new_owner(source, entity, value, definition, expected):
+    item = _observation(source, "r", source, entity, value, binding_status="as_extracted")
+    analysis = {"observations": [item], "task": {"fields": {"mass": definition}},
+                "table_subject": "model modules", "objects": [], "evidence": [], "relations": []}
+    entry = resolve_observations(source, {}, analysis, identity_fields=["label"], row_subject="model modules")["r"]
+    assert entry["measurement_use"] == expected
+    assert entry["direct"]["basis"] != "cited_model_assignment"
+    assert entry["target"]["basis"] != "cited_model_assignment"
+
+
+@pytest.mark.parametrize(("prefix", "expected"), [
+    ("若", "unspecified"), ("假如", "unspecified"), ("If ", "unspecified"),
+    ("条件可能变化。", "model_input"), ("", "model_input"),
+])
+def test_assignment_quote_inside_a_sentence_with_a_registered_non_subject(prefix, expected):
+    quote = "模型中的组件甲材质设为玻璃。"
+    source = prefix + quote
+    item = _observation(source, "r", quote, "组件甲", "玻璃", subject_id="a",
+                        binding_status="supported", binding_evidence_ids=["source"])
+    analysis = {"observations": [item], "task": {"fields": {"mass": "材质"}},
+                "table_subject": "model modules", "objects": [_object("a", "组件甲", "source", False)],
+                "evidence": [{"evidence_id": "source", **_span(source, quote)}], "relations": []}
+    entry = resolve_observations(source, {}, analysis, identity_fields=["label"], row_subject="model modules")["r"]
+    assert entry["measurement_use"] == expected
+    # The existing ownership guard can independently withhold a conditional claim.
+    assert entry["direct"]["basis"] != "cited_model_assignment"
+    if expected == "model_input":
+        assert entry["direct"]["id"] == "a"
+    assert entry["target"]["status"] != "supported"
+
+
 def test_location_elsewhere_cannot_block_a_different_occurrence_of_a_common_name():
     from niceextract.dataset_source_roles import _context_at_occurrence
     from types import SimpleNamespace

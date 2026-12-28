@@ -3,15 +3,19 @@
 from collections import defaultdict
 from copy import deepcopy
 
+from .verification_sources import evidence_exclusions, reading_uses_unread
 from .dataset_admission import apply_field_verdict, delivered_context, delivery_columns, provisional_row
 from .dataset_extraction_owner import ExtractionOwners
-from .dataset_field_fit import POLICY_COLUMNS, VALUE_FORMS, apply_value_type, check_competing_cell_fields, field_policy_blockers
+from .dataset_field_fit import (POLICY_COLUMNS, VALUE_FORMS, _measurement_task, apply_conditional_property, apply_requested_use,
+                                apply_value_type, check_competing_cell_fields, check_dependent_table_labels,
+                                field_policy_blockers)
 from .dataset_filing import FilingContext, proposed_row
 from .dataset_prose_rows import prose_record_keys
 from .dataset_row_relation import apply_row_relation
 from .dataset_resolution_table import reconcile_table_unit
 from .dataset_snapshot import checked_snapshot, reconcile_presentation_checks
 from .dataset_statistics import group_statistic_rows, set_statistic_columns
+from .dataset_table_notes import displayed_conditions
 from .evidence import is_missing
 from .execution import digest
 from .value_location import locate_value
@@ -236,6 +240,9 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
     from .dataset_supplement import discover_gaps
 
     snapshot, gaps = checked_snapshot(source, result, analysis, label_field=subject_label_field)
+    missing_source = snapshot.get("unread_ranges", ())
+    if missing_source:
+        result = {**result, "unread_ranges": missing_source}
     snapshot = {**snapshot, "observations": [reconcile_presentation_checks(source, item)
                                               for item in snapshot["observations"]]}
     fields = snapshot["task"]["fields"]
@@ -252,7 +259,7 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
                                        row_subject=subject or "")
     evidence = {item["evidence_id"]: item for item in snapshot["evidence"]}
     owners = ExtractionOwners(source, snapshot, subject == snapshot.get("table_subject"), subject_label_field,
-                              table_fallbacks=result.get("table_fallbacks", ()))
+                              table_fallbacks=evidence_exclusions(result))
     details = [_observation(item, resolutions[item["observation_id"]], evidence, source, field_policies or {},
                             owners, fields[item["record_type"]])
                for item in snapshot["observations"]]
@@ -281,7 +288,7 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
     if reader_view:
         filing = FilingContext(source, snapshot, owners.ends, result.get("table_results", ()),
                                statement_protocol=result["task"].get("statement_protocol"),
-                               table_fallbacks=result.get("table_fallbacks", ()))
+                               table_fallbacks=evidence_exclusions(result))
         for obs in details:
             filing.apply(obs, subject == snapshot.get("table_subject"), field_policies or {})
         if reading_review is not None:
@@ -291,19 +298,37 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
             for obs in details:
                 apply_field_verdict(obs, evidence)
     types = result["task"].get("field_types") or {}
+    measurement_task = _measurement_task(result["task"].get("description") or "")
     for obs in details:
         forms = (field_policies or {}).get(obs["field"], {}).get("allowed_value_forms")
         apply_value_type(source, obs, types.get(obs["field"]), forms)
+        if obs["field"] not in identity_fields:
+            apply_conditional_property(source, obs, fields[obs["field"]])
+        legacy_correction = (row_policy == "legacy" and
+                             (obs.get("reading_review") or {}).get("field_applicability") == "included")
+        if obs["field"] not in identity_fields and not legacy_correction:
+            apply_requested_use(source, obs, fields[obs["field"]], measurement_task=measurement_task)
     if reader_view and result["task"].get("statement_protocol") == "source-v2":
         from .dataset_repeat import collect_repeats
         collect_repeats(details, evidence)
+    readable = details
+    if missing_source:
+        readable = []
+        for obs in details:
+            if reading_uses_unread(obs, missing_source):
+                obs.update(eligible=False, filing_suppressed=True, delivery="detail", row_ids=[],
+                           projection_reason="evidence_in_unread_source")
+            else:
+                readable.append(obs)
+    if row_policy == "research":
+        check_dependent_table_labels(readable, fields, types, identity_fields)
     source_hash = snapshot["source"]["sha256"]
     objects = {obj["object_id"]: obj for obj in snapshot["objects"]} if subject == snapshot.get("table_subject") else {}
-    rows, lineage_rows = _project(fields, details, identity_fields, source_hash, field_policies or {},
-                                  subject_label_field, objects, prose_record_keys(source, owners.ends, details,
+    rows, lineage_rows = _project(fields, readable, identity_fields, source_hash, field_policies or {},
+                                  subject_label_field, objects, prose_record_keys(source, owners.ends, readable,
                                                                                 owners.table_fallbacks))
     columns = delivery_columns(fields, filing_subject=not subject_label_field and result["task"].get("statement_protocol") == "source-v2")
-    group_statistic_rows(rows, lineage_rows, details, identity_fields, source)
+    group_statistic_rows(rows, lineage_rows, readable, identity_fields, source)
     data = {"dataset_version": "2", "document_id": snapshot["source"].get("document_id") or source_hash,
             "status_column": columns["status"], "context_columns": {k: value for k, value in columns.items() if k != "status"},
             "source_sha256": source_hash, "schema": list(fields), "field_definitions": fields,
@@ -324,6 +349,8 @@ def assemble_dataset(source: str, result: dict, analysis: dict | None = None, *,
     if result.get("prose_gaps"):
         data["extraction_status"] = "partial"
         data["coverage_gaps"].extend({"kind": "unextracted_prose", **gap} for gap in result["prose_gaps"])
+    if missing_source:
+        data["unread_ranges"] = missing_source
     if result.get("chunk_failures"):
         data["extraction_status"] = "failed" if result["format_status"] == "failed_execution" else "partial"
         data["coverage_gaps"].extend({**gap, "kind": "unextracted_" + gap["kind"]} for gap in result["chunk_failures"])
@@ -395,14 +422,27 @@ def query_dataset(dataset, subject=None, *, exploratory=False, field=None, purpo
         hierarchy = SubjectHierarchy(dataset, subject, subject_match)
     found = []
     notes = defaultdict(list)
+    member_placements = {}
     if "research_projection" in dataset:
         for proof in dataset["lineage"]["rows"]:
+            for oid, record in proof.get("research_subjects", {}).items():
+                label = record.get("label")
+                if label and subject and (subject in (label, record["id"]) or subject_match == "contains" and subject in label):
+                    member_placements.setdefault(oid, record)
             for note in proof.get("research_notes", ()):
                 owners = proof["cells"].get(note["field"], ()) if note["reason"] == "formula_reuse" else [note["observation_id"]]
                 for oid in owners:
                     if note not in notes[oid]:
                         notes[oid].append(note)
     for obs in dataset["observations"]:
+        if placement := member_placements.get(obs.get("observation_id")):
+            obs = {**obs, "research_subject": placement}
+        if (obs.get("research_subject") or {}).get("route") == "ordered_statement":
+            obs = {**obs, "model_conditions": obs.get("conditions"), "conditions": displayed_conditions(obs)}
+        if (obs.get("research_subject") or {}).get("route") == "printed_subject":
+            published = filed_endpoints(obs)
+            obs = {**published, "model_entity": obs.get("entity"), "entity": published["direct"]["label"],
+                   "subject_id": published["direct"]["id"]}
         if observation_notes := notes.get(obs.get("observation_id")):
             obs = {**obs, "research_notes": observation_notes}
         if obs.get("corroborates") or obs.get("formal_duplicate_of") or obs.get("research_duplicate_of"):

@@ -11,6 +11,9 @@ from .verification_sources import eligible_region
 
 
 _MODEL = re.compile(r"\b(?:model|simulation|simulated)\b|模型|仿真", re.I)
+_MODEL_SCOPE = re.compile(r"(?:模型|仿真)[中内]的?\s*$|\bin (?:the |a )?(?:model|simulation)\s*,?\s*$", re.I)
+_UNCERTAIN_ASSIGNMENT = re.compile(
+    r"若|如果|假如|是否|可能|建议|拟将|非(?:模型|仿真)|\b(?:if|unless|whether|may|could|would|might|proposed)\b", re.I)
 _ASSIGN = re.compile(r"(?:设[定置]?为|\s+(?:was |is )?(?:set|configured) (?:at|to))\s*$", re.I)
 _NEGATIVE = re.compile(r"并非|不(?:将|应|是|为|设)|未(?:曾)?设|\b(?:not|never|rather than)\b", re.I)
 _CAPTION = re.compile(r"^\s*(?:table|表)\s*(\d+)\b", re.I | re.M)
@@ -55,11 +58,12 @@ def _context_at_occurrence(doc, name, citations, roles):
 
 
 def _model_assignment(doc, obs, spans, definition):
-    """Match a locally named, explicitly assigned value against its registered occurrence."""
+    """Separate a directly stated model setting from permission to file it under a registered row."""
     name = obs.get("entity")
     if not name or obs.get("blockers") or obs.get("target_match") == "unsupported" or obs.get("row_relations"):
         return None
     matches = {}
+    explicit = {}
     for citation in spans(doc.source, obs):
         text = citation["quote"]
         value = locate_value(doc.source, obs["value"], citation["start"], citation["end"])
@@ -74,9 +78,20 @@ def _model_assignment(doc, obs, spans, definition):
         conditions = re.split(r"[,，]", prefix[:marker.start()].split(name, 1)[1])
         candidate = conditions[-1].strip().removeprefix("的")
         candidate = re.sub(r"^['’]s\s+", "", candidate, flags=re.I).strip()
-        if (len(conditions) > 2 or not candidate or candidate.casefold() not in definition.casefold()
+        if (len(conditions) > 2 or not candidate or not re.search(literal_name(candidate), definition, re.I)
                 or re.search(r"[。!?！？；;\n]", prefix)):
             continue
+        # A quote can start just after 'if'. Use the same sentence only to
+        # disqualify an assertion, never to manufacture a missing citation.
+        start = max(doc.source.rfind(stop, 0, citation["start"]) for stop in "。.?!！？；;\n") + 1
+        context = doc.source[start:citation["end"]]
+        if _UNCERTAIN_ASSIGNMENT.search(context) or _NEGATIVE.search(context):
+            continue
+        # An explicit assignment can establish use even if the model did not
+        # register that object as a row. Do not inherit scope across a list.
+        if (len(conditions) == 1 and _MODEL_SCOPE.search(prefix[:prefix.index(name)])
+                and obs.get("reported_use") in (None, "unspecified", "model_input")):
+            explicit[value["start"], value["end"]] = (None, None, candidate, citation)
         for key, obj in doc.objects.items():
             if (name not in obj["name"] or not obj["is_table_subject"] or key in doc.disputed
                     or obs.get("subject_id") not in (None, key)):
@@ -85,7 +100,11 @@ def _model_assignment(doc, obs, spans, definition):
                 if (mention["start"] <= citation["start"] and citation["end"] <= mention["end"]
                         and _MODEL.search(text[:text.index(name)]) and _MODEL.search(obj["name"])):
                     matches[key] = obj, mention, candidate, citation
-    return next(iter(matches.values())) if len(matches) == 1 else None
+    if len(matches) == 1:
+        return next(iter(matches.values()))
+    if len(explicit) == 1:
+        return next(iter(explicit.values()))
+    return None
 
 
 def _label_and_decision(obj, name, proof):
@@ -174,12 +193,14 @@ def apply_source_roles(doc, resolved, spans, row_subject):
         setting = _model_assignment(doc, obs, spans, definition)
         if setting:
             obj, mention, prop, citation = setting
+            if obj is None and entry["measurement_use"] not in {"unspecified", "model_input"}:
+                continue
             entry.update(purpose="model_input", measurement_use="model_input")
             if not _allows_settings(definition):
                 entry["fit"] = {**entry["fit"], "status": "contradicted", "reason": "model_setting_for_measured_field",
                                 "evidence": [citation]}
                 continue
-            if not model_rows or entry["fit"]["status"] != "supported":
+            if obj is None or not model_rows or entry["fit"]["status"] != "supported":
                 continue
             decision = _label_and_decision(obj, name, mention)
             entry.update(direct={**decision, "label": name}, target=decision)

@@ -23,7 +23,7 @@ def validate_retry_options(backend, options, resume_from, table_mode):
 
 
 def read_original(execution_dir, key, node, *, table_input=None, task=None):
-    from .execution import digest
+    from .json_validation import digest
     import re
 
     if not re.fullmatch(r"table-[0-9]{4,}(?:\.[12])*", key):
@@ -49,7 +49,7 @@ def read_original(execution_dir, key, node, *, table_input=None, task=None):
 
 def select_table_retries(session):
     from .document_routing import is_table_chunk
-    from .execution import digest
+    from .json_validation import digest
 
     selected = []
     for key in session.leaves():
@@ -100,7 +100,7 @@ class Dev30TableMigration:
         self.identity, self.text, self.structure = identity, text, structure
 
     def migrate_identity(self, state, checkpoint, target):
-        from .execution import digest
+        from .json_validation import digest
 
         if state.checkpoint_version != "3" or state.package_version != "0.1.0.dev30":
             raise ConfigurationError("Only verified dev30 v3 Chat table checkpoints can migrate for targeted retry.")

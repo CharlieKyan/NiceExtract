@@ -21,11 +21,21 @@ from .dataset import assemble_dataset, query_dataset
 from .dataset_io import assemble_from_files, export_observations, save_dataset
 from .dataset_organization import organize_dataset
 from .row_task import describe_rows
+from .first_read import first_read
+from .first_read_audit import compare_views
+from .numeric_focus import numeric_focus
+from .qualitative import review_descriptions
+from .task_chat import prepare_task_chat
 
-__version__ = "0.1.0a5"
+from .compare_evidence import compare_evidence
+
+__version__ = "0.1.0"
+
+from .bridge import ExtractionError, extract_quality
 
 __all__ = [
-    "__version__", "extract", "load_task", "ExtractionJobResult", "TaskSpec", "RecordSpec", "FieldSpec",
+    "extract_quality", "ExtractionError",
+    "__version__", "extract", "load_task", "compare_evidence", "ExtractionJobResult", "TaskSpec", "RecordSpec", "FieldSpec",
     "ExtractionBackend", "ExtractionRequest", "BackendResponse", "ExtractionResult",
     "Candidate", "EvidenceRef", "DecisionBackend", "DecisionTask", "DecisionResult",
     "validate_decision",
@@ -40,5 +50,5 @@ __all__ = [
     "ModelConnection",
     "TableExtractionResult",
     "assemble_dataset", "query_dataset", "assemble_from_files", "save_dataset", "export_observations", "organize_dataset",
-    "describe_rows",
+    "describe_rows", "first_read", "compare_views", "prepare_task_chat", "numeric_focus", "review_descriptions",
 ]

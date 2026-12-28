@@ -124,6 +124,8 @@ class AutomaticExecutionSession(ExecutionSession):
         if options.max_model_calls is None and kwargs.get("resume_from") is None:
             options = options.model_copy(update={"max_model_calls": max(1, len(chunks) + 2)})
         super().__init__(text, chunks, options, fingerprint, **kwargs)
+        self.protect_in_flight = any(getattr(route.backend, "retry_unsent", False)
+                                     for route in backend.routes.values())
 
     def save(self) -> None:
         if not isinstance(self.state, AutomaticState):
@@ -274,6 +276,7 @@ class _AttemptSession:
         if node.calls >= 3:
             raise BackendError("This chunk has exhausted its three generation attempts; recovery retains consumed attempts.",
                                attempts=0, code="chunk_call_budget_exhausted")
+        session.fund_primary_work(chunk_id, format_attempt)
         if state.calls_used >= state.max_model_calls:
             raise BackendError("Model-call budget exhausted; completed chunks are retained.", attempts=0, code="call_budget_exhausted")
         if format_attempt == 2 and (state.format_retries != 1 or state.format_regenerations.get(chunk_id, 0) >= 1):
@@ -289,6 +292,8 @@ class _AttemptSession:
         state.chunk_routes[chunk_id] = self.route_id
         if format_attempt == 2:
             state.format_regenerations[chunk_id] = 1
+            if session.recovery_allowance:
+                session._format_credits += 1
         self.current = GenerationAttempt(attempt_id=f"{chunk_id}.{self.route_id}.attempt-{node.calls}",
                                          chunk_id=chunk_id, route_id=self.route_id, status="reserved",
                                          format_attempt=format_attempt)

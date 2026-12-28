@@ -38,10 +38,10 @@ def test_answering_readonly_references_is_diagnosed_without_partial_commit_or_re
         table_subject="one individual specimen", max_analysis_calls=5)
     package = result.analysis
     assert len(result.candidates) == len(package["observations"]) == 18
-    assert package["status"] == "failed" and package["budget"]["reserved"] == 3
+    assert package["status"] == "failed" and package["budget"]["reserved"] == 5
     assert package["objects"] == [] and package["relations"] == []
-    assert [job["status"] for job in package["jobs"]] == ["failed", "pending", "pending"]
-    assert service.calls == ["extraction", "search", "read", "decide"]
+    assert [job["status"] for job in package["jobs"]] == ["failed", "failed", "failed"]
+    assert service.calls == ["extraction", "search", "read", "decide", "decide", "decide"]
     step = package["jobs"][0]["steps"][-1]
     assert step["error_code"] == "binding_scope_mismatch"
     summary = step["validation_summary"]
@@ -50,8 +50,9 @@ def test_answering_readonly_references_is_diagnosed_without_partial_commit_or_re
     assert summary["unexpected_count"] == summary["reference_count"] == 12
     diagnostics = tmp_path / "failed" / "diagnostics"
     details = json.loads((diagnostics / step["validation_details"]).read_text(encoding="utf-8"))
-    assert set(details["reference_ids"]) == set(service.reference_ids)
-    assert set(details["unexpected_ids"]) == set(service.reference_ids)
+    first_request = json.loads((diagnostics / "analysis/requests/verify-0001.step-03.json").read_text(encoding="utf-8"))
+    references = {r["reference_observation_id"] for r in json.loads(first_request["messages"][-1]["content"])["extraction_hints"]}
+    assert set(details["reference_ids"]) == set(details["unexpected_ids"]) == references
     assert details["foreign_ids"] == []
     raw = json.loads((diagnostics / "analysis/responses/verify-0001.step-03.txt").read_text(encoding="utf-8"))
     assert len(raw["bindings"]) == 18 and len(raw["objects"]) == 5

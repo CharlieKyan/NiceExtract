@@ -14,15 +14,21 @@ from typing import Literal, get_args, get_origin
 
 from .analysis import (_backend_route, _checkpoint_path, _input_observations, _prepare_extraction_assignments,
                        _strict_schema, validate_analysis_options)
-from .errors import BackendError, ConfigurationError
+from .errors import BackendError, ConfigurationError, InvalidResponseError
 from .execution import digest
 from .parallel_runtime import generate
+from .transport import TRANSPORT_FAILURE_LIMIT, pause_after_failure, service_failure
+from .transport_recovery import reserve_marker
+from .verification_transport import record_transport, recovery_marker, reopen_unsent, restore_unsent
 from .json_validation import load_json
 from .models import BackendResponse, ExtractionRequest, GenerationOptions
 from .verification_protocol import (FilingStep, UnifiedStep, VerificationValidationError, apply_decision,
                                     parse_unified_step, source_citation_owners, target_observation_ids,
                                     unified_response_property_names)
-from .verification_sources import SourceIndex
+from .verification_sources import SourceIndex, evidence_exclusions, unread_ranges
+from .verification_receipts import received_responses
+from .verification_coverage import VerificationView, coverage_plan, new_groups, write_coverage
+from .verification_queue import compact_request, reservation_order, restore_children, split_targets
 
 
 REVISION = "bounded-source-verification-v13"
@@ -335,7 +341,7 @@ def _tool(step, index, objects):
 
 def _advance(response, *, batch, objects, relations, entries, shown, index, history, source_hash,
              reference_ids=(), evidence_contexts=None, artifact_id=None, review_items=None, shown_objects=None,
-             citation_passages=None, statement_protocol=None):
+             citation_passages=None, statement_protocol=None, previous_views=()):
     if response.attempts != 1 or response.finish_reason not in (None, "stop"):
         raise VerificationValidationError("Verification requires one complete response; truncation/refusal is not applied.",
                                           code="invalid_analysis_completion", phase="response_contract")
@@ -351,7 +357,13 @@ def _advance(response, *, batch, objects, relations, entries, shown, index, hist
             for key, context in contexts.items():
                 evidence_contexts[(key, artifact_id)] = {**context, "artifact_id": artifact_id}
         for item in batch:
-            item.update(updates[item["observation_id"]])
+            key = item["observation_id"]
+            item.update(updates[key])
+            # Later requests can show a prior decision's blockers as read-only
+            # hints. Rebuild those hints in each historical source view as well.
+            for view, _ in previous_views:
+                if key in view.by_id:
+                    view.by_id[key].update(updates[key])
         return step.action, None, objects, relations, entries
     tool_result = _tool(step, index, objects)
     history.append({"action": step.action, "question": step.question,
@@ -365,6 +377,28 @@ def _mark(batch, status, reason):
     for item in batch:
         if item["binding_status"] == "pending":
             item.update(binding_status=status, reason=reason)
+
+
+def _end_child_lookup(job, batch):
+    reason = "The targeted recovery did not reach a decision."
+    job.update(status="limited", reason=reason)
+    _mark(batch, "unknown", reason)
+
+
+def _record_applied_reply(job, step, response, action, tool_result, reviews, batch):
+    """Set the same outcome whether the answer arrived live or before a restart."""
+    step.update(status="completed", action=action, tool_hash=digest(tool_result),
+                response_hash=digest(response.model_dump(mode="json")))
+    if reviews:
+        diagnostic, summary, held = _review_diagnostic(reviews, batch)
+        step.update(status="review_required", error_code="proposal_review", validation_summary=summary)
+        job.update(status="review_required", error_code="proposal_review", review_observation_ids=held)
+        return diagnostic
+    if job.get("format_parent") and action != "decide":
+        _end_child_lookup(job, batch)
+    else:
+        job["status"] = "completed" if action == "decide" else "active"
+    return None
 
 
 def _review_diagnostic(reviews, batch):
@@ -513,17 +547,16 @@ def _rejected_diagnostic(response, statement_protocol=None):
 
 
 def _retryable_jobs(jobs, max_steps):
-    return [job["job_id"] for index, job in enumerate(jobs)
-            if job["status"] == "failed" and job["steps"] and len(job["steps"]) < max_steps
-            and _retryable_step(job["steps"][-1]) and not any("retry_of" in step for step in job["steps"])
-            and not any(later["attempts"] for later in jobs[index + 1:])]
+    return [job["job_id"] for job in jobs
+            if job["status"] == "failed" and not job.get("format_parent") and job["steps"] and len(job["steps"]) < max_steps
+            and _retryable_step(job["steps"][-1]) and not any("retry_of" in step for step in job["steps"])]
 
 
-def _load(path, fingerprint, jobs, max_calls, max_steps, statement_protocol=None):
+def _checkpoint_state(path):
     try:
         payload = load_json(path.read_text(encoding="utf-8"))
         state = payload["state"]
-        if payload["sha256"] != digest(state) or state["version"] not in {"0.2", "0.3", "0.4", "0.5"}:
+        if payload["sha256"] != digest(state) or state["version"] not in {"0.2", "0.3", "0.4", "0.5", "0.6"}:
             raise ValueError("version or checksum")
         if state.get("revision") != REVISION:
             raise ConfigurationError(
@@ -531,25 +564,40 @@ def _load(path, fingerprint, jobs, max_calls, max_steps, statement_protocol=None
                 "Preserve the old run and reuse verified extraction in a new analysis branch; "
                 "no new model request was sent."
             )
-        if state["version"] not in {"0.4", "0.5"}:
+        if state["version"] not in {"0.4", "0.5", "0.6"}:
             raise ValueError("version")
-        if state["version"] == "0.5" and (type(state.get("format_retries")) is not int
+        if state["version"] != "0.4" and (type(state.get("format_retries")) is not int
                                          or state["format_retries"] not in (0, 1)):
             raise ValueError("format policy")
+        return state
+    except (KeyError, TypeError, ValueError, OSError):
+        raise ConfigurationError("Verification checkpoint is damaged or incompatible; no new model request was sent.") from None
+
+
+def _load(path, state, fingerprint, jobs, max_calls, max_steps, statement_protocol=None):
+    try:
         if state["fingerprint"] != fingerprint:
             raise ValueError("identity")
         saved = state["jobs"]
-        if len(saved) != len(jobs) or any(
+        restore_children(saved, jobs)
+        if any(
             (old["job_id"], old["observation_ids"], old["kind"]) !=
             (new["job_id"], new["observation_ids"], new["kind"]) for old, new in zip(saved, jobs)):
             raise ValueError("job inventory")
         cache, validations, rejected = {}, {}, {}
         for job in saved:
             steps = job["steps"]
-            if (job["status"] not in {"pending", "active", "completed", "failed", "limited", "review_required"}
+            if "deferred_retry" in job and (job["deferred_retry"] is not True or job["status"] != "failed"
+                    or job.get("format_parent") or not steps or not _retryable_step(steps[-1])
+                    or any("retry_of" in step for step in steps)):
+                raise ValueError("Invalid deferred recovery")
+            if (job["status"] not in {"pending", "active", "completed", "failed", "limited", "review_required", "split"}
                     or type(job["attempts"]) is not int or job["attempts"] != len(steps)
-                    or len(steps) > max_steps or job["status"] == "pending" and steps):
+                    or len(steps) > max_steps or job["status"] == "pending" and steps
+                    or job["status"] == "split" and not job.get("split_recovery")):
                 raise ValueError("job ledger")
+            if job.get("format_parent") and len(steps) > 1:
+                raise ValueError("A targeted recovery cannot resend its child request")
             if sum("retry_of" in step for step in steps) > 1:
                 raise ValueError("format allowance")
             for number, step in enumerate(steps, 1):
@@ -560,13 +608,17 @@ def _load(path, fingerprint, jobs, max_calls, max_steps, statement_protocol=None
                         or step["status"] != "completed" and number != len(steps)
                         and not (followed_by_retry and _retryable_step(step))):
                     raise ValueError("step ledger")
-                if "retry_of" in step and (state["version"] != "0.5" or type(step["retry_of"]) is not int
+                if "retry_of" in step and (state["version"] == "0.4" or type(step["retry_of"]) is not int
                         or number < 2 or step["retry_of"] != number - 1 or not _retryable_step(steps[number - 2])):
                     raise ValueError("retry parent")
                 if "retry_of" in step:
                     _check_retry_feedback(step.get("retry_feedback"), steps[number - 2])
                 elif "retry_feedback" in step:
                     raise ValueError("feedback without retry")
+                if "compact_retry" in step and (step["compact_retry"] is not True or "retry_of" not in step):
+                    raise ValueError("Invalid compact recovery step")
+                if ("child_feedback" in step) != (bool(job.get("format_parent")) and number == 1):
+                    raise ValueError("Invalid split recovery feedback")
                 if step["status"] in {"completed", "review_required"}:
                     name = f"{job['job_id']}.step-{number:02d}"
                     target = (path.parent / "cache" / (name + ".json")).resolve()
@@ -601,7 +653,7 @@ def _load(path, fingerprint, jobs, max_calls, max_steps, statement_protocol=None
                            "text": text_path.read_text(encoding="utf-8")}
                     response = BackendResponse.model_validate(raw)
                     response_hash = digest(response.model_dump(mode="json"))
-                    if state["version"] == "0.5" and step.get("rejected_response_hash") != response_hash:
+                    if state["version"] != "0.4" and step.get("rejected_response_hash") != response_hash:
                         raise ValueError("rejected response checksum")
                     if response.attempts != 1 or response.finish_reason not in (None, "stop"):
                         raise ValueError("rejected completion")
@@ -618,40 +670,29 @@ def _load(path, fingerprint, jobs, max_calls, max_steps, statement_protocol=None
         if (type(state["calls_used"]) is not int or used != state["calls_used"]
                 or type(state["max_calls"]) is not int or not used <= state["max_calls"] <= 1000 or used > max_calls):
             raise ValueError("budget ledger")
+        reservation_order(saved, legacy=state["version"] != "0.6")
+        for job in saved:
+            if job.get("split_recovery"):
+                children = [c for c in saved if c.get("format_parent") == job["job_id"]]
+                last = job["steps"][-1]
+                _check_retry_feedback(job.get("split_feedback"), last)
+                if (not _retryable_step(last) or sum(c["attempts"] for c in children) + job["attempts"] > max_steps
+                        or any(c["steps"] and (c["steps"][0]["sequence"] <= last["sequence"]
+                               or c["steps"][0]["child_feedback"] != job["split_feedback"]) for c in children)):
+                    raise ValueError("Invalid split recovery allowance")
         return saved, cache, validations, rejected
     except (KeyError, TypeError, ValueError, OSError):
         raise ConfigurationError("Verification checkpoint or cache is damaged or incompatible; no new model request was sent.") from None
 
 
-def build_verification(text, result, *, table_subject, backend, generation=None, trace=None,
-                       max_calls=12, resume_from=None, backend_identity=None, check_only=False,
-                       extraction_reserved=None, max_steps=4, input_budget=48000,
-                       format_retries=0, retry_failed_jobs=None, label_field=None):
-    if type(format_retries) is not int or format_retries not in (0, 1):
-        raise ConfigurationError("Verification format_retries must be 0 or 1.")
-    selected = [] if retry_failed_jobs is None else retry_failed_jobs
-    if (not isinstance(selected, list) or any(not isinstance(key, str) or not re.fullmatch(r"verify-[0-9]{4,}", key) for key in selected)
-            or len(set(selected)) != len(selected)):
-        raise ConfigurationError("Retry analysis jobs must be distinct verification job IDs.")
-    if selected and (resume_from is None or format_retries != 1):
-        raise ConfigurationError("Explicit failed-job recovery requires an analysis checkpoint and format_retries=1.")
-    validate_analysis_options(text, result.task, table_subject, max_calls,
-                              max_steps=max_steps, input_budget=input_budget)
-    if hashlib.sha256(text.encode("utf-8")).hexdigest() != result.source.sha256:
-        raise ConfigurationError("Verification source does not match extraction checksum.")
-    if extraction_reserved is not None and (type(extraction_reserved) is not int or extraction_reserved < 0):
-        raise ConfigurationError("Extraction reservations must come from the verified extraction ledger.")
-    generation = generation or GenerationOptions(max_output_tokens=8192)
-    if not isinstance(generation, GenerationOptions):
-        raise ConfigurationError("Verification generation must be GenerationOptions.")
-    if generation.max_output_tokens is None:
-        generation = generation.model_copy(update={"max_output_tokens": 8192})
-    chosen, backend_hash, route_id = _backend_route(backend, result, backend_identity)
+def _verification_view(text, result, table_subject, label_field, generation, max_steps, input_budget, backend_hash, route_id):
     entries = {}
-    observations, quarantined = _input_observations(text, result, entries)
+    gaps = unread_ranges(result.prose_gaps, result.chunk_failures, source=text)
+    observations, quarantined = _input_observations(text, result, entries, gaps=gaps)
     _prepare_extraction_assignments(observations, label_field, result.task.row_subject == table_subject,
                                     statement_protocol=result.task.statement_protocol, source=text)
-    index = SourceIndex(text, table_fallbacks=result.table_fallbacks)
+    exclusions = evidence_exclusions({"table_fallbacks": result.table_fallbacks, "unread_ranges": gaps})
+    index = SourceIndex(text, table_fallbacks=exclusions)
     if result.task.statement_protocol:
         _prepare_citation_lookups(observations, index)
     ordered = sorted((item for item in observations if item["binding_status"] != "as_extracted"),
@@ -675,89 +716,216 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
                 continue
         planned.append(batch)
     batches = planned
-    jobs = [{"job_id": f"verify-{number:04d}", "kind": "verification", "status": "pending",
-             "attempts": 0, "steps": [], "observation_ids": [item["observation_id"] for item in batch]}
-            for number, batch in enumerate(batches, 1)]
     fingerprint = digest({"revision": REVISION, "source": result.source.sha256,
         "task": result.task.model_dump(mode="json"), "observations": observations,
         "quarantined": quarantined, "table_subject": table_subject,
         "backend": backend_hash, "route_id": route_id, "generation": generation.model_dump(mode="json"),
         "max_steps": max_steps, "input_budget": input_budget,
-        **({"review_only_ranges": [(t["start"], t["end"]) for t in result.table_fallbacks]}
-           if result.table_fallbacks else {})})
+        **({"review_only_ranges": [(t["start"], t["end"]) for t in exclusions]} if exclusions else {})})
+    return VerificationView(result, observations, quarantined, entries, index, batches, fingerprint)
+
+
+def build_verification(text, result, *, table_subject, backend, generation=None, trace=None,
+                       max_calls=12, resume_from=None, backend_identity=None, check_only=False,
+                       extraction_reserved=None, max_steps=4, input_budget=48000,
+                       format_retries=0, retry_failed_jobs=None, label_field=None, recovery=None, replay_only=False):
+    if type(format_retries) is not int or format_retries not in (0, 1):
+        raise ConfigurationError("Verification format_retries must be 0 or 1.")
+    selected = [] if retry_failed_jobs is None else retry_failed_jobs
+    if (not isinstance(selected, list) or any(not isinstance(key, str) or not re.fullmatch(r"verify-[0-9]{4,}", key) for key in selected)
+            or len(set(selected)) != len(selected)):
+        raise ConfigurationError("Retry analysis jobs must be distinct verification job IDs.")
+    if selected and (resume_from is None or format_retries != 1):
+        raise ConfigurationError("Explicit failed-job recovery requires an analysis checkpoint and format_retries=1.")
+    validate_analysis_options(text, result.task, table_subject, max_calls,
+                              max_steps=max_steps, input_budget=input_budget)
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != result.source.sha256:
+        raise ConfigurationError("Verification source does not match extraction checksum.")
+    if extraction_reserved is not None and (type(extraction_reserved) is not int or extraction_reserved < 0):
+        raise ConfigurationError("Extraction reservations must come from the verified extraction ledger.")
+    generation = generation or GenerationOptions(max_output_tokens=8192)
+    if not isinstance(generation, GenerationOptions):
+        raise ConfigurationError("Verification generation must be GenerationOptions.")
+    if generation.max_output_tokens is None:
+        generation = generation.model_copy(update={"max_output_tokens": 8192})
+    chosen, backend_hash, route_id = _backend_route(backend, result, backend_identity)
+    def make_view(snapshot):
+        return _verification_view(text, snapshot, table_subject, label_field, generation, max_steps,
+                                  input_budget, backend_hash, route_id)
+
+    current = make_view(result)
+    observations, quarantined, entries, index = current.observations, current.quarantined, current.entries, current.index
+    fingerprint = current.fingerprint
+    jobs = new_groups(current.batches)
+    batches = list(current.batches)
+    coverage_history = []
     objects, relations, cache, validations, rejected = [], [], {}, {}, {}
     requests = {}
     contexts, review_diagnostics = {}, {}
     replayed = []
+    received_retry_jobs = set()
+    unsent = {}
+    recover_connections = getattr(chosen, "retry_unsent", False) is True
     histories = [[] for _ in jobs]
     visible = [[] for _ in jobs]
+    root_count = len(jobs)
+    target_by_id = {o["observation_id"]: o for o in observations}
+    job_numbers = {j["job_id"]: i for i, j in enumerate(jobs)}
+
+    def view_for(job):
+        original = jobs[job_numbers[job["format_parent"]]] if job.get("format_parent") else job
+        if original["steps"]:
+            first = original["steps"][0]["sequence"]
+            for view, record in coverage_history:
+                if first <= record["through_call"]:
+                    return view
+        return current
+
+    def failed_request(job):
+        last = job["steps"][-1]
+        original, _ = requests[job["job_id"], last["number"]]
+        return original, _format_feedback(_rejected_diagnostic(rejected[original.artifact_id], result.task.statement_protocol))
+
+    def child_request(job, batch, feedback):
+        parent = jobs[job_numbers[job["format_parent"]]]
+        last = parent["steps"][-1]
+        _check_retry_feedback(feedback, last)
+        original, _ = requests[(parent["job_id"], last["number"])]
+        return compact_request(original, batch, 1, 1, feedback, input_budget, child_id=job["job_id"])
+
+    def request_for(job, batch, step, compact=False):
+        number = step["number"]
+        i = job_numbers[job["job_id"]]
+        if job.get("format_parent") and number == 1:
+            return child_request(job, batch, step["child_feedback"])
+        if "retry_of" in step:
+            original, shown = requests[(job["job_id"], step["retry_of"])]
+            if compact:
+                return compact_request(original, batch, number, max_steps - number + 1, step["retry_feedback"], input_budget)
+            req, size = _retry_request(original, number, max_steps, step["retry_feedback"], input_budget)
+            return req, shown, size
+        view = view_for(job)
+        original_batch = [view.by_id[o["observation_id"]] for o in batch] if view is not current else batch
+        return _request(job, number, result, table_subject, original_batch, view.observations, objects,
+                        entries, view.index, histories[i], generation, max_steps, input_budget)
+
     if resume_from is not None:
         path = _checkpoint_path(resume_from)
         if not check_only and (trace is None or trace.directory is None or path.is_relative_to(trace.directory.resolve())):
             raise ConfigurationError("Verification recovery requires a separate new persistent trace directory.")
-        jobs, cache, validations, rejected = _load(path, fingerprint, jobs, max_calls, max_steps, result.task.statement_protocol)
+        state = _checkpoint_state(path)
+        coverage_history, inventory, additional, previous_fingerprint = coverage_plan(path, state, current, make_view)
+        jobs, cache, validations, rejected = _load(path, state, previous_fingerprint, inventory, max_calls, max_steps,
+                                                   result.task.statement_protocol)
+        received = received_responses(path, jobs)
+        jobs.extend(additional)
+        root_count = sum(not j.get("format_parent") for j in jobs)
+        job_numbers = {j["job_id"]: i for i, j in enumerate(jobs)}
+        batches = [[target_by_id[k] for k in j["observation_ids"]] for j in jobs]
+        histories = [[] for j in jobs]
+        visible = [[] for j in jobs]
         try:
             # Validate and reconstruct ALL saved decisions and lookups before the
             # first pending job can spend another reservation.
-            for number, (job, batch) in enumerate(zip(jobs, batches)):
-                last_action = None
-                for step in job["steps"]:
-                    if last_action == "decide":
-                        raise ValueError("steps after final decision")
-                    if "retry_of" in step:
-                        previous = job["steps"][step["retry_of"] - 1]
-                        original, shown = requests[(job["job_id"], previous["number"])]
-                        request, size = _retry_request(original, step["number"], max_steps,
-                            step["retry_feedback"], input_budget)
-                    else:
-                        request, shown, size = _request(job, step["number"], result, table_subject,
-                            batch, observations, objects, entries, index, histories[number], generation, max_steps, input_budget)
-                    requests[(job["job_id"], step["number"])] = (request, shown)
-                    if digest(request.model_dump(mode="json")) != step["request_hash"] or step["input_bytes"] != size:
-                        raise ValueError("request identity")
-                    visible[number].extend(shown)
-                    if step["status"] in {"completed", "review_required"}:
-                        response = cache[request.artifact_id]
-                        reviews = []
+            last_action = [None] * len(jobs)
+            for number, step in reservation_order(jobs):
+                job, batch = jobs[number], batches[number]
+                if last_action[number] == "decide":
+                    raise ValueError("steps after final decision")
+                request, shown, size = request_for(job, batch, step, step.get("compact_retry", False))
+                requests[(job["job_id"], step["number"])] = (request, shown)
+                if digest(request.model_dump(mode="json")) != step["request_hash"] or step["input_bytes"] != size:
+                    raise ValueError("request identity")
+                if (restore_unsent(path, job, step, request.artifact_id) and recover_connections
+                        and not replay_only):
+                    unsent[job["job_id"]] = recovery_marker(path, job)
+                    _mark(batch, "failed", "Connection failed before sending. Waiting for a new reservation.")
+                    continue
+                if step.get("compact_retry"):
+                    visible[number] = []
+                visible[number].extend(shown)
+                recovered_reply = received.get(request.artifact_id)
+                if step["status"] in {"completed", "review_required"} or recovered_reply is not None:
+                    response = recovered_reply or cache[request.artifact_id]
+                    reviews = []
+                    try:
                         action, tool_result, objects, relations, entries = _advance(response,
                             batch=batch, objects=objects, relations=relations, entries=entries,
-                            shown=visible[number], index=index, history=histories[number], source_hash=result.source.sha256,
+                            shown=visible[number], index=view_for(job).index, history=histories[number], source_hash=result.source.sha256,
                             reference_ids=_reference_ids(request), evidence_contexts=contexts, shown_objects=_shown_objects(request),
                             artifact_id=request.artifact_id, review_items=reviews, citation_passages=shown,
-                            statement_protocol=result.task.statement_protocol)
-                        if reviews:
-                            diagnostic, summary, held = _review_diagnostic(reviews, batch)
-                            if (step["status"] != "review_required" or job["status"] != "review_required"
-                                    or step.get("error_code") != "proposal_review" or job.get("error_code") != "proposal_review"
-                                    or step.get("validation_summary") != summary
-                                    or job.get("review_observation_ids") != held):
-                                raise ValueError("review replay")
-                            saved_diagnostic = validations[step["validation_details"]]
-                            if _review_signature(saved_diagnostic) != _review_signature(diagnostic):
-                                raise ValueError("review proposal/position inventory")
-                            review_diagnostics[request.artifact_id] = deepcopy(saved_diagnostic)
-                        else:
-                            if step["status"] == "review_required":
-                                raise ValueError("review no longer reproducible")
-                        if action != step["action"] or digest(tool_result) != step["tool_hash"]:
-                            raise ValueError("tool replay")
-                        replayed.append((request, response, deepcopy(histories[number][-1]) if tool_result is not None else None))
-                        last_action = action
+                            statement_protocol=result.task.statement_protocol, previous_views=coverage_history)
+                    except VerificationValidationError as exc:
+                        if recovered_reply is None or exc.details.get("category") == "internal_state":
+                            raise
+                        details = f"analysis/validation/{request.artifact_id}.errors.json"
+                        validations[details] = {**exc.details, "message": str(exc)}
+                        step.update(status="failed", error_code=exc.code, error=str(exc),
+                                    validation_summary=deepcopy(exc.summary), validation_details=details,
+                                    validation_hash=digest(validations[details]))
+                        step.pop("received_response_hash")
+                        job.update(status="failed", error_code=exc.code)
+                        if _retryable_step(step):
+                            rejected[request.artifact_id] = response
+                            step["rejected_response_hash"] = digest(response.model_dump(mode="json"))
+                            if (not job.get("format_parent") and len(job["steps"]) < max_steps
+                                    and not any("retry_of" in s for s in job["steps"])):
+                                received_retry_jobs.add(job["job_id"])
+                        replayed.append((request, response, None))
+                        _mark(batch, "failed", "Received response failed verification.")
+                        continue
+                    if recovered_reply is not None:
+                        diagnostic = _record_applied_reply(job, step, response, action, tool_result, reviews, batch)
+                        step.pop("received_response_hash")
+                        cache[request.artifact_id] = response
+                        if diagnostic is not None:
+                            details = f"analysis/validation/{request.artifact_id}.errors.json"
+                            validations[details] = diagnostic
+                            step.update(validation_details=details, validation_hash=digest(diagnostic))
+                    if reviews:
+                        diagnostic, summary, held = _review_diagnostic(reviews, batch)
+                        if (step["status"] != "review_required" or job["status"] != "review_required"
+                                or step.get("error_code") != "proposal_review" or job.get("error_code") != "proposal_review"
+                                or step.get("validation_summary") != summary
+                                or job.get("review_observation_ids") != held):
+                            raise ValueError("review replay")
+                        saved_diagnostic = validations[step["validation_details"]]
+                        if _review_signature(saved_diagnostic) != _review_signature(diagnostic):
+                            raise ValueError("review proposal/position inventory")
+                        review_diagnostics[request.artifact_id] = deepcopy(saved_diagnostic)
                     else:
-                        followed_by_retry = (step["number"] < len(job["steps"])
-                                             and job["steps"][step["number"]].get("retry_of") == step["number"])
-                        if followed_by_retry:
-                            continue
-                        if job["status"] not in {"active", "failed"}:
-                            raise ValueError("failed/reserved step state")
-                        job.update(status="failed", error_code=job.get("error_code", "interrupted"))
-                        if step["status"] == "reserved":
-                            step.update(status="failed", error_code="interrupted", outcome_unknown=True)
-                        _mark(batch, "failed", "Previous failed/uncertain generation was not resent.")
-                if (job["status"] in {"completed", "review_required"}) != (last_action == "decide"):
+                        if step["status"] == "review_required":
+                            raise ValueError("review no longer reproducible")
+                    if action != step["action"] or digest(tool_result) != step["tool_hash"]:
+                        raise ValueError("tool replay")
+                    replayed.append((request, response, deepcopy(histories[number][-1]) if tool_result is not None else None))
+                    last_action[number] = action
+                else:
+                    followed_by_retry = (step["number"] < len(job["steps"])
+                                         and job["steps"][step["number"]].get("retry_of") == step["number"])
+                    if followed_by_retry or job.get("split_recovery"):
+                        continue
+                    if job["status"] not in {"active", "failed"}:
+                        raise ValueError("failed/reserved step state")
+                    job.update(status="failed", error_code=job.get("error_code", "interrupted"))
+                    if step["status"] == "reserved":
+                        step.update(status="failed", error_code="interrupted", outcome_unknown=True)
+                    _mark(batch, "failed", "Previous failed/uncertain generation was not resent.")
+            for number, (job, batch) in enumerate(zip(jobs, batches)):
+                if (job["status"] in {"completed", "review_required"}) != (last_action[number] == "decide"):
                     raise ValueError("final decision state")
+                # An older trace could stop just after caching a child's only lookup.
+                if job.get("format_parent") and job["status"] == "active" and last_action[number] in {"search", "read"}:
+                    _end_child_lookup(job, batch)
                 if job["status"] == "limited":
                     _mark(batch, "unknown", job.get("reason", "Verification limit reached; attribution remains unverified."))
+                if job.get("split_recovery"):
+                    original, _ = requests[(job["job_id"], job["steps"][-1]["number"])]
+                    parts = split_targets(batch, lambda part: compact_request(
+                        original, part, 1, 1, job["split_feedback"], input_budget))
+                    if ([target_observation_ids(p) for p in parts] !=
+                            [c["observation_ids"] for c in jobs if c.get("format_parent") == job["job_id"]]):
+                        raise ValueError("Recovery inventory no longer matches the source request.")
         except (KeyError, TypeError, ValueError):
             raise ConfigurationError("Verification replay is incompatible or damaged; no new model request was sent.") from None
 
@@ -770,24 +938,31 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
         for job in jobs:
             if job["job_id"] not in candidates:
                 continue
-            last = job["steps"][-1]
-            original, _ = requests[(job["job_id"], last["number"])]
+            original, feedback = failed_request(job)
+            next_step = len(job["steps"]) + 1
             try:
-                _retry_request(original, last["number"] + 1, max_steps,
-                               _rejected_diagnostic(rejected[original.artifact_id], result.task.statement_protocol), input_budget)
+                _retry_request(original, next_step, max_steps, feedback, input_budget)
             except ValueError:
-                continue
+                for key in job["observation_ids"]:
+                    try:
+                        compact_request(original, [target_by_id[key]], next_step, 1, feedback, input_budget)
+                        break
+                    except ValueError:
+                        pass
+                else:
+                    continue
             eligible.append(job["job_id"])
         return eligible
 
     eligible = eligible_jobs()
     if selected and (any(key not in eligible for key in selected) or used() >= max_calls):
-        raise ConfigurationError("Selected analysis job is not a recoverable tail format failure, or its call budget is exhausted.")
+        raise ConfigurationError("Selected analysis job is not a recoverable format failure, or its call budget is exhausted.")
     if check_only:
         return {"analysis_version": "0.4", "status": "checked", "jobs": deepcopy(jobs),
+            "unsent_jobs": list(unsent),
             "retryable_jobs": eligible if used() < max_calls else [], "retry_jobs": selected,
             "format_retries": format_retries,
-            "planned_calls": len(jobs), "maximum_steps": len(jobs) * max_steps,
+            "planned_calls": len(jobs), "maximum_steps": root_count * max_steps,
             "reusable_jobs": sum(job["status"] == "completed" for job in jobs),
             "review_jobs": sum(job["status"] == "review_required" for job in jobs),
             "pending_jobs": sum(job["status"] in {"pending", "active"} for job in jobs),
@@ -800,11 +975,13 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
 
     def save():
         if trace is not None:
-            state = {"version": "0.5", "revision": REVISION, "fingerprint": fingerprint, "format_retries": format_retries,
+            state = {"version": "0.6", "revision": REVISION, "fingerprint": fingerprint, "format_retries": format_retries,
+                     **({"coverage_history": [record for _, record in coverage_history]} if coverage_history else {}),
                      "max_calls": max_calls, "calls_used": used(), "jobs": jobs}
             trace.write_json("analysis/checkpoint.json", {"state": state, "sha256": digest(state)}, atomic=True)
 
     if trace is not None:
+        write_coverage(trace, coverage_history)
         trace.write_json("analysis/source-index.json", {
             "source_sha256": result.source.sha256,
             "passages": [{key: value for key, value in item.items() if key != "text"} for item in index.passages]})
@@ -841,70 +1018,130 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
                 trace.write_json(f"analysis/requests/{request.artifact_id}.json", request.model_dump(mode="json"))
     save()
     event("started", jobs=len(jobs), planned_calls=len(jobs), max_steps=max_steps,
-          input_budget=input_budget, extraction_requests=result.run.request_attempts, format_retries=format_retries)
-    stop = False
-    for number, (job, batch) in enumerate(zip(jobs, batches)):
+          input_budget=input_budget, extraction_requests=result.run.request_attempts, format_retries=format_retries,
+          **({"recovery": recovery} if recovery is not None else {}))
+    stop = replay_only
+    consecutive_failures = 0
+    transport_paused = False
+    service_blocked = False
+    queue = [(job_numbers[key], True) for key in selected]
+    # An earlier lookup can exhaust the free budget. Already reserved empty
+    # slots must still get their turn before new pending work.
+    queue.extend((job_numbers[key], False) for key in unsent)
+    queue.extend((i, False) for i, job in enumerate(jobs) if job["job_id"] not in selected
+                 and job["job_id"] not in unsent)
+    if format_retries:
+        queue.extend((i, True) for i, job in enumerate(jobs) if job["job_id"] not in selected and
+                     (job.get("deferred_retry") or job["job_id"] in received_retry_jobs))
+    for number, retry_pending in queue:
         if stop:
             break
-        retry_pending = job["job_id"] in selected
-        if retry_pending:
+        job, batch = jobs[number], batches[number]
+        restored_step = None
+        marker = None
+        if job["job_id"] in unsent:
+            marker = unsent.pop(job["job_id"])
+            restored_step = reopen_unsent(job, jobs, coverage_history)
+            retry_pending = "retry_of" in restored_step
+            for item in batch:
+                item.update(binding_status="pending", reason="Resuming a confirmed unsent request.")
+            event("resuming_unsent", job_id=job["job_id"], step=restored_step["number"])
+        elif retry_pending:
+            if used() >= max_calls:
+                break
             job.update(status="active")
             for item in batch:
-                item.update(binding_status="pending", reason="Explicit format recovery is pending.")
-        if job["status"] in {"completed", "failed", "limited", "review_required"}:
+                item.update(binding_status="pending", reason="Format recovery is pending.")
+        if job["status"] in {"completed", "failed", "limited", "review_required", "split"}:
             event("reused", job_id=job["job_id"], status=job["status"], error_code=job.get("error_code"))
             continue
         while len(job["steps"]) < max_steps:
             if used() >= max_calls:
                 event("budget_exhausted", job_id=job["job_id"])
-                stop = True
+                stop = not unsent
                 break
             step_number = len(job["steps"]) + 1
+            step = {"number": step_number, "status": "reserved", "sequence": used() + 1, "route_id": route_id}
             try:
                 if retry_pending:
-                    previous = job["steps"][-1]
-                    original, shown = requests[(job["job_id"], previous["number"])]
-                    retry_feedback = _format_feedback(_rejected_diagnostic(rejected[original.artifact_id], result.task.statement_protocol))
-                    request, size = _retry_request(original, step_number, max_steps,
-                        retry_feedback, input_budget)
-                else:
-                    request, shown, size = _request(job, step_number, result, table_subject,
-                        batch, observations, objects, entries, index, histories[number], generation, max_steps, input_budget)
+                    original, retry_feedback = failed_request(job)
+                    step.update(retry_of=step_number - 1, retry_feedback=retry_feedback)
+                    if (restored_step.get("compact_retry") if restored_step else job["job_id"] not in selected):
+                        step["compact_retry"] = True
+                if job.get("format_parent"):
+                    parent = jobs[job_numbers[job["format_parent"]]]
+                    consumed = parent["attempts"] + sum(j["attempts"] for j in jobs
+                                                        if j.get("format_parent") == parent["job_id"])
+                    if consumed >= max_steps:
+                        job.update(status="limited", reason="The original group's recovery step limit was reached.")
+                        _mark(batch, "unknown", job["reason"])
+                        save()
+                        break
+                    step["child_feedback"] = parent["split_feedback"]
+                try:
+                    request, shown, size = request_for(job, batch, step, step.get("compact_retry", False))
+                except ValueError:
+                    if not retry_pending or step.get("compact_retry"):
+                        raise
+                    step["compact_retry"] = True
+                    request, shown, size = request_for(job, batch, step, compact=True)
             except VerificationValidationError as exc:
                 raise ConfigurationError("Verification input state is invalid; no model request was sent.") from exc
             except ValueError as exc:
                 if retry_pending:
-                    job.update(status="failed", reason=str(exc), error_code=job["steps"][-1]["error_code"])
-                    _mark(batch, "failed", str(exc))
+                    job.pop("deferred_retry", None)
+                    if len(batch) > 1:
+                        parts = split_targets(batch, lambda part: compact_request(original, part, 1, 1, retry_feedback, input_budget))
+                        job.update(status="split", split_recovery=True, split_feedback=retry_feedback, reason=str(exc))
+                        for part in parts:
+                            i = len(jobs)
+                            key = f"verify-{i + 1:04d}"
+                            job_numbers[key] = i
+                            jobs.append({"job_id": key, "kind": "format_recovery", "format_parent": job["job_id"],
+                                         "status": "pending", "steps": [], "attempts": 0,
+                                         "observation_ids": target_observation_ids(part)})
+                            batches.append(part)
+                            histories.append([])
+                            visible.append([])
+                            queue.append((i, False))
+                    else:
+                        job.update(status="failed", reason=str(exc), error_code=job["steps"][-1]["error_code"])
+                        _mark(batch, "failed", str(exc))
                     event("context_limit", job_id=job["job_id"], format_retry_blocked=True)
-                    stop = True
                 else:
                     job.update(status="limited", reason=str(exc), error_code="context_limit")
                     _mark(batch, "unknown", str(exc))
                     event("context_limit", job_id=job["job_id"])
                 save()
                 break
-            step = {"number": step_number, "status": "reserved", "input_bytes": size,
-                    "request_hash": digest(request.model_dump(mode="json")), "route_id": route_id}
-            if retry_pending:
-                step["retry_of"] = step_number - 1
-                # Preserve the facts actually sent: later credential redaction may
-                # move a parser column in the separately retained failed answer.
-                step["retry_feedback"] = deepcopy(retry_feedback)
+            pause_after_failure(chosen, consecutive_failures)
+            step.update(input_bytes=size, request_hash=digest(request.model_dump(mode="json")))
+            if restored_step is not None:
+                step["recovered_unsent"] = restored_step["unsent_receipt"]
+                restored_step = None
+            job.pop("deferred_retry", None)
             requests[(job["job_id"], step_number)] = (request, shown)
             job["steps"].append(step)
             job.update(status="active", attempts=len(job["steps"]))
             if trace is not None:
                 trace.write_json(f"analysis/requests/{request.artifact_id}.json", request.model_dump(mode="json"))
             save()  # Reservation precedes every generation, including tool planning.
+            if marker is not None:
+                # If claiming the old run fails or the process dies here, the
+                # new checkpoint already protects this slot as in flight.
+                reserve_marker(marker, {"job_id": job["job_id"], "unsent_receipt": step["recovered_unsent"]})
+                marker = None
             if retry_pending:
                 event("format_retry", job_id=job["job_id"], step=step_number, retry_of=step["retry_of"])
             retry_pending = False
+            if step.get("compact_retry"):
+                visible[number] = []
             visible[number].extend(shown)
             event("call_reserved", job_id=job["job_id"], step=step_number, input_bytes=size)
             response = None
             try:
                 response = generate(chosen, request)
+                consecutive_failures = 0
                 step.update(model=response.model, reported_model=response.reported_model,
                     request_id=response.request_id, usage=response.usage, http_attempts=response.attempts,
                     elapsed_seconds=response.elapsed_seconds, outcome_unknown=False,
@@ -913,24 +1150,28 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
                     trace.write_text(f"analysis/responses/{request.artifact_id}.txt", response.text)
                     trace.write_json(f"analysis/responses/{request.artifact_id}.meta.json", {
                         key: value for key, value in response.model_dump(mode="json").items() if key != "text"})
+                    if trace.directory is not None:
+                        # The request is charged to its original reservation even if
+                        # the process stops before it can apply the returned answer.
+                        step["received_response_hash"] = digest(trace._mask(response.model_dump(mode="json")))
+                        save()
+                        del step["received_response_hash"]
                 reviews = []
                 action, tool_result, objects, relations, entries = _advance(response,
                     batch=batch, objects=objects, relations=relations, entries=entries,
-                    shown=visible[number], index=index, history=histories[number], source_hash=result.source.sha256,
+                    shown=visible[number], index=view_for(job).index, history=histories[number], source_hash=result.source.sha256,
                     reference_ids=_reference_ids(request), evidence_contexts=contexts, shown_objects=_shown_objects(request),
                     artifact_id=request.artifact_id, review_items=reviews, citation_passages=shown,
-                    statement_protocol=result.task.statement_protocol)
-                step.update(status="completed", action=action, tool_hash=digest(tool_result),
-                            response_hash=digest(response.model_dump(mode="json")))
+                    statement_protocol=result.task.statement_protocol, previous_views=coverage_history)
+                diagnostic = _record_applied_reply(job, step, response, action, tool_result, reviews, batch)
                 if trace is not None:
                     trace.write_json(f"analysis/cache/{request.artifact_id}.json", response.model_dump(mode="json"), atomic=True)
                     if tool_result is not None:
                         trace.write_json(f"analysis/tools/{request.artifact_id}.json", histories[number][-1])
                 if action == "decide":
                     if reviews:
-                        diagnostic, summary, held = _review_diagnostic(reviews, batch)
-                        step.update(status="review_required", error_code="proposal_review", validation_summary=summary)
-                        job.update(status="review_required", error_code="proposal_review", review_observation_ids=held)
+                        summary = step["validation_summary"]
+                        held = job["review_observation_ids"]
                         cache[request.artifact_id] = response
                         review_diagnostics[request.artifact_id] = diagnostic
                         if trace is not None and trace.directory is not None:
@@ -938,8 +1179,6 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
                             trace.write_json(details, diagnostic)
                             saved_diagnostic = load_json((trace.directory / details).read_text(encoding="utf-8"))
                             step.update(validation_details=details, validation_hash=digest(saved_diagnostic))
-                    else:
-                        job["status"] = "completed"
                     save()
                     if reviews:
                         event("review_required", job_id=job["job_id"], observation_count=len(held),
@@ -951,6 +1190,8 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
                 save()
                 event("tool", job_id=job["job_id"], operation=action,
                       count=len(tool_result.get("passages", tool_result.get("matches", []))))
+                if job["status"] == "limited":
+                    break
             except (BackendError, ValueError, KeyboardInterrupt) as exc:
                 validation = exc if isinstance(exc, VerificationValidationError) else None
                 if isinstance(exc, ValueError) and validation is None:
@@ -987,6 +1228,7 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
                     if isinstance(details, str) and re.fullmatch(r"http/[A-Za-z0-9_.-]+\.json", details):
                         step["http_details"] = details
                     diagnostic = exc.http_diagnostics
+                    record_transport(step, exc)
                     if (isinstance(diagnostic, dict) and diagnostic.get("layer") == "http"
                             and exc.status_code is not None
                             and diagnostic.get("status_code") == exc.status_code):
@@ -1008,19 +1250,36 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
                     rejected[request.artifact_id] = saved_response
                     step["rejected_response_hash"] = digest(saved_response.model_dump(mode="json"))
                 retry_used = sum("retry_of" in item for item in job["steps"])
-                if (format_retries and not retry_used and _retryable_step(step)
+                if (format_retries and not retry_used and not job.get("format_parent") and _retryable_step(step)
                         and len(job["steps"]) < max_steps and used() < max_calls):
-                    job["status"] = "active"
-                    retry_pending = True
+                    job["deferred_retry"] = True
+                    _mark(batch, "failed", "Verification failed; see the saved step response/error.")
+                    queue.append((number, True))
                     save()
-                    continue
+                    break
                 _mark(batch, "failed", "Verification failed; see the saved step response/error.")
                 save()
                 event("failed", job_id=job["job_id"], error_code=code,
                       http_status=step.get("http_status"), request_outcome=step["request_outcome"],
                       http_details=step.get("http_details"), validation_summary=step.get("validation_summary"),
                       validation_details=step.get("validation_details"), format_retries_reserved=retry_used)
-                stop = True
+                local = ((validation is not None and validation.details.get("category") == "model_response")
+                         or (isinstance(exc, InvalidResponseError) and exc.response_metadata is not None))
+                if service_failure(exc):
+                    service_blocked = stop = True
+                    event("service_blocked", error_code=code)
+                elif local:
+                    consecutive_failures = 0
+                elif (isinstance(exc, BackendError) and code in {"timeout", "transport_error"}
+                        and exc.status_code is None and
+                        ((exc.attempts == 1 and step["request_outcome"] == "unknown")
+                         or (recover_connections and "unsent_receipt" in step))):
+                    consecutive_failures += 1
+                    if consecutive_failures >= TRANSPORT_FAILURE_LIMIT:
+                        transport_paused = stop = True
+                        event("transport_paused", consecutive_failures=consecutive_failures)
+                else:
+                    stop = True
                 break
         if job["status"] == "active" and len(job["steps"]) == max_steps:
             reason = "Lookup step limit reached without a final decision; searched scope does not prove absence."
@@ -1033,14 +1292,17 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
         extraction_reserved = len(result.run.generation_attempts)
     total_reserved = extraction_reserved + used() if extraction_reserved is not None else None
     status = ("failed" if any(job["status"] == "failed" for job in jobs) else
-              "complete" if all(job["status"] == "completed" for job in jobs) else "partial")
+              "complete" if all(job["status"] in {"completed", "split"} for job in jobs) else "partial")
     package = {
         "analysis_version": "0.4", "revision": REVISION, "relation_entry_protocol": "single-entry-v1",
         "name_resolution_protocol": "scoped-name-v1",
         "status": status, "semantic_status": "model_proposed",
         "format_retries": format_retries,
-        "format_retries_reserved": sum("retry_of" in step for job in jobs for step in job["steps"]),
+        "format_retries_reserved": sum("retry_of" in step or "child_feedback" in step
+                                       for job in jobs for step in job["steps"]),
         "retryable_jobs": eligible_jobs() if used() < max_calls else [],
+        **({"transport_paused": True} if transport_paused else {}),
+        **({"service_blocked": True} if service_blocked else {}),
         "source_format_status": result.format_status,
         "verification_scope": "bounded source lookup, identity, direct ownership and target-field meaning; no expert acceptance",
         "source": result.source.model_dump(mode="json"), "table_subject": table_subject,
@@ -1071,6 +1333,8 @@ def build_verification(text, result, *, table_subject, backend, generation=None,
                    "observed_extraction_http_attempts": result.run.request_attempts,
                    "total_reserved": total_reserved, "independent_analysis_budget": True},
     }
+    if recovery is not None:
+        package["budget"].update(independent_analysis_budget=False, recovery=recovery)
     from .analysis import is_review_only_partial
     package["review_only"] = is_review_only_partial(package)
     if trace is not None:
