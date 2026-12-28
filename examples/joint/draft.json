@@ -1,0 +1,17 @@
+{
+  "joint": {
+    "tables": [
+      {"id": "cycles", "name": "电芯循环性能", "task": "cycles.json"},
+      {"id": "materials", "name": "材料基本信息", "task": "materials.json"}
+    ]
+  },
+  "options": {
+    "model_id": "deepseek:deepseek-flash",
+    "max_attempts": 1,
+    "max_model_calls": 3,
+    "max_analysis_calls": 1,
+    "pass_calls": 1
+  },
+  "output_root": "outputs/joint",
+  "documents": [{"id": "demo", "input": "paper.md"}]
+}

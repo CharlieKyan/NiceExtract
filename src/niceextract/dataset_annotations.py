@@ -17,6 +17,10 @@ def _reading(obs):
              "measurement_use": obs.get("measurement_use", "unspecified"), "statistic": obs.get("statistic")}
     if "jev_review" in obs:
         entry["review_opinion"] = obs["jev_review"]["state"]
+    if obs.get("measurement_method_caption"):
+        entry["measurement_method_caption"] = obs["measurement_method_caption"]
+    if obs.get("measurement_method_local"):
+        entry["measurement_method_local"] = obs["measurement_method_local"]
     entry.update({key: obs[key] for key in TYPED_READING_COLUMNS if key in obs})
     if "reviewed_filing_subject" in obs:
         entry["reviewed_filing_subject"] = obs["reviewed_filing_subject"]

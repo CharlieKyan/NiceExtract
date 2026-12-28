@@ -105,9 +105,11 @@ def test_complete_format_failure_regenerates_once_without_repair(tmp_path, inval
     original, retry = backend.requests
     assert original.output_schema == retry.output_schema and original.generation == retry.generation
     original_payload, retry_payload = [json.loads(r.messages[-1]["content"]) for r in backend.requests]
-    assert retry_payload.pop("remaining_steps") == original_payload.pop("remaining_steps") - 1
-    assert retry_payload == original_payload
-    assert "Each property name must occur exactly once" in retry.messages[0]["content"]
+    assert retry_payload["remaining_steps"] == original_payload["remaining_steps"] - 1
+    for key in ("observations", "target_scope", "response_contract", "known_object_evidence"):
+        assert retry_payload[key] == original_payload[key]
+    assert retry_payload["extraction_hints"] == [] and retry_payload["initial_context"]["passages"]
+    assert steps[1]["compact_retry"] and steps[1]["retry_feedback"]["code"] in retry.messages[0]["content"]
     assert (tmp_path / "first/analysis/responses/verify-0001.step-01.txt").is_file()
     assert (tmp_path / "first/analysis/responses/verify-0001.step-02.txt").is_file()
     again = Answers()
@@ -120,7 +122,7 @@ def test_complete_format_failure_regenerates_once_without_repair(tmp_path, inval
 def test_legacy_tail_recovery_reuses_completed_jobs_and_preserves_history(tmp_path):
     first = Answers("good", "bad")
     old = tmp_path / "old"
-    result = run(old, first, count=13, max_calls=4)
+    result = run(old, first, count=13, max_calls=2)
     assert [j["status"] for j in result["jobs"]] == ["completed", "failed", "pending"]
     migrate_fixture(old)
     before = files(old)
@@ -135,21 +137,23 @@ def test_legacy_tail_recovery_reuses_completed_jobs_and_preserves_history(tmp_pa
     assert [r.chunk_id for r in backend.requests] == ["verify-0002", "verify-0003"]
     assert backend.requests[0].artifact_id == "verify-0002.step-02"
     assert files(old) == before
-    assert json.loads((tmp_path / "new/analysis/checkpoint.json").read_text())["state"]["version"] == "0.5"
+    assert json.loads((tmp_path / "new/analysis/checkpoint.json").read_text())["state"]["version"] == "0.6"
 
 
-def test_ordinary_resume_cannot_repair_failed_job_or_allow_late_reordering(tmp_path):
+def test_ordinary_resume_respects_disabled_retry_and_explicit_late_retry_checks_order(tmp_path):
     old = tmp_path / "old"
-    run(old, Answers("good", "bad"), count=13, max_calls=4)
+    run(old, Answers("good", "bad"), count=13, max_calls=2)
     backend = Answers("good")
     continued = run(tmp_path / "continued", backend, count=13, max_calls=4, format_retries=1,
                     resume_from=old / "analysis/checkpoint.json")
     assert continued["status"] == "failed" and [r.chunk_id for r in backend.requests] == ["verify-0003"]
-    blocked = Answers()
-    with pytest.raises(ConfigurationError, match="tail"):
-        run(tmp_path / "blocked", blocked, count=13, max_calls=5, format_retries=1,
-            retry_failed_jobs=["verify-0002"], resume_from=tmp_path / "continued/analysis/checkpoint.json")
-    assert blocked.requests == []
+    last = Answers("good")
+    recovered = run(tmp_path / "late", last, count=13, max_calls=5, format_retries=1,
+        retry_failed_jobs=["verify-0002"], resume_from=tmp_path / "continued/analysis/checkpoint.json")
+    assert recovered["status"] == "complete" and [r.chunk_id for r in last.requests] == ["verify-0002"]
+    replay = Answers()
+    verified = run(tmp_path / "replayed", replay, count=13, max_calls=5, resume_from=tmp_path / "late/analysis/checkpoint.json")
+    assert not replay.requests and verified["objects"] == recovered["objects"]
 
 
 @pytest.mark.parametrize("mode", ["transport", "truncated", "scope", "interrupt"])
@@ -195,7 +199,7 @@ def test_step_and_total_call_limits_include_regeneration(tmp_path):
 
 @pytest.mark.parametrize("name", ["cache/verify-0001.step-01.json", "responses/verify-0002.step-01.txt"])
 def test_cache_and_failed_response_damage_stop_before_new_calls(tmp_path, name):
-    run(tmp_path / "old", Answers("good", "bad"), count=13, max_calls=4)
+    run(tmp_path / "old", Answers("good", "bad"), count=13, max_calls=2)
     (tmp_path / "old/analysis" / name).write_text("{}", encoding="utf-8")
     backend = Answers()
     with pytest.raises(ConfigurationError):
@@ -216,16 +220,17 @@ def test_second_bad_response_retains_both_and_never_accepts_prefix(tmp_path):
     assert resumed.requests == [] and replay["status"] == "failed"
 
 
-def test_retry_context_limit_stops_without_sending_pending_jobs_or_suggesting_retry(tmp_path):
+def test_retry_context_limit_preserves_other_jobs_and_uses_a_compact_request(tmp_path):
     probe = Answers("bad")
-    run(tmp_path / "probe", probe, count=7, max_calls=3)
+    run(tmp_path / "probe", probe, count=7, max_calls=1)
     size = len(json.dumps(probe.requests[0].model_dump(mode="json"), ensure_ascii=False,
                           separators=(",", ":")).encode("utf-8"))
-    backend = Answers("bad")
+    backend = Answers("bad", "good", "good")
     package = run(tmp_path / "limited", backend, count=7, max_calls=3,
                   format_retries=1, input_budget=size)
-    assert len(backend.requests) == 1 and package["status"] == "failed"
-    assert [j["status"] for j in package["jobs"]] == ["failed", "pending"]
+    assert [r.chunk_id for r in backend.requests] == ["verify-0001","verify-0002","verify-0001"]
+    assert package["status"] == "complete"
+    assert package["jobs"][0]["steps"][1]["compact_retry"]
     assert package["retryable_jobs"] == []
     checked = run(tmp_path / "check", Answers(), count=7, max_calls=3, input_budget=size,
                   check_only=True, resume_from=tmp_path / "limited/analysis/checkpoint.json")
@@ -258,7 +263,7 @@ def test_regenerated_lookup_can_continue_to_decision_within_same_step_limit(tmp_
     package = run(tmp_path / "first", backend, max_calls=3, format_retries=1)
     assert package["status"] == "complete" and package["budget"]["reserved"] == 3
     assert [step.get("action") for step in package["jobs"][0]["steps"]] == [None, "search", "decide"]
-    assert "For search/read, keep objects, relations and bindings empty" in backend.requests[1].messages[0]["content"]
+    assert "Search/read actions must leave objects, relations and bindings empty" in backend.requests[1].messages[0]["content"]
     assert json.loads(backend.requests[2].messages[-1]["content"])["remaining_steps"] == 2
     replay = Answers()
     again = run(tmp_path / "again", replay, max_calls=3, format_retries=1,
@@ -267,7 +272,7 @@ def test_regenerated_lookup_can_continue_to_decision_within_same_step_limit(tmp_
 
 
 def test_invalid_retry_metadata_fails_before_pending_generation(tmp_path):
-    run(tmp_path / "old", Answers("bad"), count=7, max_calls=3)
+    run(tmp_path / "old", Answers("bad"), count=7, max_calls=1)
     path = tmp_path / "old/analysis/checkpoint.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data["state"]["jobs"][0]["steps"][0]["validation_summary"] = []
@@ -308,7 +313,7 @@ def test_used_feedback_survives_later_redaction_that_moves_json_error_column(tmp
 
 @pytest.mark.parametrize("damage", ["missing", "extra", "phase", "position", "nonretry"])
 def test_retry_feedback_snapshot_is_checked_before_any_pending_call(tmp_path, damage):
-    run(tmp_path / "old", Answers("bad", "good"), count=7, max_calls=2, format_retries=1)
+    run(tmp_path / "old", Answers("bad", "good", "good"), count=7, max_calls=3, format_retries=1)
     path = tmp_path / "old/analysis/checkpoint.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     steps = data["state"]["jobs"][0]["steps"]

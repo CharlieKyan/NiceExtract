@@ -223,8 +223,13 @@ def _validate_review_materials(data, observations, evidence, *, check_context_te
     groups = _index(data.get("review_groups"), "job_id")
     jobs = _index(data.get("jobs"), "job_id")
     if data["analysis_version"] == "0.4":
+        if any(job.get("format_parent") or job.get("status") == "split" for job in jobs.values()):
+            from .verification_queue import restore_children
+            restore_children(list(jobs.values()))
         targets = set()
         for job in jobs.values():
+            if job.get("status") == "split":
+                continue  # Its exact partition is represented by the targeted recovery jobs.
             ids = _refs(job, "observation_ids", observations)
             if not ids or targets.intersection(ids):
                 raise ValueError("Verification jobs must have nonempty, disjoint target sets.")
@@ -438,6 +443,13 @@ def _verification_stop_reason(job: dict) -> str | None:
     step = next((item for item in reversed(job.get("steps", []))
                  if item.get("error") or item.get("validation_summary")), {})
     summary = step.get("validation_summary")
+    if job.get("status") == "failed" and step.get("error_code") in {"timeout", "transport_error"}:
+        if step.get("unsent_receipt"):
+            return "连接中断，确认模型请求未发出。恢复时可用 --retry-unsent。"
+        if step.get("request_outcome") == "not_sent":
+            return "模型请求未发出。请检查连接配置及证书。" + step.get("error", "")
+        if step.get("outcome_unknown"):
+            return "发送结果未知，服务端可能已处理。恢复时不会自动重发。"
     if not isinstance(summary, dict):
         # Historical snapshots retain their original diagnostic presentation.
         return job.get("error") or job.get("reason") or step.get("error") or job.get("error_code")
@@ -620,7 +632,12 @@ def _markdown(data: dict, view: dict) -> str:
             values = (job.get("job_id"), job.get("status"), job.get("attempts", 0),
                       _verification_stop_reason(job))
             lines.append("| " + " | ".join(show(value) for value in values) + " |")
-        if any(job.get("status") == "failed" for job in data.get("jobs", [])):
+        if data.get("transport_paused"):
+            lines += ["", "连续出现传输故障，核对和后续补读已暂停。已保存的结果仍然有效。"]
+        if any(job.get("steps") and job["steps"][-1].get("unsent_receipt") for job in data.get("jobs", [])):
+            lines += ["", "网络恢复后可用 --resume 和 --retry-unsent 继续待处理任务及确认未发出的任务。"
+                      "发送结果未知的请求仍会保留，不会自动重发。"]
+        elif any(job.get("status") == "failed" for job in data.get("jobs", [])):
             lines += ["", "本次失败后未自动重试或纠正回答。普通恢复会保留失败任务；"
                       "可能继续处理待执行任务，但不会修复已失败任务。请先审查失败原因。"]
         lines += ["", "search/read 是对本篇原文的有限查找；未找到不代表全文不存在。详细请求与查找记录保存在 diagnostics/analysis。", ""]

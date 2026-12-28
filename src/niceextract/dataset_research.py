@@ -5,9 +5,13 @@ import re
 
 from .dataset_annotations import finalize_annotations
 from .dataset_citation import reading_clause, reading_sentence
+from .dataset_experiment_settings import experiment_settings, member_mentions, paired_names, reread_procedure, shared_description
+from .dataset_ordered_readings import ordered_readings
+from .dataset_table_notes import displayed_conditions
 from .dataset_field_fit import _requested_property, reference_only_setting
 from .dataset_formal import project_formal_rows
 from .dataset_formal_routes import set_cell_routes
+from .dataset_identity import literal_name
 from .dataset_research_fit import (_eligible, _qualifier_checks_only, _qualifier_note, _relative_difference,
                                    _wrong_use, compound_field_conflicts)
 from .dataset_research_table import ResearchTables
@@ -16,7 +20,7 @@ from .dataset_research_use import simulated_reading, simulation_sections
 from .dataset_statistics import set_statistic_columns
 from .dataset_subject_identity import _field_refs, _spans, verified_value_occurrences
 from .execution import digest
-from .verification_sources import eligible_region
+from .verification_sources import evidence_exclusions, eligible_region, touches_unread
 
 
 def _note(obs, reason, text, evidence):
@@ -44,6 +48,27 @@ def _name_only(obs):
     return bool(quotes) and all(name in q and value not in q.replace(name, "") for q in quotes)
 
 
+def _printed_description_subject(obs, prefix, suffix):
+    """Recover the printed subject of a direct description, at its printed specificity."""
+    if obs.get("value_role") != "description" or obs.get("numeric_value") or obs.get("unit"):
+        return None
+    # Allow a figure pointer after a completed statement, never a trailing
+    # question, exception, negation or a qualification of unknown scope.
+    if not re.fullmatch(r"\s*(?:[（(](?:图|Fig\.?|Figure)\s*\d+[a-zA-Z]?[）)])?[.。]?\s*", suffix, re.I):
+        return None
+    condition = obs.get("conditions") or ""
+    if re.search(r"[，,；;。.!?]|\b(?:except|unless|not|without|but|while)\b|并非|除外|而非", condition, re.I):
+        return None
+    modifier = ""
+    if condition:
+        modifier = r"(?:在|于|\s+(?:under|at|in)\s+)?" + re.escape(condition)
+    predicate = r"\s*(?:呈现|表现为|显示出|呈|为|是|\b(?:shows?|showed|exhibits?|exhibited|is|was)\b)\s*"
+    for name in (obs.get("direct") or {}).get("alias_names", ()):
+        if isinstance(name, str) and name.strip() and re.fullmatch(re.escape(name) + modifier + predicate, prefix.strip(), re.I):
+            return prefix.strip()[:len(name)]
+    return None
+
+
 def _prose_owner(source, obs):
     hits = verified_value_occurrences(source, obs)
     if len(hits) != 1 or obs.get("citation_status") != "located":
@@ -64,6 +89,20 @@ def _prose_owner(source, obs):
     # insufficient to attach the reading to the proposed owner.
     preceding = source[sentence["start"]:start]
     prefix = re.split(r"[;；]", preceding)[-1]
+    # Preserve the printed identifier when the model truncates a variant label.
+    # A parent name from a different sentence does not establish this subject.
+    if direct in prefix and direct[-1].isascii() and direct[-1].isalnum():
+        standalone = literal_name(direct) + r"(?!\s*(?:[-‐‑‒–—−_./]\s*[\w]|\(\s*\d+\s*\)|\[\w))"
+        if not re.search(standalone, prefix):
+            # A comparison can explicitly measure the same quantity of a named
+            # substance for both objects, with a different number for each.
+            suffix = source[end:sentence['end']]
+            shared_quantity = (not obs.get('numeric_value') and not obs.get('unit')
+                and not re.search(r'\d', obs.get('conditions') or '') and re.search(r'\bof\s*$', prefix, re.I)
+                and re.match(r'\s+(?:reached|was|is|amounted to)\s+\$?\d', suffix, re.I)
+                and re.search(r'\bthan that (?:of|(?:\w+ )?by|for)\s+' + standalone, suffix, re.I))
+            if not shared_quantity:
+                return None
     property_name = obs.get("source_property") or ""
     if obs.get("numeric_value") and property_name:
         # A source-property proposal may omit a possessive between object and
@@ -100,6 +139,9 @@ def _prose_owner(source, obs):
     if (direct in prefix or obs.get("value") == direct and direct in sentence["quote"]
             or any(direct in r["quote"] and obs["value"] in direct for r in local)):
         return direct, [*local, sentence], "inferred"
+    printed = _printed_description_subject(obs, preceding, source[end:sentence["end"]])
+    if printed:
+        return printed, _spans(source, [*local, sentence]), "printed_subject"
     # A model's qualified label can contain a place or catalog prefix that
     # the sentence never asserted. Return only the actual printed noun.
     for ref in local:
@@ -110,6 +152,12 @@ def _prose_owner(source, obs):
             if 2 <= len(noun) < len(direct) and direct.endswith(noun):
                 return noun, local, "reported"
     return None
+
+
+def _names_appear_separately(quote, direct, parent):
+    longer, shorter = sorted((direct, parent), key=len, reverse=True)
+    rest, count = re.subn(literal_name(longer), " ", quote)
+    return count > 0 and re.search(literal_name(shorter), rest) is not None
 
 
 def _parent(obs, direct_label, source, evidence):
@@ -123,10 +171,11 @@ def _parent(obs, direct_label, source, evidence):
     name = target.get("label")
     if not name or name == direct_label or _property_label(obs, name):
         return direct_label, None, [], evidence
+    if obs.get("numeric_value") and target.get("field_applicability") != "included":
+        return direct_label, None, [], evidence
     relations = _spans(source, target.get("relation_evidence", ()))
-    paired = [r for r in relations if direct_label in r["quote"] and name in r["quote"]]
-    if name in direct_label and (obs.get("value_role") == "description" or
-                                 not any(name in r["quote"].replace(direct_label, "") for r in relations)):
+    paired = [r for r in relations if _names_appear_separately(r["quote"], direct_label, name)]
+    if name in direct_label and obs.get("value_role") == "description":
         return direct_label, None, [], evidence
     # A compound name can attest membership only when the archived model
     # actually identifies that relationship; mere overlap is insufficient.
@@ -139,28 +188,8 @@ def _parent(obs, direct_label, source, evidence):
     return direct_label, None, [], evidence
 
 
-def _local_named_parent(source, label, evidence, identities):
-    """A separate subject-column mention identifies the named prefix at the reading's site."""
-    if not evidence:
-        return None
-    matches = {}
-    for name, alias, ref in identities:
-        if (not label.startswith(name) or len(label) <= len(name)
-                or name[-1].isascii() and name[-1].isalnum() and label[len(name)].isascii() and label[len(name)].isalnum()):
-            continue
-        for anchor in evidence:
-            if label not in anchor["quote"] or ref["end"] > anchor["start"]:
-                continue
-            between = source[ref["end"]:anchor["start"]]
-            if len(between) <= 1600 and not re.search(r"\r?\n\s*\r?\n|</?table", between, re.I):
-                matches[name, alias] = ref
-    if len(matches) == 1:
-        (name, alias), ref = next(iter(matches.items()))
-        return name, alias, ref
-    return None
-
-
-def _research_record(obs, data, source, tables, excluded_ids, named_at, uncertain_rows, identities):
+def _research_record(obs, data, source, tables, excluded_ids, named_at, uncertain_rows):
+    printed_subject = False
     field = obs["field"]
     if field in data["identity_fields"] or field in data["formal_projection"]["context_fields"] or _name_only(obs):
         return None
@@ -220,29 +249,33 @@ def _research_record(obs, data, source, tables, excluded_ids, named_at, uncertai
         if not found:
             return None
         label, evidence, basis = found
-        for ref in _spans(source, _field_refs(obs, {"entity"})):
+        printed_subject = basis == "printed_subject"
+        if printed_subject:
+            basis = "reported"
+        name_refs = [] if printed_subject else _spans(source, _field_refs(obs, {"entity"}))
+        for ref in name_refs:
             alternatives = {n for n in named_at.get(ref["start"], ()) if n != label and n.startswith(label)
                             and n.removeprefix(label).lstrip("的 ") != (obs.get("source_property") or "")}
             if len(alternatives) == 1:
                 label = alternatives.pop()
                 evidence = _spans(source, [*evidence, ref])
-        route = "prose"
-    if any(not eligible_region(r["start"], r["end"], len(source), data.get("table_fallbacks", ())) for r in evidence):
-        return None
+        route = "printed_subject" if printed_subject else "prose"
     # Membership can explain a lookup by parent without making a description
     # of the child a property of that parent. A relation's object in the
     # value column is especially important to keep distinct from its subject.
-    if obs["observation_id"] in uncertain_rows:
+    if printed_subject:
+        target, parent_basis, alternatives = label, None, []
+    elif obs["observation_id"] in uncertain_rows:
         target, parent_basis, alternatives = label, "unknown", []
     else:
         target, parent_basis, alternatives, evidence = _parent(obs, label, source, evidence)
     parent_option = obs.get("target") or {}
     parent_label = parent_option.get("label")
-    disputed_scope = (obs.get("formal_reason") == "conflicting_attribution"
-                      and parent_option.get("field_applicability") != "included")
-    describes_direct = (parent_label and parent_label != label and not obs.get("numeric_value")
+    disputed_scope = (parent_option.get("field_applicability") != "included"
+                      and (obs.get("formal_reason") == "conflicting_attribution" or obs.get("numeric_value")))
+    describes_direct = (parent_label and parent_label != label
                         and not alternatives and label == (obs.get("direct") or {}).get("label")
-                        and (obs["value"] == parent_label or disputed_scope))
+                        and (disputed_scope or not obs.get("numeric_value") and obs["value"] == parent_label))
     if describes_direct and target != label:
         target, parent_basis = label, None
     related_parent_id = None
@@ -250,17 +283,12 @@ def _research_record(obs, data, source, tables, excluded_ids, named_at, uncertai
             and parent_option.get("status") == "supported"
             and (parent_option.get("target_contains_direct") is True
                  or parent_option.get("reason") in {"part_of", "member_of", "located_in"})
-            and any(label in ref["quote"] and parent_label in ref["quote"]
+            and any(_names_appear_separately(ref["quote"], label, parent_label)
                     for ref in _spans(source, parent_option.get("relation_evidence", ())))):
         related_parent_id = parent_option.get("id")
-    aliases = []
-    if (target == label and not alternatives and not describes_direct and obs["observation_id"] not in uncertain_rows
-            and obs.get("source_kind") == "prose"):
-        parent = _local_named_parent(source, label, evidence, identities)
-        if parent:
-            target, alias, citation = parent
-            aliases, parent_basis = [alias], "inferred"
-            evidence = _spans(source, [*evidence, citation])
+    blocked = evidence_exclusions(data)
+    if blocked and any(not eligible_region(r["start"], r["end"], len(source), blocked) for r in evidence):
+        return None
     basis = parent_basis or basis
     notes = []
     if obs["observation_id"] in uncertain_rows:
@@ -277,19 +305,17 @@ def _research_record(obs, data, source, tables, excluded_ids, named_at, uncertai
         notes.append(_note(obs, "related_subject", f"原文直接对象：{label}；归属推断：{target}", evidence))
     if not permitted and (qualification := _qualifier_note(obs, definition)):
         notes.append(_note(obs, "scope_unconfirmed", qualification, evidence))
-    direct = obs.get("direct") or {}
+    direct = {} if printed_subject else obs.get("direct") or {}
     direct_id = direct.get("id") if label == direct.get("label") else None
     owner_start = owner["start"] if obs.get("source_kind") == "table" else evidence[0]["start"]
     direct_id = direct_id or "mention-" + digest([data["source_sha256"], label, owner_start])[:24]
     value_cell = ((obs.get("table_context") or {}).get("value") or {}).get("ref")
     target_id = (obs.get("target") or {}).get("id") if label != target else direct_id
-    if aliases:
-        target_id = "mention-" + digest([data["source_sha256"], target, citation["start"]])[:24]
     return {"direct_id": direct_id, "id": target_id, "direct_label": label, "label": target,
             "source_property": prop, "basis": basis, "direct_scope": direct.get("scope"),
             "scope": ((obs.get("target") or {}).get("scope") if target != label else direct.get("scope")),
             "associated_parent_id": related_parent_id,
-            "evidence": evidence, "route": route, "alternatives": alternatives, "alias_names": aliases, "notes": notes,
+            "evidence": evidence, "route": route, "alternatives": alternatives, "alias_names": [], "notes": notes,
             "table_row": value_cell.rsplit("-c", 1)[0] if value_cell else None}
 
 
@@ -391,9 +417,12 @@ def _proof(data, names, obs, record, *, note_only=False):
     if not note_only:
         row[field] = obs["value"]
         cells[field] = [oid]
+    conditions = obs.get("conditions")
+    if record.get("route") == "ordered_statement":
+        conditions = displayed_conditions({**obs, "research_subject": record})
     return row, {"row_id": rid, "subject_id": record.get("id"), "subject_label": name, "scope": record["scope"], "cells": cells,
                  "observations": [oid], "status": "仅作备注" if note_only else "研究表展示", "delivery": "provisional",
-                 "context": [obs["conditions"]] if obs.get("conditions") else [], "original_row_ids": [],
+                 "context": [conditions] if conditions else [], "original_row_ids": [],
                  "research_notes": list(record["notes"])}
 
 
@@ -420,6 +449,38 @@ def _place_table_pair(record, obs, table_rows, row, proof, data):
     return proof
 
 
+def _place_experiment_settings(data, obs, placements, occasion_rows):
+    """Keep row-specific member evidence when one original reading fills several rows."""
+    oid, field = obs["observation_id"], obs["field"]
+    label = data["subject_label_field"]
+    for record in placements:
+        group = record["occasion"], record["id"]
+        prior = occasion_rows.get(group)
+        if prior and field not in prior[1]["cells"]:
+            row, proof = prior
+            row[field] = obs["value"]
+            proof["cells"][field] = [oid]
+            proof["observations"].append(oid)
+            if record["label"]:
+                proof["cells"][label].append(oid)
+            if obs.get("conditions") and obs["conditions"] not in proof["context"]:
+                proof["context"].append(obs["conditions"])
+        else:
+            row, proof = _proof(data, label, obs, record)
+            data["rows"].append(row)
+            data["lineage"]["rows"].append(proof)
+            occasion_rows[group] = row, proof
+            proof.update(record_level=record["record_level"], occasion=record["occasion"],
+                         occasion_label=record["occasion_label"], research_subjects={})
+        proof["research_subjects"][oid] = record
+        obs["row_ids"].append(proof["row_id"])
+    direct = placements[0]
+    level = "group" if direct["route"] == "shared_statement" else "experiment"
+    obs["research_subject"] = {**direct, "id": direct["direct_id"], "label": direct["direct_label"],
+                               "record_level": level, "basis": "reported", "evidence": [direct["evidence"][0]]}
+    obs.update(delivery="provisional", research_status="displayed", research_reason=direct["route"])
+
+
 def _retain_formal_cells(data, proof, row, by_id, source, conflicts):
     """A rejected use affects its own reading, including any identity cells it supplied."""
     rejected = set()
@@ -429,7 +490,8 @@ def _retain_formal_cells(data, proof, row, by_id, source, conflicts):
         for oid in ids:
             obs = by_id[oid]
             definition = data["field_definitions"][field]
-            if (oid in conflicts or _name_only(obs) or _property_label(obs, proof["subject_label"]) or _wrong_use(obs, definition)
+            if (obs.get("filing_suppressed") or oid in conflicts or _name_only(obs)
+                    or _property_label(obs, proof["subject_label"]) or _wrong_use(obs, definition)
                     or _relative_difference(obs, definition, source)):
                 rejected.add(oid)
     if not rejected:
@@ -456,6 +518,9 @@ def project_research_rows(dataset, source, *, subject_label_field, context_field
     """Show source-traceable readings and their qualified uses without upgrading their formal status."""
     data = project_formal_rows(dataset, source, subject_label_field=subject_label_field,
                                context_fields=context_fields, decisions=decisions)
+    unread = data.get("unread_ranges", ())
+    if unread:
+        decisions = [vote for vote in decisions if not touches_unread(vote["evidence"], unread)]
     tables = ResearchTables(source)
     by_id = {o["observation_id"]: o for o in data["observations"]}
     conflicts = compound_field_conflicts(source, data["observations"])
@@ -478,6 +543,9 @@ def project_research_rows(dataset, source, *, subject_label_field, context_field
     for obs in by_id.values():
         use_evidence = simulated_reading(source, obs, scopes) if scopes else None
         if use_evidence:
+            if unread and touches_unread(use_evidence, unread):
+                obs.update(filing_suppressed=True, projection_reason="evidence_in_unread_source")
+                continue
             obs["research_original_use"] = obs.get("measurement_use")
             obs["measurement_use"] = "model_output"
             obs["research_use_evidence"] = use_evidence
@@ -503,12 +571,21 @@ def project_research_rows(dataset, source, *, subject_label_field, context_field
     table_rows = {}
     by_reading = defaultdict(list)
     receipt_by_id = {oid: p for p in proofs for oid in p["observations"]}
+    placements = experiment_settings(data, source, set(declined) | conflicts.keys(), uncertain_rows)
+    listed = ordered_readings(data, source, set(declined) | conflicts.keys() | uncertain_rows)
+    occasion_rows = {}
+    mentions = member_mentions(data, source, set(declined) | uncertain_rows)
+    subject_words = {token.casefold().removesuffix('s') for field in data['identity_fields']
+                     for token in re.findall(r'[A-Za-z]+', field)} - {'name','id','label','node'}
     ordered = sorted(by_id.items(), key=lambda item: min(
         (r["start"] for r in _spans(source, _field_refs(item[1], {"value"}))), default=len(source)))
     for oid, obs in ordered:
         key = (obs["field"], obs["value"], obs.get("unit"))
         if obs["row_ids"]:
             by_reading[key].append(obs)
+            continue
+        if oid in placements and not _wrong_use(obs, data["field_definitions"][obs["field"]]):
+            _place_experiment_settings(data, obs, placements[oid], occasion_rows)
             continue
         if obs.get("formal_status") == "duplicate" or obs.get("filing_suppressed") or obs.get("formal_reason") == "withheld":
             continue
@@ -521,7 +598,23 @@ def project_research_rows(dataset, source, *, subject_label_field, context_field
             obs["research_status"] = "corroboration"
             obs["research_duplicate_of"] = reused["observation_id"]
             continue
-        record = None if oid in conflicts else _research_record(obs, data, source, tables, declined, named_at, uncertain_rows, identities)
+        record = None if oid in conflicts else _research_record(obs, data, source, tables, declined, named_at, uncertain_rows)
+        if record and oid not in uncertain_rows:
+            procedure = reread_procedure(data, source, obs, record, identities)
+            if procedure:
+                _place_experiment_settings(data, obs, [procedure], occasion_rows)
+                continue
+            members = paired_names(record['direct_label'], mentions)
+            if members and record['label'] == record['direct_label']:
+                record['record_level'] = 'group'
+                shared = shared_description(source, obs, record, members, mentions, subject_words)
+                if shared:
+                    _place_experiment_settings(data, obs, shared, occasion_rows)
+                    continue
+        if record is None and oid in listed:
+            definition = data["field_definitions"][obs["field"]]
+            if not _wrong_use(obs, definition) and not _relative_difference(obs, definition, source):
+                record = listed[oid]
         only = record is None
         if only:
             votes = declined.get(oid, ())
@@ -575,7 +668,7 @@ def project_research_rows(dataset, source, *, subject_label_field, context_field
         subjects = []
         for oid in proof["observations"]:
             obs = by_id[oid]
-            record = obs["research_subject"]
+            record = proof.get("research_subjects", {}).get(oid, obs["research_subject"])
             if record.get("label"):
                 subjects.append({"observation_id": oid, "subject_id": record.get("id"),
                                  "direct_subject_id": record.get("direct_id"), "direct_label": record["direct_label"],
@@ -591,7 +684,12 @@ def project_research_rows(dataset, source, *, subject_label_field, context_field
             proof["cell_routes"][subject_label_field].update(route="research_source", evidence=_spans(
                 source, [s for entry in subjects for s in entry["evidence"]]))
     data["formal_projection"]["row_policy"] = "research"
+    for proof in proofs:
+        if "record_level" not in proof:
+            proof["record_level"] = "group" if any(
+                any((by_id[oid].get("research_subject") or {}).get(key) == "group" for key in ("route", "record_level"))
+                for oid in proof["observations"]) else "subject"
     add_scenario_context(data, source)
-    data["research_projection"] = {"protocol": "research-v1",
+    data["research_projection"] = {"protocol": "research-v1", "record_levels": True,
                                    "counts": dict(Counter(o.get("research_status", o["formal_status"]) for o in by_id.values()))}
     return data

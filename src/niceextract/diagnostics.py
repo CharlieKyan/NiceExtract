@@ -16,6 +16,29 @@ from uuid import uuid4
 from .errors import NiceExtractError, BackendError, ConfigurationError
 
 
+def _checkpoint_path(path: str | Path) -> Path:
+    path = Path(path).resolve()
+    if path.is_dir():
+        if (path / "diagnostics").is_dir():
+            path = path / "diagnostics"
+        path = path / "execution" / "checkpoint.json"
+    if path.name != "checkpoint.json" or path.parent.name != "execution" or not path.is_file():
+        raise ConfigurationError("Resume needs a run containing execution/checkpoint.json; older runs without checkpoints cannot be resumed.")
+    return path.resolve()
+
+
+def _analysis_status(analysis, format_status, failures, gaps):
+    """An optional downstream analysis can leave only review work pending."""
+    from .analysis import is_review_only_partial, only_analysis_review_remains
+    from .models import only_table_fallback_failures
+
+    if format_status == "complete" and is_review_only_partial(analysis):
+        return "analysis_review_required"
+    if only_table_fallback_failures(format_status, failures, gaps) and only_analysis_review_remains(analysis):
+        return format_status
+    return "analysis_incomplete"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -178,7 +201,8 @@ class RunTrace:
             )
             self._progress(f"[{stage}] {event}" + (f" {suffix}" if suffix else ""))
 
-    def finish(self, result_payload: dict[str, Any], *, analysis: dict[str, Any] | None = None) -> None:
+    def finish(self, result_payload: dict[str, Any], *, analysis: dict[str, Any] | None = None,
+               review_pending: bool = False) -> None:
         self.write_json("result.json", result_payload)
         format_status = result_payload.get("format_status", "complete")
         status = "succeeded" if format_status == "complete" else format_status
@@ -191,17 +215,13 @@ class RunTrace:
             self._manifest["analysis_semantic_status"] = "model_proposed"
             self._manifest["analysis_budget"] = analysis.get("budget", {})
             if analysis["status"] != "complete":
-                status = "analysis_incomplete"
-                from .analysis import is_review_only_partial, only_analysis_review_remains
-                from .models import only_table_fallback_failures
-                if format_status == "complete" and is_review_only_partial(analysis):
-                    status = "analysis_review_required"
-                elif only_table_fallback_failures(format_status, failures, gaps) and only_analysis_review_remains(analysis):
-                    status = format_status
+                status = _analysis_status(analysis, format_status, failures, gaps)
         if gaps:
             self._manifest["prose_gaps"] = gaps
         if result_payload.get("table_fallbacks") and not gaps and status == "succeeded":
             status = "table_review_required"
+        if review_pending and status == "succeeded":
+            status = "needs_check"
         self._manifest.update(
             status=status, finished_at=_now(),
             package_version=result_payload.get("package_version"), run=result_payload.get("run"),

@@ -8,7 +8,7 @@ from .dataset_citation import _sentence_spans, occurrence_scope, point_condition
 from .dataset_identity import literal_name
 from .execution import digest
 from .normalization import evidence_quote
-from .verification_sources import eligible_region
+from .verification_sources import evidence_exclusions, eligible_region, touches_unread
 from .value_location import locate_value
 
 
@@ -167,7 +167,7 @@ def _ids(values, available, description):
     return values
 
 
-def _apply_decisions(source, document, observations, decisions, result):
+def _apply_decisions(source, document, observations, decisions, result, *, unread=()):
     seen = set()
     for entry in decisions:
         if not isinstance(entry, dict) or set(entry) - {
@@ -197,6 +197,8 @@ def _apply_decisions(source, document, observations, decisions, result):
                                       *obs.get("citation_evidence", []), *(obs.get("direct") or {}).get("evidence", [])])
             if not any(a["start"] < r["end"] and r["start"] < a["end"] for a in anchors for r in proof):
                 raise ValueError("Subject identity evidence does not cover this observation.")
+            if unread and action == "identify" and touches_unread(proof, unread):
+                continue
             result[oid] = {"action": action, "key": key, "label": label, "scope": None, "reason": reason,
                            "evidence": proof, "fixed": oid in fixed, "statement_basis": basis, "reviewed": True}
         seen.update(ids)
@@ -213,7 +215,7 @@ def subject_identities(dataset, source, *, decisions=()):
         raise ValueError("Subject organization source does not match the frozen dataset.")
     registered = {obj["object_id"]: obj for obj in dataset["lineage"].get("objects", [])}
     observations = {o["observation_id"]: o for o in dataset["observations"] if o.get("row_ids")}
-    table_fallbacks = dataset.get("table_fallbacks", ())
+    table_fallbacks = evidence_exclusions(dataset)
     sentences = list(_sentence_spans(source, table_fallbacks))
     starts = [s["start"] for s in sentences]
     names = {o["name"] for o in registered.values()} | {
@@ -223,5 +225,5 @@ def subject_identities(dataset, source, *, decisions=()):
         item = _from_observation(source, obs, registered, document, sentences, starts, names, table_fallbacks)
         if item:
             result[oid] = item
-    _apply_decisions(source, document, observations, decisions, result)
+    _apply_decisions(source, document, observations, decisions, result, unread=dataset.get("unread_ranges", ()))
     return result

@@ -254,7 +254,8 @@ class AutomaticBackend:
 
     @property
     def transport_settings(self) -> dict[str, Any]:
-        return {route_id: route.config.model_dump(mode="json", include=_TRANSPORT)
+        return {route_id: {**route.config.model_dump(mode="json", include=_TRANSPORT),
+                           **({"retry_unsent": True} if getattr(route.backend, "retry_unsent", False) else {})}
                 for route_id, route in self.routes.items()}
 
     def identity_snapshot(self) -> dict[str, Any]:

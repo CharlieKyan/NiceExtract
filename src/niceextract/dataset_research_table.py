@@ -104,5 +104,7 @@ class ResearchTables:
             header = self.grid.quote(unit_cell)["quote"]
             if _unit_token(header.partition("/")[2] or header) != _unit_token(obs["unit"]):
                 return None
-        refs = [value_ref, owner_ref, *path["headers"], *captions]
+        conditions = path.get("condition_context", [])
+        refs = [value_ref, owner_ref, *path["headers"], *captions, *conditions,
+                *(ref["full_claim"] for ref in conditions if ref.get("full_claim"))]
         return owner_ref, refs, "group" if path.get("scope") == "group" else "table"

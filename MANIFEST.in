@@ -1,5 +1,8 @@
 include README.zh-CN.md
 include CHANGELOG.md
+include scripts/build_bridge.py
+include handoff/README.md handoff/contract.d.ts handoff/demo.py handoff/pyproject.toml.in
+include handoff/example/input.md handoff/example/task.json handoff/example/replay.json handoff/example/expected.json
 include examples/backends.toml
 include examples/ccus-result.json
 include scripts/d2_acceptance.py

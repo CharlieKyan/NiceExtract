@@ -160,6 +160,46 @@ def test_equipment_specifications_do_not_describe_measurements():
     assert not table_measurement_uses(source, build_structure(source))
 
 
+def test_observed_in_a_caption_does_not_claim_a_direct_measurement():
+    source = ("Table 3 Observed changes in simulations\n\n"
+              "<table><tr><td>Panel</td><td>Load</td></tr><tr><td>A</td><td>10</td></tr></table>")
+    assert not table_measurement_uses(source, build_structure(source))
+
+
+def test_indirect_observation_is_distinct_from_a_model_setting():
+    from niceextract.dataset_research_fit import _excluded_use
+
+    assert _excluded_use({"measurement_use": "indirect"}, "Measured values only")
+    assert not _excluded_use({"measurement_use": "indirect"}, "Observed values only")
+    assert _excluded_use({"measurement_use": "model_input"}, "Observed values only")
+
+
+@pytest.mark.parametrize("linked, quote, expected", [
+    (True, "These values were estimated from averages.", "table_reported"),
+    (False, "These values were estimated from averages.", "measured"),
+    (True, "Read at times estimated from averages.", "measured"),
+    (True, "These values were not estimated from averages.", "measured"),
+])
+def test_only_an_applicable_method_note_can_conflict_with_the_heading(linked, quote, expected):
+    from niceextract.dataset_measurement_use import source_measurement_use
+
+    note = {"start": 0, "end": len(quote), "quote": quote}
+    if linked:
+        note.update(note_start=0, note_end=len(quote))
+    path = {"headers": [{"quote": "Measured load"}], "condition_context": [note]}
+    obs = {"source_kind": "table", "reported_use": "indirect", "table_context": path, "conditions": quote}
+    method, evidence = source_measurement_use(obs, quote)
+    assert method == expected
+    assert evidence == ([note] if expected == "table_reported" else [])
+
+
+def test_negated_indirect_method_does_not_override_an_observation():
+    from niceextract.dataset_measurement_use import method_context
+
+    caption = {"quote": "Table 5. Direct readings, not estimated from projections."}
+    assert method_context([caption], "measured") == []
+
+
 def test_bound_columns_survive_csv_round_trip_without_becoming_sample_extrema(tmp_path):
     source = "Unit A mass is usually at most 18 kg."
     rows, proofs, obs, cols = series(source, [("18", None)])

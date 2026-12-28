@@ -25,9 +25,10 @@ from .row_relations import (INSTRUCTIONS as RELATION_INSTRUCTIONS, OPEN_RELATION
                             STATEMENT_INSTRUCTIONS, legacy_relation_mismatch, read_open_relation,
                             response_property, statement_properties, table_relation_receipts)
 from .structure import build_structure, validate_structure
+from .table_panels import PanelLayout
 
 
-TABLE_REQUEST_REVISION = "dev31-table-a-3"
+TABLE_REQUEST_REVISION = "dev31-table-a-4"
 
 
 class Selection(ContractModel):
@@ -36,10 +37,17 @@ class Selection(ContractModel):
     offset: int | None = Field(default=None, ge=0)
 
 
+TableRelation = Literal["anchor", "row", "column", "cell", "context", "group"]
+
+
+class RelatedSelection(Selection):
+    relation: TableRelation
+
+
 class Binding(ContractModel):
     value: Scalar
-    sources: list[Selection]
-    relation: Literal["anchor", "row", "column", "cell", "context", "group"] | None = None
+    sources: list[Selection | RelatedSelection]
+    relation: TableRelation | None = None
 
     @model_validator(mode="after")
     def require_relation_for_content(self):
@@ -232,19 +240,24 @@ def build_route_request(stage: str, task: dict, table_input: dict, *,
                         chunk_id: str = "table") -> ExtractionRequest:
     if stage != "A":
         raise ValueError("Only table route A is supported")
-    return _build_table_request(task, table_input, chunk_id=chunk_id, legacy=False)
+    return _build_table_request(task, table_input, chunk_id=chunk_id, revision=TABLE_REQUEST_REVISION)
 
 
 def _build_legacy_route_request(task: dict, table_input: dict, *,
                                 chunk_id: str = "table") -> ExtractionRequest:
     """Reconstruct dev30 requests for strict resume verification, not new calls."""
-    return _build_table_request(task, table_input, chunk_id=chunk_id, legacy=True)
+    return _build_table_request(task, table_input, chunk_id=chunk_id, revision="dev30")
 
 
-def _build_table_request(task: dict, table_input: dict, *, chunk_id: str,
-                         legacy: bool) -> ExtractionRequest:
+def _build_table_request(task: dict, table_input: dict, *, chunk_id: str, revision: str) -> ExtractionRequest:
+    legacy = revision == "dev30"
     spec = TaskSpec.model_validate(task)
     schema = DirectOutput.model_json_schema() if legacy else build_route_schema()
+    if revision != TABLE_REQUEST_REVISION:
+        # Checkpoint migrations compare the exact original payload including
+        # its schema. Historical requests required one relation per binding.
+        del schema["$defs"]["RelatedSelection"]
+        schema["$defs"]["Binding"]["properties"]["sources"]["items"] = {"$ref": "#/$defs/Selection"}
     if spec.row_subject and spec.input_materials:
         record_schema = schema["$defs"]["TableRecord"]
         record_schema["properties"]["name_handling"] = name_handling_schema()
@@ -271,6 +284,9 @@ def _build_table_request(task: dict, table_input: dict, *, chunk_id: str,
     payload = {"task": {name: value for name, value in task.items() if name != "input_materials"},
                "table": table_input, "schema": schema}
     instructions = _COMMON
+    if revision == TABLE_REQUEST_REVISION:
+        instructions += ("When a binding cites different kinds of evidence, each source may specify its own relation "
+                         "to the anchor. A source without a relation uses the binding's relation.\n")
     if any(entry["kind"] in {"neighbor_before", "neighbor_after"} for entry in table_input.get("entries", [])):
         instructions += (
             "Adjacent paragraphs (neighbor_before/neighbor_after) may identify the object, archive row, "
@@ -292,7 +308,7 @@ def _build_table_request(task: dict, table_input: dict, *, chunk_id: str,
         )
     if not legacy:
         instructions += _FORMAT_INSTRUCTIONS
-        payload["table_request_revision"] = TABLE_REQUEST_REVISION
+        payload["table_request_revision"] = revision
         payload["format_example"] = _format_example()
     if table_input.get("coverage_targets"):
         instructions += (
@@ -674,7 +690,7 @@ def _mixed_condition_issues(fields: dict, spec, record_id: str) -> list[dict]:
             observations = fields.get(group.value_field, {}).get("resolved_sources", [])
             if not observations:
                 continue
-            matches = all(_related(source, observation, binding["relation"])
+            matches = all(_related(source, observation, source.get("relation", binding["relation"]))
                           for source in sources for observation in observations)
             (covered if matches else uncovered).append(group_name)
         if covered and uncovered:
@@ -748,8 +764,10 @@ def _check_record(record: dict, table_input: dict, task: TaskSpec) -> dict:
         for index, selection in enumerate(binding["sources"]):
             try:
                 source = _observe_selection(selection, lookup, issues, rid, name, f"fields.{name}.sources[{index}]")
+                if "relation" in selection:
+                    source["relation"] = selection["relation"]
                 sources.append(source)
-                if not any(_related(source, anchor, binding["relation"]) for anchor in anchors):
+                if not any(_related(source, anchor, source.get("relation", binding["relation"])) for anchor in anchors):
                     issues.append(_problem("relation_geometry_mismatch", rid, name, source=deepcopy(selection)))
             except ValueError as exc:
                 issues.append(_problem(str(exc), rid, name, source=deepcopy(selection)))
@@ -761,9 +779,7 @@ def _check_record(record: dict, table_input: dict, task: TaskSpec) -> dict:
         if spec is not None and record["scope"] == "group" and name in spec.identity_fields:
             if _group_identity_narrowed(value, sources):
                 issues.append(_problem("group_identity_narrowed", rid, name))
-        types = {"string": (str,), "number": (int, float), "integer": (int,), "boolean": (bool,)}
-        type_valid = (field_spec is None or type(value) in types[field_spec.type]
-                      or task.typed_value(record["record_type"], name) and type(value) in (int, float))
+        type_valid = field_spec is None or task.accepts_value(record["record_type"], name, value)
         if not type_valid:
             issues.append(_problem("field_type_mismatch", rid, name))
         if is_missing(value):
@@ -802,10 +818,10 @@ def _check_record(record: dict, table_input: dict, task: TaskSpec) -> dict:
                 if record["scope"] == "group":
                     for identity in spec.identity_fields:
                         owner_binding = fields.get(identity, record["fields"].get(identity, {}))
-                        direction = owner_binding.get("relation")
-                        if direction == "context":
-                            continue
                         for selection in record["fields"].get(identity, {}).get("sources", []):
+                            direction = selection.get("relation", owner_binding.get("relation"))
+                            if direction == "context":
+                                continue
                             try:
                                 owner = _resolve(selection, lookup)
                                 axis, extent = ("column", "colspan") if direction == "column" else ("row", "rowspan")
@@ -823,7 +839,8 @@ def _check_record(record: dict, table_input: dict, task: TaskSpec) -> dict:
                 if binding is None or binding["value"] is None:
                     continue
                 for observation in observations:
-                    if any(not _related(source, observation, binding["relation"]) for source in binding["resolved_sources"]):
+                    if any(not _related(source, observation, source.get("relation", binding["relation"]))
+                           for source in binding["resolved_sources"]):
                         issues.append(_problem("measurement_scope_mismatch", rid, name, value_field=group.value_field))
         issues.extend(_mixed_condition_issues(fields, spec, rid))
     return {**record, "values": {k: v["value"] for k, v in record["fields"].items()},
@@ -834,6 +851,7 @@ def _check_record(record: dict, table_input: dict, task: TaskSpec) -> dict:
 
 
 _RELATION_WARNINGS = {
+    "citation_outside_local_panel",
     "relation_geometry_mismatch", "measurement_scope_mismatch",
     "merged_measurement_scope_unresolved", "scope_evidence_missing",
     "previous_record_not_uniquely_resolved", "duplicate_fact",
@@ -939,6 +957,11 @@ def evaluate_route(stage: str, parsed: dict, table_input: dict, task: dict) -> d
                                   row_relations=spec.row_relation_protocol, source_statements=bool(spec.statement_protocol),
                                   subject_layout=spec.subject_layout)
     records = [_check_record(record, table_input, spec) for record in parsed["records"]]
+    layout = PanelLayout(table_input)
+    for record in records:
+        if problems := layout.problems(record):
+            record["issues"].extend(problems)
+            record["check_status"] = "issues_found"
     evidence_id = f'{table_input["source_sha256"]}:{table_input["table_id"]}'
     candidates = _candidate_view(records, parsed["records"], indices, evidence_id, spec, table_input)
     issues = [issue for record in candidates for issue in record["issues"]]

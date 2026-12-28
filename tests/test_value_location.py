@@ -2,6 +2,7 @@ import pytest
 
 from niceextract.dataset import _has_value_source
 from niceextract.value_location import locate_value
+from niceextract.dataset_citation import check_reading
 
 
 def test_escaped_range_preserves_source_offsets_and_rejects_two_spellings_at_two_places():
@@ -41,6 +42,7 @@ def test_typeset_range_requires_both_endpoints_scale_and_unit_and_returns_the_wh
     ("(12-40) ×10^-3 g", "(12-40)"),
     (r"$$3\times 10^{4}$$", "10"),
     (r"\[3\times 10^{4}\]", "4"),
+    (r"$(4.80\%)$ ×10^-2", "4.80"),
 ])
 def test_identifiers_exponents_partial_tokens_and_unsupported_math(source, value):
     assert not locate_value(source, value, 0, len(source))
@@ -62,3 +64,20 @@ def test_formula_parameter_value_can_be_located_without_inheriting_its_scientifi
     source = r"Model input $p = 3 . 2 0 \%$."
     assert locate_value(source, "3.20", 0, len(source))["quote"] == r"3 . 2 0 \%"
     assert not locate_value(source.replace(" = ", " = x + "), "3.20", 0, len(source) + 4)
+
+
+@pytest.mark.parametrize(("formula", "value", "unit"), [
+    (r"$(4.80\%)$", "4.80", "%"),
+    (r"$24 - 29^{\circ}\mathrm{C})$", "24 - 29", "°C"),
+    (r"$(12 \pm 2)\mathrm{mg}$", "(12 ± 2)", "mg"),
+])
+def test_full_typeset_reading_and_unit_survive_citation_check(formula, value, unit):
+    source = "Gauge A read " + formula + "."
+    obs = {"source_kind": "prose", "entity": "Gauge A", "value": value, "unit": unit,
+           "source_evidence": [{"fields": ["value"], "span": {"start": 0, "end": len(source)}, "quote": source}]}
+    if "-" in value or "%" in formula:
+        assert _has_value_source(obs, source)
+    assert check_reading(source, obs, allow_search=False)["citation_status"] == "located"
+    assert check_reading(source, {**obs, "unit": "kg"}, allow_search=False)["citation_status"] == "unverified"
+    if "±" in value or "-" in value:
+        assert not locate_value(source, value.strip("(").split()[0], 0, len(source))

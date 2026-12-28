@@ -98,10 +98,14 @@ def _qualifier_note(obs, definition):
 
 def _excluded_use(obs, definition):
     measured = re.search(r"(?:仅|只)(?:采纳|收录|接受|限|要|取)?实测|实测(?:值)?(?:限定|专用)|"
-                         r"\b(?:measured|observed)(?: values?)? only\b|\bonly (?:measured|observed)\b",
+                         r"\bmeasured(?: values?)? only\b|\bonly measured\b",
                          definition, re.I)
-    return bool(measured and obs.get("measurement_use") in {
-        "model_input", "model_output", "process_setting", "derived_setting", "classification_threshold", "sensitivity_input_range"})
+    if obs.get("measurement_use") in {"indirect", "table_reported"}:
+        return bool(measured)
+    observed = re.search(r"\bobserved(?: values?)? only\b|\bonly observed\b", definition, re.I)
+    return bool((measured or observed) and obs.get("measurement_use") in {
+        "model_input", "model_output", "process_setting", "derived_setting",
+        "classification_threshold", "sensitivity_input_range"})
 
 
 def _ratio_mismatch(obs, definition):

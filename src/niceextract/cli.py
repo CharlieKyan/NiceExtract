@@ -59,9 +59,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
+    from . import first_read_cli, quality_cli, task_chat
+    task_chat.add_parser(commands)
+    first_read_cli.add_parser(commands)
+    quality_cli.add_parser(commands)
     commands.add_parser("models", help="List built-in model selectors without network access or credentials")
     field_task = commands.add_parser("prepare-task", help="Prepare shared field types once for a batch of papers")
     field_task.add_argument("--task", required=True, type=Path)
+    field_task.add_argument("--joint", action="store_true", help="Draft row rules from a joint project without opening papers")
+    regrade = commands.add_parser("regrade-dataset", help="Offline graded export from an archived dataset")
+    regrade.add_argument("--project", type=Path, required=True)
+    regrade.add_argument("--table", required=True)
+    regrade.add_argument("--input", type=Path, required=True)
+    regrade.add_argument("--dataset", type=Path, required=True)
+    regrade.add_argument("--output-dir", type=Path, required=True)
     field_task.add_argument("--model-id", help="Provider:model selector to interpret any undeclared fields")
     field_task.add_argument("--env-file", type=Path)
     field_task.add_argument("--output-dir", type=Path, required=True, help="New directory for task.json and model receipts")
@@ -138,8 +149,8 @@ def _parser() -> argparse.ArgumentParser:
                       help="Maximum additional requests per rereading round; 0 only rebuilds the final table")
     live.add_argument("--pass-read-timeout", type=float, metavar="SECONDS",
                       help="HTTP read timeout for supplemental rounds only (default: inherit extraction timeout)")
-    live.add_argument("--pass-mode", choices=("discovery", "statements"), default="discovery",
-                      help="Look for missing values and findings, or use the qualitative-only reread")
+    live.add_argument("--pass-mode", choices=("adaptive", "discovery", "statements"),
+                      help="Review source gaps (default), all prose windows, or qualitative findings")
     live.add_argument("--final-dataset-config", type=Path,
                       help="Row options for the final research table after all requested rounds")
     live.add_argument("--recursive", action="store_true", help="Include source files in subdirectories")
@@ -199,12 +210,26 @@ def _parser() -> argparse.ArgumentParser:
     live.add_argument("--mineru-content-list", type=Path, help="Optional MinerU content_list JSON mapped to the unchanged input")
     live.add_argument("--structure-hints", type=Path, help="Optional JSON table header_rows/row_header_columns hints")
     live.add_argument("--max-model-calls", type=int, help="Generation-call budget per input/task, including retries and prior resumed calls (default: 3 x initial planned chunks)")
+    live.add_argument("--share-recovery-budget", action="store_true",
+                      help="Fresh runs with --table-subject and explicit --max-model-calls only. "
+                      "Allow primary work displaced by a truncation split or format retry to draw on other stages without "
+                      "increasing the per-document total. Reserve up to one full verification job.")
     live.add_argument("--max-split-depth", type=int, default=3, help="Maximum subdivision depth for truncation or two verified prose JSON syntax errors (default: 3; 0 disables subdivision)")
     live.add_argument("--resume", type=Path, help="Previous run directory, diagnostics directory or execution/checkpoint.json; saves a new run")
     live.add_argument("--recover-format-from", type=Path, help="Revalidate both saved prose attempts from an exhausted legacy format failure in a fresh run; their calls count against the total budget")
     live.add_argument("--retry-prose-syntax", action="store_true",
                       help="Require a verified double JSON syntax failure on resume. Ordinary source-v2 runs and resumes already split eligible prose automatically.")
     live.add_argument("--retry-tables", action="store_true", help="With --resume, explicitly retry quarantined table responses once within the cumulative budget; never retry unknown outcomes")
+    live.add_argument("--retry-unsent", action="store_true",
+                      help="Reconnect once before sending. With --resume, also recover verified unsent "
+                           "verification and supplemental work. Never resend a lost reply.")
+    recovery = live.add_mutually_exclusive_group()
+    recovery.add_argument("--retry-unknown-chunk", metavar="ID",
+                          help="With --resume, authorize one potentially duplicate charge for this lost response only. "
+                               "Other work stays pending. Use --check first.")
+    recovery.add_argument("--split-unknown-table", metavar="ID",
+                          help="With --resume, explicitly replace a lost table response with smaller requests "
+                               "within the remaining budget. The original request may have been billed.")
     live.add_argument("--table-subject", help="Enable extra document-level identity/binding analysis; describe what one output table row represents")
     live.add_argument("--row-relation-evidence", action="store_true", default=None,
                       help="Select the earlier evidence-v1 wire format for source-cited row links")
@@ -328,14 +353,59 @@ def _check_output_paths(args: argparse.Namespace, *, require_parents: bool = Tru
             raise ConfigurationError("Output files need an existing parent directory and cannot be directories.")
 
 
+def _pooled_resume_limits(args, checkpoint):
+    """Quote ordinary cumulative limits without granting the same calls twice."""
+    from contextlib import closing
+    import sqlite3
+
+    state = _read_state(json.loads(checkpoint.read_bytes()))
+    receipt = checkpoint.parent.parent / "field-preparation.json"
+    prepared = json.loads(receipt.read_bytes())["calls_reserved"] if receipt.is_file() else 0
+    extraction = state.max_model_calls + prepared
+    available = args.recovery_call_limit - extraction
+    spent = 0
+    passes = checkpoint.parents[2] / "passes"
+    if passes.exists():
+        config = json.loads((passes/"pass-config.json").read_bytes())
+        if (passes/"ledger.sqlite").exists() or (config["calls_per_pass"] and config["passes"] > 1):
+            ledger = (passes/"ledger.sqlite").resolve()
+            if config["ledger"] != str(ledger):
+                raise ValueError("Unexpected supplement ledger")
+            # Charge 'started' and unconfirmed calls too, even if interruption
+            # prevented the final passes.json receipt from being written.
+            try:
+                with closing(sqlite3.connect(ledger.as_uri()+"?mode=ro", uri=True)) as db:
+                    spent, = db.execute("SELECT COALESCE(SUM(calls),0) FROM attempts").fetchone()
+            except sqlite3.Error as exc:
+                raise ValueError("Cannot verify supplement reservations") from exc
+    if type(spent) is not int or not 0 <= spent < available:
+        raise ValueError("No verified remaining allowance")
+    analysis = min(args.max_analysis_calls, available - spent)
+    # The prior ledger is reused. Keep a positive per-round allowance when
+    # it has entries, so those responses can still be replayed.
+    rounds = min(args.passes - 1, available - analysis) if spent else args.passes - 1
+    if rounds and (available - analysis) // rounds * rounds < spent:
+        # Integer division must not strand a confirmed unsent reservation.
+        rounds = 1
+    return dict(max_model_calls=extraction, max_analysis_calls=analysis, passes=1 + rounds,
+                pass_calls=(available - analysis) // max(1, rounds))
+
+
 def _resume_command(args: argparse.Namespace, checkpoint: Path) -> str:
     """Quote local arguments for the host shell; never embed credential values."""
     import shlex
 
     command = [str(Path(sys.executable).resolve()), "-m", "niceextract", "extract"]
     omitted = {"command", "output", "output_dir", "report", "log_dir", "resume", "recover_format_from", "retry_prose_syntax",
+               "share_recovery_budget", "recovery_call_limit", "retry_unknown_chunk", "split_unknown_table",
                "check", "input_origin", "compiled_task", "row_options"}
-    for name, value in vars(args).items():
+    values = vars(args).copy()
+    if values.get("share_recovery_budget"):
+        try:
+            values.update(_pooled_resume_limits(args, checkpoint))
+        except (ConfigurationError, OSError, ValueError, TypeError, KeyError, RecursionError):
+            return "Resume command unavailable: check the saved shared budget and reservations."
+    for name, value in values.items():
         if name in omitted or value is None:
             continue
         if name == "retry_analysis_jobs":
@@ -409,6 +479,8 @@ def _format_resume_state(checkpoint: Path, exc: InvalidResponseError) -> tuple[s
 
 def _show_analysis_retry(args: argparse.Namespace, trace: RunTrace | None, analysis: dict) -> None:
     """Offer an explicit choice only for tail failures validated by the executor."""
+    if args.retry_unknown_chunk or args.split_unknown_table:
+        return
     jobs = analysis.get("retryable_jobs", [])
     if (trace is None or trace.directory is None or not isinstance(jobs, list) or len(jobs) != 1
             or not isinstance(jobs[0], str) or not re.fullmatch(r"verify-[0-9]{4,}", jobs[0])):
@@ -419,6 +491,16 @@ def _show_analysis_retry(args: argparse.Namespace, trace: RunTrace | None, analy
     opted_in = argparse.Namespace(**{**vars(args), "format_retries": 1,
         "retry_analysis_jobs": jobs, "analysis_resume": trace.directory / "analysis/checkpoint.json",
         "max_analysis_calls": analysis["budget"]["limit"]})
+    if getattr(args, "share_recovery_budget", False):
+        try:
+            limits = _pooled_resume_limits(opted_in, checkpoint)
+        except (ConfigurationError, OSError, ValueError, TypeError, KeyError, RecursionError):
+            print("No retry suggested: could not verify the saved shared budget.", file=sys.stderr)
+            return
+        if analysis["budget"]["reserved"] >= limits["max_analysis_calls"]:
+            print("No verification retry fits the remaining shared budget.", file=sys.stderr)
+            return
+        vars(opted_in).update(limits, share_recovery_budget=False)
     print("Optional explicit verification recovery: one format regeneration for the selected job, "
           "within the saved cumulative analysis budget. Completed work is reused; pending jobs may also make calls.",
           file=sys.stderr)
@@ -438,6 +520,23 @@ def _show_resume(args: argparse.Namespace, trace: RunTrace | None,
     checkpoint = trace.directory / "execution/checkpoint.json"
     if checkpoint.is_file():
         print(trace._mask_text(f"Resume checkpoint: {checkpoint}"), file=sys.stderr)
+        if args.retry_unknown_chunk or args.split_unknown_table:
+            return
+        if (trace.directory / "analysis/checkpoint.json").is_file():
+            # Explicit recovery flags describe the old run. A continuation
+            # must infer the newest decisions, including in-flight requests.
+            args = argparse.Namespace(**{**vars(args), "analysis_resume": None, "retry_analysis_jobs": None})
+        elif args.resume and args.table_subject:
+            from .execution import _checkpoint_path
+            try:
+                old = _checkpoint_path(args.resume).parent.parent / "analysis/checkpoint.json"
+            except ConfigurationError:
+                print("Cannot verify the previous checkpoint. No resume command was generated.", file=sys.stderr)
+                return
+            if args.analysis_resume or old.is_file():
+                print("The new run has no verification checkpoint. Use the latest run with the saved "
+                      "verification decisions to avoid repeating requests.", file=sys.stderr)
+                return
         if isinstance(exc, InvalidResponseError) and (
                 exc.validation_details is not None or exc.code == "format_retry_exhausted"):
             status, budget = _format_resume_state(checkpoint, exc)
@@ -770,6 +869,15 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
     batch_trace.add_env_secrets(os.environ, args.api_key_env, args.fallback_api_key_env)
     try:
         if args.project is not None:
+            from .dataset_io import _read_json_object
+            project = _read_json_object(args.project)
+            if "joint" in project:
+                from .joint_project import run_joint
+                if any(arg.startswith("-") and arg.partition("=")[0] not in {"--project", "--passes", "--check", "--resume"}
+                       for arg in argv):
+                    raise ConfigurationError("Only --passes, --check and --resume may override a joint project.")
+                return run_joint(args.project, project, passes=args.passes, check=args.check,
+                                 registry=registry, trace=batch_trace, resume=args.resume)
             if any(arg.startswith("-") and arg.partition("=")[0] not in {"--project", "--passes", "--check"}
                    for arg in argv):
                 raise ConfigurationError("Only --passes and --check can override a project. Put other options in the project file.")
@@ -791,7 +899,7 @@ def main(argv: list[str] | None = None, *, registry: BackendRegistry | None = No
             with run_scope(args.max_concurrency):
                 return _run_command(args, registry)
         return _run_command(args, registry)
-    except (ConfigurationError, OSError, ValueError) as exc:
+    except (NiceExtractError, OSError, ValueError) as exc:
         print(batch_trace._mask_text(f"niceextract: {exc}"), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -804,10 +912,64 @@ def _table_fallback_message(table):
     return f"{table['table_id']}{page}  {table['reason']}  route={table['route']}"
 
 
-def _finish_passes(args, text, final_options, calls_per_pass, registry, config, api_key, secrets):
+def _enable_unsent_recovery(backend):
+    routes = [r.backend for r in backend.routes.values()] if isinstance(backend, AutomaticBackend) else [backend]
+    for route in routes:
+        if not isinstance(route, OpenAICompatibleBackend):
+            raise ConfigurationError("--retry-unsent requires a built-in HTTP adapter.")
+        route.retry_unsent = True
+
+
+def _prior_pass_config(resume):
+    """Check a previous ledger read-only before even the first extraction request."""
+    from contextlib import closing
+    import sqlite3
+    from .dataset_supplement import _APPLICATION_ID
+    from .execution import _checkpoint_path
+
+    checkpoint = _checkpoint_path(resume)
+    root = checkpoint.parents[2] / "passes"
+    try:
+        if not root.exists():
+            # A continuation interrupted during verification may not have
+            # reached the pass writer yet. Keep the preceding ledger.
+            history = _read_state(json.loads(checkpoint.read_bytes())).history
+            prior = [Path(path).parent / "passes" for path in reversed(history)]
+            root = next((directory for directory in prior if directory.exists()), None)
+            if root is None:
+                return None
+        receipt = root / "pass-config.json"
+        if not receipt.exists() and not any(root.iterdir()):
+            return None
+        config = json.loads(receipt.read_bytes())
+        ledger = Path(config["ledger"])
+        if (not ledger.is_absolute() or ledger.suffix.lower() != ".sqlite"
+                or type(config["passes"]) is not int or type(config["calls_per_pass"]) is not int):
+            raise ValueError("pass configuration")
+        if ledger.exists() or config["passes"] > 1 and config["calls_per_pass"] > 0:
+            frozen = json.loads((root / "pass-001/dataset/dataset.json").read_bytes())
+            expected = digest([frozen["document_id"], frozen["source_sha256"]])
+            with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
+                if (db.execute("PRAGMA application_id").fetchone() != (_APPLICATION_ID,)
+                        or db.execute("PRAGMA user_version").fetchone() != (1,)
+                        or db.execute("SELECT id FROM document").fetchall() != [(expected,)]):
+                    raise ValueError("supplement ledger identity")
+                used, = db.execute("SELECT COALESCE(SUM(calls),0) FROM attempts").fetchone()
+                if type(used) is not int or used < 0:
+                    raise ValueError("supplement ledger reservations")
+                summary = root / "passes.json"
+                if summary.is_file() and used < json.loads(summary.read_bytes())["attempts_used"]:
+                    raise ValueError("supplement ledger lost reservations")
+        return config
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, RecursionError):
+        raise ConfigurationError("Cannot verify the prior supplement ledger. Restore the saved pass "
+                                 "directory and ledger before resuming.") from None
+
+
+def _finish_passes(args, text, final_options, calls_per_pass, registry, config, api_key, secrets,
+                   *, additional_call_limit=None, transport_paused=False, service_blocked=False):
     from .diagnostics import redact_text
     from .extraction_passes import run_extraction_passes
-    from .execution import _checkpoint_path
 
     run = args.output.resolve().parent
     source = args.input
@@ -818,27 +980,38 @@ def _finish_passes(args, text, final_options, calls_per_pass, registry, config, 
         if source.read_bytes().decode("utf-8") != text:
             raise ConfigurationError("Prepared PDF text differs from the original extraction.")
     ledger = None
+    mode = args.pass_mode
     if args.resume:
-        original = _checkpoint_path(args.resume).parents[2] / "passes"
-        receipt = original / "pass-config.json"
         # All continuations share reservations, even if an earlier worker was interrupted.
-        if receipt.is_file():
-            ledger = Path(json.loads(receipt.read_bytes())["ledger"])
+        prior = _prior_pass_config(args.resume)
+        if prior is not None:
+            ledger = Path(prior["ledger"])
+            if mode is None:
+                mode = prior["mode"]
     backend = None
-    if args.passes > 1 and calls_per_pass:
+    if args.passes > 1 and calls_per_pass and additional_call_limit != 0:
         settings = {"max_attempts": 1, "format_retries": 0}
         if args.pass_read_timeout is not None:
             settings["read_timeout"] = args.pass_read_timeout
         backend = (registry or default_registry()).create(
             config.adapter, config=config.model_copy(update=settings),
             api_key=api_key, trace=None)
+        if args.retry_unsent:
+            _enable_unsent_recovery(backend)
     summary = run_extraction_passes(source, run, output_dir=run / "passes", passes=args.passes,
-        calls_per_pass=calls_per_pass, mode=args.pass_mode, dataset_options=final_options, backend=backend,
+        calls_per_pass=calls_per_pass, mode=mode, dataset_options=final_options, backend=backend,
+        additional_call_limit=additional_call_limit, transport_paused=transport_paused, service_blocked=service_blocked,
         secrets=secrets, ledger_path=ledger, raw_only=args.table_subject is None)
     if args.progress != "quiet" or summary["status"] != "complete":
         location = main_table(run, passes=True)["main_table"] or "unavailable"
         print(f"Final table: {redact_text(location, secrets)} "
               f"({summary['stop_reason']}, {summary['attempts_used']} supplemental calls)", file=sys.stderr)
+    if summary.get("transport_paused"):
+        print("Supplemental calls paused after repeated connection failures. Saved results were kept. "
+              "Use --resume with --retry-unsent after the connection recovers.", file=sys.stderr)
+    if summary.get("service_blocked"):
+        print("Supplemental calls stopped. Check credentials, account access and certificates before resuming.",
+              file=sys.stderr)
     return summary["review_status"] == "complete"
 
 
@@ -848,6 +1021,42 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
     trace = None
     progress = None
     try:
+        if args.command == "task-chat":
+            from . import task_chat
+            return task_chat.run(args)
+        if args.command == "quality":
+            from . import quality_cli
+            trace = RunTrace(None)
+            trace.add_env_secrets(os.environ, args.api_key_env)
+            return quality_cli.run(args, trace)
+        if args.command in ("first-read", "review-descriptions", "compare-evidence"):
+            from . import first_read_cli
+            trace = RunTrace(None)
+            trace.add_env_secrets(os.environ, args.api_key_env)
+            if args.command == "compare-evidence":
+                return first_read_cli.run_comparison(args, trace)
+            if args.command == "review-descriptions":
+                return first_read_cli.run_descriptions(args, trace)
+            return first_read_cli.run(args, trace)
+        if args.command == "regrade-dataset":
+            from .dataset_io import _read_json_object
+            from .joint_config import load_tables
+            from .joint_export import write_dataset
+            from .legacy_delivery import regrade
+            table = next((t for t in load_tables(args.project) if t["id"] == args.table), None)
+            path = args.dataset / "dataset.json" if args.dataset.is_dir() else args.dataset
+            data = _read_json_object(path)
+            if not table or list(table["fields"]) != data.get("schema"):
+                raise ConfigurationError("Select the original table with the same columns.")
+            source = args.input.read_bytes().decode("utf-8-sig")
+            write_dataset(regrade(data, source, table), args.output_dir)
+            return 0
+        if args.command == "prepare-task" and args.joint:
+            from .joint_project import prepare_joint
+            if args.model_id or args.env_file:
+                raise ConfigurationError("Set model_id and env_file in the joint project.")
+            trace = RunTrace(None)
+            return prepare_joint(args.task, args.output_dir, registry, trace)
         if args.command in ("prepare-task", "supplement-dataset"):
             trace = RunTrace(None)
             trace.add_env_secrets(os.environ)
@@ -960,8 +1169,18 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
         if args.recover_format_from is not None and args.resume is not None:
             raise ConfigurationError("Choose either --recover-format-from or --resume.")
         prior = args.resume or args.recover_format_from
+        targeted = args.retry_unknown_chunk is not None or args.split_unknown_table is not None
+        if targeted and (
+                args.resume is None or args.max_model_calls is None or args.passes != 1
+                or args.retry_tables or args.retry_prose_syntax or args.retry_analysis_jobs):
+            raise ConfigurationError("Targeted transport recovery requires --resume, an explicit cumulative "
+                                     "--max-model-calls and --passes 1 without other regeneration options.")
+        if args.share_recovery_budget and (prior or args.table_subject is None or args.max_model_calls is None):
+            raise ConfigurationError("--share-recovery-budget requires a fresh run with --table-subject and explicit --max-model-calls.")
         if prior is not None:
             check_resume_paths(prior, [path for path in (args.output, args.report, args.log_dir) if path is not None])
+        if args.resume and multi_pass:
+            _prior_pass_config(args.resume)
         if default_directory is not None:
             if args.output_dir is not None:
                 _check_output_paths(args, require_parents=False)
@@ -1110,6 +1329,9 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
         text = prepared.text if prepared is not None else args.input.read_bytes().decode("utf-8")
         # Estimate a bounded number of packets from the same immutable text in check and live modes.
         calls_per_pass = args.pass_calls if args.pass_calls is not None else max(1, (len(text) + 2999) // 3000)
+        args.recovery_call_limit = None
+        if args.share_recovery_budget:
+            args.recovery_call_limit = args.max_model_calls + args.max_analysis_calls + (args.passes - 1) * calls_per_pass
         sidecars = {}
         for name in ("mineru_content_list", "structure_hints"):
             path = getattr(args, name)
@@ -1120,6 +1342,8 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
         backend = automatic_backend or (registry if registry is not None else default_registry()).create(
             config.adapter, config=config, api_key=api_key, trace=trace,
         )
+        if args.retry_unsent:
+            _enable_unsent_recovery(backend)
         from .pipeline import configure_observation_task
         task = configure_observation_task(task, row_subject=args.table_subject, row_relation_evidence=args.row_relation_evidence,
                                           dataset_row_subject=(dataset_options or {}).get("row_subject"),
@@ -1283,6 +1507,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                     backend_identity=backend_identity, extraction_reserved=session.state.calls_used,
                     max_steps=args.analysis_max_steps, input_budget=args.analysis_input_budget,
                     format_retries=config.format_retries, retry_failed_jobs=args.retry_analysis_jobs,
+                    replay_only=targeted,
                 )
                 if analysis_check is not None:
                     plan["analysis"]["resume"] = analysis_check
@@ -1293,12 +1518,36 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                     plan["dataset"]["row_contract"] = {k: dataset_options[k] for k in (
                         "subject_label_field", "row_subject", "context_fields", "row_policy")}
             plan["max_concurrency"] = args.max_concurrency or 1
+            if args.share_recovery_budget:
+                floor = min(args.max_analysis_calls, args.analysis_max_steps)
+                plan["recovery_budget"] = {"combined_generation_limit": args.recovery_call_limit,
+                    "minimum_analysis_allocation": floor,
+                    "maximum_extraction_allocation": args.recovery_call_limit - floor,
+                    "notice": "Unread primary work displaced by splits or format retries may borrow. "
+                              "analysis has priority over rereads after extraction."}
+                plan["analysis"]["combined_generation_limit"] = args.recovery_call_limit
+                plan["max_http_attempts_upper_bound"] = args.recovery_call_limit
+                plan["http_bound_basis"] = "All extraction, analysis and reread POSTs share one task cap, excluding probes."
+            if args.retry_unsent:
+                plan["retry_unsent"] = True
+            if targeted:
+                from .transport_recovery import plan_retry
+                replacement = plan_retry(session, args.retry_unknown_chunk or args.split_unknown_table,
+                                         backend, config.generation, table_inputs, split=args.split_unknown_table is not None)
+                plan["transport_replacement"] = replacement.summary()
+                plan["max_http_attempts_upper_bound"] = session.state.request_attempts + replacement.post_limit
+                plan["http_bound_basis"] = ("Recorded extraction POST attempts plus the selected recovery only. "
+                                            "Excludes preparation, verification and optional passes. "
+                                            "The original may have been billed.")
+                plan["table_routing"]["notice"] = "Only the named transport failure is selected."
+                if "analysis" in plan:
+                    plan["analysis"]["notice"] = "Replay stored decisions only. New verification work remains pending."
             if multi_pass:
                 extra = (args.passes - 1) * calls_per_pass
                 analysis_limit = args.max_analysis_calls if args.table_subject is not None else 0
                 plan["passes"] = {"max_passes": args.passes, "first_pass_included": True,
                                   "calls_per_pass": calls_per_pass, "max_additional_calls": extra,
-                                  "mode": args.pass_mode, "combined_generation_limit":
+                                  "mode": args.pass_mode or "adaptive", "combined_generation_limit":
                                       session.state.max_model_calls + preparation_bound + analysis_limit + extra}
             trace.checked(plan)
             if plans is None:
@@ -1312,9 +1561,11 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                          backend_identity=backend_identity,
                          max_chunk_chars=args.max_chunk_chars, context=context, table_mode=args.tables,
                          retry_tables=args.retry_tables, retry_prose_syntax=args.retry_prose_syntax, table_subject=args.table_subject,
+                         retry_unknown_chunk=args.retry_unknown_chunk, split_unknown_table=args.split_unknown_table,
                          observation_protocol=args.observation_protocol, row_relation_evidence=args.row_relation_evidence,
                          prepare_field_types=registry is None,
                          max_analysis_calls=args.max_analysis_calls, analysis_resume_from=args.analysis_resume,
+                         recovery_call_limit=args.recovery_call_limit,
                          analysis_max_steps=args.analysis_max_steps, analysis_input_budget=args.analysis_input_budget,
                          retry_analysis_jobs=args.retry_analysis_jobs, dataset_options=dataset_options)
         if (default_directory is not None
@@ -1358,16 +1609,38 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
             if trace.directory is not None and args.progress != "quiet":
                 print(trace._mask_text(f"Run diagnostics: {trace.directory}"), file=sys.stderr)
                 print(trace._mask_text(f"Resume checkpoint: {trace.directory / 'execution/checkpoint.json'}"), file=sys.stderr)
+        transport_paused = bool(result.analysis and result.analysis.get("transport_paused"))
+        service_blocked = bool(result.analysis and result.analysis.get("service_blocked"))
+        if service_blocked:
+            print("Verification stopped. Check credentials, account access and certificates.", file=sys.stderr)
+        if transport_paused:
+            print("Verification paused after repeated connection failures. Pending groups have been saved.",
+                  file=sys.stderr)
         passes_complete = True
         if multi_pass:
+            remaining = None
+            if args.share_recovery_budget:
+                remaining = 0
+                if result.analysis is not None:
+                    budget = result.analysis["budget"]
+                    remaining = args.recovery_call_limit - budget["total_reserved"] - budget["recovery"]["preparation_reserved"]
             passes_complete = _finish_passes(args, text, final_options, calls_per_pass,
-                                            registry, config, api_key, trace._secrets)
+                                            registry, config, api_key, trace._secrets, additional_call_limit=remaining,
+                                            transport_paused=transport_paused, service_blocked=service_blocked)
+        if result.analysis and not service_blocked and (transport_paused or any(
+                job.get("steps") and job["steps"][-1].get("unsent_receipt")
+                for job in result.analysis.get("jobs", []))):
+            if args.retry_unsent:
+                _show_resume(args, trace)
+            else:
+                print("Use --resume with --retry-unsent to recover confirmed unsent verification work.",
+                      file=sys.stderr)
         if result.format_status in ("partial_execution", "failed_execution"):
             failed_chunks = ", ".join(f"{item['chunk_id']} ({item['code']})" for item in result.chunk_failures)
             failed_chunks = trace._mask_text(failed_chunks)
             print(f"niceextract: {result.format_status}; unfinished chunks: {failed_chunks}. "
                   "See result.json (chunk_failures) for source ranges. "
-                  "Recover this input/task with its own checkpoint; unknown outcomes cannot be resent.",
+                  "Recover this input/task with its own checkpoint; unknown outcomes are never resent automatically.",
                   file=sys.stderr)
             if trace is not None and trace.directory is not None:
                 print(trace._mask_text(f"Checkpoint: {trace.directory / 'execution/checkpoint.json'}"), file=sys.stderr)
@@ -1383,7 +1656,7 @@ def _run_command(args, registry, *, plans=None, prompt_key=_prompt_key, prepared
                   "See result.json (prose_gaps) for source ranges and recovery state.", file=sys.stderr)
             if trace is not None and trace.directory is not None:
                 checkpoint = trace.directory / "execution/checkpoint.json"
-                if checkpoint.is_file() and any(gap["retry_status"] == "available" for gap in result.prose_gaps):
+                if not targeted and checkpoint.is_file() and any(gap["retry_status"] == "available" for gap in result.prose_gaps):
                     state = _read_state(json.loads(checkpoint.read_bytes()))
                     if state.calls_used < state.max_model_calls:
                         print(trace._mask_text(_resume_command(args, checkpoint)), file=sys.stderr)

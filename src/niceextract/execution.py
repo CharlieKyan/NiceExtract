@@ -14,7 +14,8 @@ from typing_extensions import NotRequired, TypedDict
 
 from pydantic import Field, ValidationError, model_serializer
 
-from .diagnostics import RunTrace
+from .diagnostics import RunTrace, _checkpoint_path
+from .json_validation import digest
 from .errors import BackendError, ConfigurationError, InvalidResponseError
 from .models import (BackendResponse, ContextOptions, ContractModel, DocumentChunk, ExecutionOptions,
                      GenerationOptions, OutputProtocol, SourceSpan, TaskSpec)
@@ -31,11 +32,6 @@ SIMPLE_TASK_REVISION = "scoped-observations-1"
 
 def simple_task_revision(task):
     return "value-first-observations-2" if task.statement_protocol == "source-v2" else SIMPLE_TASK_REVISION
-
-
-def digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
-                                    allow_nan=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 class _StructureFeedback(ContractModel):
@@ -148,17 +144,6 @@ def _read_state(envelope: dict) -> _State:
     return _State.model_validate(envelope["state"])
 
 
-def _checkpoint_path(path: str | Path) -> Path:
-    path = Path(path).resolve()
-    if path.is_dir():
-        if (path / "diagnostics").is_dir():
-            path = path / "diagnostics"
-        path = path / "execution" / "checkpoint.json"
-    if path.name != "checkpoint.json" or path.parent.name != "execution" or not path.is_file():
-        raise ConfigurationError("Resume needs a run containing execution/checkpoint.json; older runs without checkpoints cannot be resumed.")
-    return path.resolve()
-
-
 def check_resume_paths(resume_from: str | Path, targets: list[Path]) -> None:
     """Reject writes into any previous run before CLI creates output directories."""
     path = _checkpoint_path(resume_from)
@@ -203,6 +188,8 @@ class ExecutionSession:
         self._legacy_compatibility = legacy_compatibility
         self._table_migration = table_migration
         self.retry_tables = False
+        self.transport_retry = None
+        self.protect_in_flight = False
         self.table_originals: dict[str, BackendResponse] = {}
         self.chunks = {chunk.chunk_id: chunk for chunk in chunks}
         self.cached: dict[str, BackendResponse] = {}
@@ -210,6 +197,11 @@ class ExecutionSession:
         self.syntax_hashes: dict[tuple[str, int], str | None] = {}
         self.resumed_prose_gaps: set[str] = set()
         self.reused = 0
+        # Only an explicitly pooled fresh run can issue these credits. A
+        # resumed run retains the charged limit, never unspent permissions.
+        self.recovery_allowance = 0
+        self._split_credits = 0
+        self._format_credits = 0
         self.state = _State(fingerprint=fingerprint, output_protocol=output_protocol, roots=list(self.chunks),
                             package_version=__version__, transport_settings=transport_settings or {},
                             nodes={chunk.chunk_id: _Node(segments=chunk.segments, body_segments=chunk.body_segments, depth=0) for chunk in chunks},
@@ -275,7 +267,9 @@ class ExecutionSession:
                     raise ValueError("chunk tree")
                 if node.status in {"completed", "split", "in_flight"} and node.calls < 1:
                     raise ValueError("missing call reservation")
-                if node.parallel_unconfirmed and (not node.calls or node.status not in {"in_flight", "failed"}):
+                transport_split = (node.status == "split" and node.parallel_unconfirmed and node.calls == 1
+                                   and node.error_code in {"transport_error", "timeout"} and bool(state.history))
+                if node.parallel_unconfirmed and not transport_split and (not node.calls or node.status not in {"in_flight", "failed"}):
                     raise ValueError("invalid unresolved parallel reservation")
                 if node.coverage_failure and (not key.endswith(".coverage") or node.status != "failed"):
                     raise ValueError("invalid coverage failure")
@@ -308,7 +302,9 @@ class ExecutionSession:
                 self.chunks[key] = chunk
                 if node.status == "split":
                     from .document_routing import is_table_chunk
-                    if is_table_chunk(chunk) and node.error_code != "truncated_response":
+                    if transport_split and not is_table_chunk(chunk):
+                        raise ValueError("transport subdivision requires an original table")
+                    if is_table_chunk(chunk) and not transport_split and node.error_code != "truncated_response":
                         raise ValueError("table split requires a known truncation")
                     children = self._split_children(chunk)
                     if key in sentence_splits:
@@ -441,6 +437,7 @@ class ExecutionSession:
                 "prose_gaps": gaps,
                 "pending_chunks": sum(n.status in {"pending", "in_flight"} for n in leaves),
                 "policy_changes": self.state.policy_changes,
+                **({"transport_replacement": self.transport_retry.summary()} if self.transport_retry else {}),
                 "transport_settings": self.state.transport_settings,
                 "transport_changes": self.state.transport_changes,
                 "migrations": self.state.migrations,
@@ -492,13 +489,44 @@ class ExecutionSession:
     def mark_reservation(self, chunk_id: str) -> None:
         from .parallel_runtime import current_run
         node = self.state.nodes[chunk_id]
+        if self.transport_retry is not None:
+            if not self.transport_retry.allows(chunk_id):
+                raise ConfigurationError("Only the selected transport failure may be replaced.")
+            if self.transport_retry.split:
+                if node.calls:
+                    raise ConfigurationError("A table part was already reserved.")
+                node.parallel_unconfirmed = True
+            else:
+                if node.calls != 1 or not node.parallel_unconfirmed:
+                    raise ConfigurationError("Only one named lost response may be replaced.")
+                self.transport_retry.reserve()
+                self.event("transport_replacement_reserved", **self.transport_retry.summary())
+            return
         if node.parallel_unconfirmed:
             raise BackendError("The earlier model call has no confirmed outcome. Its reservation remains consumed.",
                                attempts=0, code="outcome_unknown")
         # A review-only table request may fail without stopping a serial run.
         # Use the same locked reservation if its transport outcome is unknown.
-        node.parallel_unconfirmed = current_run() is not None or chunk_id.startswith("fallback-")
+        node.parallel_unconfirmed = self.protect_in_flight or current_run() is not None or chunk_id.startswith("fallback-")
         node.parallel_not_sent = False
+
+    def fund_primary_work(self, chunk_id: str, format_attempt: int) -> None:
+        """Restore first attempts displaced by splits or already reserved regenerations."""
+        state = self.state
+        if (not self.recovery_allowance or state.calls_used < state.max_model_calls
+                or format_attempt != 1 or state.nodes[chunk_id].calls or chunk_id.endswith(".coverage")):
+            return
+        if self._split_credits:
+            self._split_credits -= 1
+            reason = "truncation_recovery"
+        elif self._format_credits:
+            self._format_credits -= 1
+            reason = "format_recovery"
+        else:
+            return
+        self.recovery_allowance -= 1
+        state.max_model_calls += 1
+        state.policy_changes.append({reason: {"from": state.max_model_calls - 1, "to": state.max_model_calls}})
 
     def reserve(self, chunk_id: str, *, format_attempt: int = 1) -> None:
         node = self.state.nodes[chunk_id]
@@ -509,6 +537,7 @@ class ExecutionSession:
             raise ConfigurationError("Table retry requires explicit authorization and unused allowance.")
         if format_attempt == 2:
             self.format_attempt(chunk_id)
+        self.fund_primary_work(chunk_id, format_attempt)
         if self.state.calls_used >= self.state.max_model_calls:
             self.event("budget_exhausted", **self.summary())
             raise BackendError("Model-call budget exhausted. Completed chunks are retained; resume with a larger explicit total --max-model-calls budget.",
@@ -521,6 +550,8 @@ class ExecutionSession:
             node.table_retries_reserved = 1
         if format_attempt == 2:
             node.format_retries_reserved += 1
+            if self.recovery_allowance:
+                self._format_credits += 1
         if format_attempt == 3:
             node.prose_gap.retry_status = "outcome_unknown"
         node.status = "in_flight"
@@ -547,6 +578,13 @@ class ExecutionSession:
 
     def failed(self, chunk_id: str, exc: Exception) -> None:
         node = self.state.nodes[chunk_id]
+        diagnostic = exc.http_diagnostics if isinstance(exc, BackendError) else None
+        if (diagnostic and exc.code in {"timeout", "transport_error"}
+                and diagnostic.get("request_outcome") == "unknown" and diagnostic.get("model_post_attempts")
+                and diagnostic.get("connection_observation", {}).get("headers_received")):
+            # Even without opt-in protection, an interrupted HTTP reply is
+            # evidence that this serial request reached the server.
+            node.parallel_unconfirmed = True
         if node.parallel_unconfirmed and isinstance(exc, BackendError) and exc.confirmed_not_sent:
             node.parallel_not_sent = True
             node.parallel_unconfirmed = False
@@ -554,6 +592,12 @@ class ExecutionSession:
                 and (exc.status_code is not None or exc.code == "truncated_response"
                      or exc.attempts == 0 and exc.code != "outcome_unknown")):
             node.parallel_unconfirmed = False
+        # A failed replacement (even a 401 or a failure before send) cannot
+        # resolve the original POST. Ordinary resume must not repeat it.
+        if (self.transport_retry and not self.transport_retry.split and self.transport_retry.allows(chunk_id)
+                and not (isinstance(exc, BackendError) and exc.code == "truncated_response")):
+            node.parallel_not_sent = False
+            node.parallel_unconfirmed = True
         if node.status == "quarantined":
             return
         if node.prose_gap and node.status == "in_flight" and isinstance(exc, BackendError):
@@ -594,7 +638,9 @@ class ExecutionSession:
     def subdivide(self, chunk_id: str, *, syntax_receipt: dict | None = None) -> list[str]:
         node = self.state.nodes[chunk_id]
         from .document_routing import is_table_chunk
-        if is_table_chunk(self.chunks[chunk_id]) and (
+        replacement = self.transport_retry
+        split_lost = replacement and replacement.split and replacement.chunk_id == chunk_id
+        if is_table_chunk(self.chunks[chunk_id]) and not split_lost and (
                 node.status != "failed" or not node.calls or node.error_code != "truncated_response"):
             self.event("unsplittable", chunk_id=chunk_id, reason="no_known_table_truncation")
             return []
@@ -606,8 +652,13 @@ class ExecutionSession:
         if not children:
             self.event("unsplittable", chunk_id=chunk_id, depth=node.depth)
             return []
+        if split_lost:
+            replacement.reserve()
+            self.event("transport_replacement_reserved", **replacement.summary())
         node.status = "split"
         node.children = [child.chunk_id for child in children]
+        if self.recovery_allowance and node.calls and node.error_code == "truncated_response":
+            self._split_credits += len(children)
         for child in children:
             self.chunks[child.chunk_id] = child
             self.state.nodes[child.chunk_id] = _Node(segments=child.segments, body_segments=child.body_segments, depth=node.depth + 1)
@@ -683,6 +734,8 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
         identity["table_routing"] = {"mode": "auto", "revision": routing_revision(routed)}
     transport = {key: getattr(backend, key, None) for key in (
         "timeout", "read_timeout", "tls_mode", "max_attempts")} if builtin else {}
+    if builtin and backend.retry_unsent:
+        transport["retry_unsent"] = True
     legacy_compatibility = None
     if builtin and resume_from is not None and routed is None:
         from .execution_migration import Dev19Migration
@@ -702,6 +755,7 @@ def prepare_execution(text: str, task: TaskSpec, backend: Any, generation: Gener
                             format_retries=format_retries, output_protocol=output_protocol, structure=structure,
                             transport_settings=transport, legacy_compatibility=legacy_compatibility,
                             table_migration=table_migration, task=task)
+    session.protect_in_flight = builtin and backend.retry_unsent
     if recover_format_from is not None:
         from .format_recovery import recover_format
         session.trace = trace

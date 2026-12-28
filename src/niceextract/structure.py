@@ -62,6 +62,33 @@ class DocumentStructure(ContractModel):
         return result
 
 
+_NUMBERED_CAPTION = re.compile(r"^\s*(?:table|表)\s*([0-9]+)\b", re.I)
+
+
+def caption_quotes(source: str, table: Table) -> list[dict]:
+    """Return source spans for explicit captions or adjacent titles with one printed number."""
+    if table.captions:
+        return [{"start": s.start, "end": s.end, "quote": source[s.start:s.end]} for s in table.captions]
+    # Plain OCR Markdown frequently has a numbered caption in two languages.
+    end = table.span.start
+    captions = []
+    number = None
+    while end and source[end - 1].isspace():
+        end -= 1
+    while end:
+        start = source.rfind("\n", 0, end) + 1
+        line = source[start:end]
+        title = _NUMBERED_CAPTION.match(line)
+        if not title or (number is not None and title[1] != number):
+            break
+        number = title[1]
+        captions.append({"start": start, "end": end, "quote": line})
+        end = start
+        while end and source[end - 1].isspace():
+            end -= 1
+    return captions
+
+
 def _lines(text: str) -> list[SourceSpan]:
     spans = []
     start = 0

@@ -79,7 +79,10 @@ def _table_unit(source, table, unit, obs):
     for entry in table.get("headers", []):
         if not _valid(source, entry) or not any(entry["start"] <= a < b <= entry["end"] for a, b in unit_positions):
             continue
-        text = _unit_text(entry["quote"]).strip()
+        # A linked header footnote is part of the source quotation, not part
+        # of the unit. Strip it only after its attachment was verified.
+        cut = table.get("note_marker_offsets", {}).get(entry.get("ref"))
+        text = _unit_text(entry["quote"].strip()[:cut]).strip()
         # Accept one unit written by itself, in parentheses, or after the usual
         # property/unit separator. A denominator inside a compound unit is not a unit label.
         pattern = re.escape(normalized)
@@ -239,7 +242,9 @@ class TableCitations:
     def _proof(self, obs, table, record, cell, reading, entry):
         fields = record.get("resolved_fields", {})
         owners = self.paths.selected(fields.get("entity", []), table)
-        axis = (record.get("fields", {}).get("entity") or {}).get("relation")
+        entity_binding = record.get("fields", {}).get("entity") or {}
+        selected = fields.get("entity", [])
+        axis = selected[0].get("relation", entity_binding.get("relation")) if len(selected) == 1 else None
         if len(owners) != 1 or axis not in {"row", "column"} or not obs.get("entity"):
             return None
         owner = owners[0]
@@ -356,8 +361,11 @@ def check_reading(source, obs, *, owners=(), allow_search=True, table_citations=
                     end = region["start"]
                     break
             # An inline unit belongs to its own cell, even if a different unit occurs in the heading.
+            cell_end = span["end"]
+            if is_table and (cut := table.get("note_marker_offsets", {}).get(span.get("ref"))) is not None:
+                cell_end = span["start"] + len(span["quote"]) - len(span["quote"].lstrip()) + cut
             bare_cell = is_table and value_occurrences(source, value, span["start"], span["end"]) == [reading] and (
-                not source[reading["end"]:span["end"]].strip() and
+                reading["end"] <= cell_end and not source[reading["end"]:cell_end].strip() and
                 not re.search(r"[A-Za-zµμ%°‰]", reading["quote"]))
             use_header = header if bare_cell else None
             if _unit_follows(source, reading, unit, end) or use_header:

@@ -8,6 +8,7 @@ from .analysis_export import _validate
 from .models import ExtractionResult
 from .normalization import evidence_quote
 from .value_location import locate_value
+from .verification_sources import evidence_exclusions, unread_ranges
 
 
 def reconcile_presentation_checks(source, item):
@@ -57,7 +58,8 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None, *, label_
     task = {"name": parsed.task.name, "description": parsed.task.description, "fields": fields}
     metadata = parsed.source.model_dump(mode="json")
     entries = {}
-    originals, rejected = _input_observations(source, parsed, entries)
+    gaps = unread_ranges(parsed.prose_gaps, parsed.chunk_failures, source=source)
+    originals, rejected = _input_observations(source, parsed, entries, gaps=gaps)
     if parsed.table_fallbacks and any(e["start"] < t["end"] and t["start"] < e["end"]
                                       for e in entries.values() for t in parsed.table_fallbacks):
         raise ValueError("Ordinary extraction evidence uses a review-only table range.")
@@ -67,6 +69,7 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None, *, label_
             _prepare_extraction_assignments(originals, label_field, True, statement_protocol=parsed.task.statement_protocol,
                                             has_row_subject=bool(parsed.task.row_subject), source=source)
         return {"source": metadata, "task": task, "table_subject": parsed.task.row_subject, "objects": [],
+                **({"unread_ranges": gaps} if gaps else {}),
                 "relations": [], "observations": originals, "evidence": list(entries.values()),
                 "quarantined": rejected, "status": "not_run", "budget": {}}, []
 
@@ -78,20 +81,21 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None, *, label_
         raise ValueError("Analysis source or task differs from result.json.")
     if analysis.get("source_format_status", parsed.format_status) != parsed.format_status:
         raise ValueError("Analysis and result.json have different source format status.")
+    exclusions = evidence_exclusions({"table_fallbacks": parsed.table_fallbacks, "unread_ranges": gaps})
     for item in analysis["evidence"]:
         start, end = item.get("start"), item.get("end")
         if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(source)
                 or source[start:end] != item["quote"]):
             raise ValueError(f"Analysis evidence {item['evidence_id']} differs from original source.")
-        if any(start < t["end"] and t["start"] < end for t in parsed.table_fallbacks):
-            raise ValueError("Analysis evidence uses a review-only table range.")
+        if any(start < t["end"] and t["start"] < end for t in exclusions):
+            raise ValueError("Analysis evidence uses a review-only table range or unread source.")
         if item["evidence_id"] in entries and entries[item["evidence_id"]] != item:
             raise ValueError("Source evidence ID was reused for a different span.")
     for context in analysis.get("evidence_contexts", []):
         if source[context["start"]:context["end"]] != context["text"]:
             raise ValueError("Analysis evidence context differs from original source.")
-        if any(context["start"] < t["end"] and t["start"] < context["end"] for t in parsed.table_fallbacks):
-            raise ValueError("Analysis evidence context uses a review-only table range.")
+        if any(context["start"] < t["end"] and t["start"] < context["end"] for t in exclusions):
+            raise ValueError("Analysis evidence context uses a review-only table range or unread source.")
     observed = {}
     for item in analysis["observations"]:
         oid = item["observation_id"]
@@ -107,11 +111,14 @@ def checked_snapshot(source: str, result: dict, analysis: dict | None, *, label_
         if any(issue not in item["blockers"] for issue in raw["blockers"]):
             raise ValueError("Analysis omitted an original extraction blocker.")
         observed[oid] = item
-    gaps = [{"kind": "missing_analysis_observation", "observation_id": key,
-             "source_record": raw["source_record"]} for key, raw in by_id.items() if key not in observed]
+    missing = [{"kind": "missing_analysis_observation", "observation_id": key,
+                "source_record": raw["source_record"]} for key, raw in by_id.items() if key not in observed]
     snapshot = dict(analysis)
+    snapshot.pop("unread_ranges", None)
+    if gaps:
+        snapshot["unread_ranges"] = gaps
     snapshot["observations"] = [deepcopy(observed.get(key, raw)) for key, raw in by_id.items()]
     snapshot["evidence"] = list({**entries, **{entry["evidence_id"]: entry
                                                for entry in analysis["evidence"]}}.values())
     snapshot["quarantined"] = rejected
-    return snapshot, gaps
+    return snapshot, missing

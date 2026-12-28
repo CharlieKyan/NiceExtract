@@ -24,6 +24,7 @@ def set_cell_routes(data, source, by_id, decisions):
                 kinds.append(subject.get("route", "source_link"))
                 evidence.extend(_field_refs(obs, {"value", "entity", "unit", "conditions"}))
                 evidence.extend(subject.get("evidence", ()))
+                evidence.extend(obs.get("field_equivalence_evidence", ()))
                 table = obs.get("table_context") or {}
                 evidence.extend([table.get("value"), table.get("owner"), *table.get("headers", ())])
                 jobs.extend(subject.get("job_ids", ()))

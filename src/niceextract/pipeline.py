@@ -8,78 +8,35 @@ import json
 import os
 from pathlib import Path
 import re
-import time
 from typing import Any, get_args
 
-from pydantic import Field, PrivateAttr, StrictStr, ValidationError
+from pydantic import ValidationError
 
-from .chunking import chunk_document
-from .chunk_dispatch import dispatch_chunks, run_inline
-from .contextual_chunking import coverage_report
-from .errors import BackendError, ConfigurationError, InvalidResponseError, TaskValidationError
-from .diagnostics import RunTrace
 from .automatic import AutomaticBackend, ModelConnection, build_automatic_backend
-from .documents import Document
-from .execution import ExecutionSession, check_resume_paths, prepare_execution
-from .parallel_runtime import ExtractionJobResult, current_run, parallel_inputs
-from .identity import can_ground_fields, grounded_candidate_id
-from .evidence import ground_quote as _ground_quote, check_measurement, is_missing, link_candidates, rule_matches
-from .json_validation import JSONValidationError, load_json as _load_json
-from .prompting import build_messages, build_output_schema
-from .row_relations import legacy_relation_mismatch, locate_relation, read_open_relation
-from .structure_diagnostics import OBSERVED_OBJECT_MESSAGE, diagnose_structure
-from .output_protocol import output_protocol_for_backend
-from .schema_diagnostics import assess_schema_compliance
-from .task_input import resolve_task, task_from_json, task_summary
-from .validation import contract_details, details, error_path, issue
-from .models import (
-    BackendResponse, Candidate, CheckResult, ContextOptions, ContextPassage, ContractModel, DocumentChunk, EvidenceRef,
-    ExtractionBackend, ExtractionRequest, ExtractionResult, FieldValue, NameHandling, RowRelationProposal,
-    ExecutionOptions, GenerationOptions, MeasurementInput, OutputProtocol, ReviewItem, RunInfo, Scalar, SourceInfo, TaskSpec,
-    TableExtractionResult, StatementBasis, ReportedUse, ModelValueRole, ModelPropertyScope, only_table_fallback_failures,
+from .chunk_dispatch import dispatch_chunks, run_inline
+from .chunking import chunk_document
+# Existing checkpoint readers import these parser names from pipeline.
+from .chunk_response import (
+    _RawResponse, _check_task_records, _parse_response, _request, chunk_request as _chunk_request,
+    check_completion, observation_protocol_task, parse_chunk_response, parse_table_response as _parse_table_response,
+    prepare_call, record_request_error, record_response,
 )
-
-
-class _RawField(ContractModel):
-    value: Scalar
-    quote: StrictStr = ""
-
-
-class _RawRecord(ContractModel):
-    record_type: StrictStr
-    name_handling: NameHandling | None = None
-    row_relation: RowRelationProposal | None = None
-    statement_basis: StatementBasis | None = None
-    reported_use: ReportedUse | None = None
-    source_property: str | None = Field(default=None, min_length=1)
-    value_role: ModelValueRole | None = None
-    property_scope: ModelPropertyScope | None = None
-    fields: dict[str, _RawField]
-    measurements: dict[str, MeasurementInput] = Field(default_factory=dict)
-    _open_relation = PrivateAttr(default=None)
-    _relation_issues = PrivateAttr(default_factory=list)
-
-
-class _RawResponse(ContractModel):
-    records: list[_RawRecord]
-
-
-class _FlatRecord(ContractModel):
-    record_type: StrictStr
-    name_handling: NameHandling | None = None
-    row_relation: RowRelationProposal | None = None
-    statement_basis: StatementBasis | None = None
-    reported_use: ReportedUse | None = None
-    source_property: str | None = Field(default=None, min_length=1)
-    value_role: ModelValueRole | None = None
-    property_scope: ModelPropertyScope | None = None
-    values: dict[str, Scalar]
-    quotes: dict[str, StrictStr]
-    measurements: dict[str, MeasurementInput] = Field(default_factory=dict)
-
-
-class _FlatResponse(ContractModel):
-    records: list[_FlatRecord]
+from .contextual_chunking import coverage_report
+from .diagnostics import RunTrace
+from .documents import Document
+from .errors import BackendError, ConfigurationError, InvalidResponseError, TaskValidationError
+from .execution import ExecutionSession, check_resume_paths, prepare_execution
+from .extraction_result import ExtractionRun, _value_body_location
+from .json_validation import load_json as _load_json
+from .models import (
+    ContextOptions, DocumentChunk, ExtractionBackend, ExtractionRequest, ExtractionResult, ExecutionOptions,
+    GenerationOptions, NameHandling, OutputProtocol, ReportedUse, StatementBasis, TaskSpec, only_table_fallback_failures,
+)
+from .output_protocol import output_protocol_for_backend
+from .parallel_runtime import ExtractionJobResult, current_run, parallel_inputs
+from .structure_diagnostics import OBSERVED_OBJECT_MESSAGE
+from .task_input import resolve_task, task_from_json
+from .validation import error_path
 
 
 def load_task(path: str | Path) -> TaskSpec:
@@ -89,230 +46,6 @@ def load_task(path: str | Path) -> TaskSpec:
     except (OSError, UnicodeError) as exc:
         raise TaskValidationError("Could not read a valid UTF-8 JSON task specification") from exc
     return task_from_json(text)
-
-
-def _response_error(
-    message: str, diagnostic: dict[str, Any], *, trace: RunTrace | None,
-    chunk_id: str | None, format_attempt: int = 1, artifact_stem: str | None = None,
-) -> InvalidResponseError:
-    first = diagnostic["errors"][0] if diagnostic["errors"] else None
-    if first:
-        if first["code"] == "invalid_json" and "line" in first:
-            raw_line, raw_column = first["raw_line"], first["raw_column"]
-            position = f"original response line {raw_line}, column {raw_column}"
-            if (raw_line, raw_column) != (first["line"], first["column"]):
-                position += f" (unfenced JSON line {first['line']}, column {first['column']})"
-            message = (f"Model returned invalid JSON at {position}: "
-                       f"{first['message']}. No response text was repaired.")
-        else:
-            message += (f" ({diagnostic['error_count']} error(s); first: {first['path']}; "
-                        f"expected {first['expected']}, got {first['actual_type']}).")
-    artifact = None
-    if trace is not None and chunk_id is not None:
-        stem = artifact_stem or (chunk_id if format_attempt == 1 else f"{chunk_id}.format-{format_attempt}")
-        if trace.directory is not None:
-            artifact = f"validation/{stem}.errors.json"
-            trace.write_json(artifact, diagnostic)
-            trace.describe_artifact(artifact, "validation_errors")
-        trace.event("validation", "rejected", chunk_id=chunk_id, format_attempt=format_attempt,
-                    phase=diagnostic["phase"], error_count=diagnostic["error_count"],
-                    line=first.get("raw_line") if first else None, column=first.get("raw_column") if first else None,
-                    structure=first.get("structure") if first else None,
-                    path=first["path"] if first else "$", details=artifact)
-    return InvalidResponseError(message, validation_details=diagnostic, validation_artifact=artifact)
-
-
-def _parse_response(
-    text: str, *, trace: RunTrace | None = None, chunk_id: str | None = None,
-    format_attempt: int = 1, allowed_keys: set[str] | None = None,
-    output_protocol: OutputProtocol = "flat-v1", artifact_stem: str | None = None,
-    row_relation_protocol: str | None = None,
-) -> _RawResponse:
-    original_text = text
-    if output_protocol not in ("flat-v1", "native-v1"):
-        raise ConfigurationError("Unsupported extraction output protocol.")
-    if allowed_keys is not None:
-        allowed_keys = allowed_keys | {"values", "quotes", "name_handling", "statement_basis", "reported_use", "source_property", "value_role", "property_scope"}
-    offset = len(text) - len(text.lstrip())
-    text = text.strip()
-    fence = re.fullmatch(r"```(?:json)?\s*\n([\s\S]*?)\n```", text, flags=re.IGNORECASE)
-    if fence:
-        offset += fence.start(1)
-        text = fence.group(1)
-    message = "Model output must match the requested JSON records contract"
-    try:
-        payload = _load_json(text, allowed_keys=allowed_keys)
-    except json.JSONDecodeError as exc:
-        position = offset + exc.pos
-        # JSONDecodeError.msg is decoder-authored; never include its input document.
-        diagnostic = details("json_syntax", [issue(
-            (), "invalid_json", "valid JSON", text, exc.msg,
-            line=exc.lineno, column=exc.colno, offset=exc.pos,
-            raw_offset=position, raw_line=original_text.count("\n", 0, position) + 1,
-            raw_column=position - original_text.rfind("\n", 0, position),
-        )])
-        diagnostic["position_basis"] = "line/column: stripped, unfenced JSON; raw_*: original response; offsets: zero-based Unicode"
-        known_keys = {"records", "record_type", "fields", "values", "quotes", "value", "quote", "measurements",
-                      "context_quote", "value_text", "unit_text", "unit_quote"}
-        structure = diagnose_structure(text, exc.pos, allowed_keys=known_keys | (allowed_keys or set()))
-        if structure is not None:
-            diagnostic["errors"][0]["structure"] = structure
-        raise _response_error(message, diagnostic, trace=trace, chunk_id=chunk_id,
-                              format_attempt=format_attempt, artifact_stem=artifact_stem) from None
-    except JSONValidationError as exc:
-        raise _response_error(message, exc.diagnostic, trace=trace, chunk_id=chunk_id,
-                              format_attempt=format_attempt, artifact_stem=artifact_stem) from None
-    except (ValueError, TypeError):
-        diagnostic = details("json_syntax", [issue(
-            (), "invalid_json", "JSON without duplicate keys or non-finite numbers", text,
-            "JSON contains a duplicate key, a non-finite number, or invalid structure.",
-        )])
-        raise _response_error(message, diagnostic, trace=trace, chunk_id=chunk_id,
-                              format_attempt=format_attempt, artifact_stem=artifact_stem) from None
-    open_relations = {}
-    if row_relation_protocol == "explanation-v1" and isinstance(payload, dict) and isinstance(payload.get("records"), list):
-        for index, entry in enumerate(payload["records"]):
-            if isinstance(entry, dict) and "row_relation" in entry:
-                open_relations[index] = read_open_relation(entry.pop("row_relation"))
-    try:
-        if output_protocol == "native-v1":
-            raw = _RawResponse.model_validate(payload)
-            for index, (relation, issues) in open_relations.items():
-                raw.records[index]._open_relation = relation
-                raw.records[index]._relation_issues = issues
-            return raw
-        flat = _FlatResponse.model_validate(payload)
-    except ValidationError as exc:
-        raise _response_error(message, contract_details(exc, payload, allowed_keys=allowed_keys), trace=trace, chunk_id=chunk_id,
-                              format_attempt=format_attempt, artifact_stem=artifact_stem) from None
-    records = []
-    for index, record in enumerate(flat.records):
-        orphaned = record.quotes.keys() - record.values.keys()
-        if orphaned:
-            errors = [issue(("records", index, "quotes", name if allowed_keys is None or name in allowed_keys else "<undeclared>"),
-                            "orphan_quote", "a corresponding values key", record.quotes[name],
-                            "A quote has no corresponding value field.") for name in sorted(orphaned)]
-            raise _response_error(message, details("records_contract", errors), trace=trace,
-                                  chunk_id=chunk_id, format_attempt=format_attempt, artifact_stem=artifact_stem)
-        item = {"record_type": record.record_type, "fields": {
-            name: {"value": value, "quote": record.quotes.get(name, "")}
-            for name, value in record.values.items()}}
-        # Absence is meaningful: an undeclared empty measurements object is invalid.
-        if "measurements" in record.model_fields_set:
-            item["measurements"] = record.measurements
-        if record.name_handling is not None:
-            item["name_handling"] = record.name_handling
-        if "row_relation" in record.model_fields_set:
-            item["row_relation"] = record.row_relation
-        for key in ("statement_basis", "reported_use", "source_property", "value_role", "property_scope"):
-            if key in record.model_fields_set:
-                item[key] = getattr(record, key)
-        parsed = _RawRecord.model_validate(item)
-        if index in open_relations:
-            parsed._open_relation, parsed._relation_issues = open_relations[index]
-        records.append(parsed)
-    return _RawResponse(records=records)
-
-
-def _value_body_location(text, value_field, chunk):
-    """Classify the cited value's original occurrence, independently of the owner, unit and condition."""
-    from .value_location import value_occurrences
-    if value_field is None:
-        return "unverified"
-    evidence = value_field.evidence
-    spans = [*evidence.matches, *(item.span for item in evidence.source_matches)]
-    positions = {(item["start"], item["end"]) for span in spans
-                 for item in value_occurrences(text, value_field.value, span.start, span.end)}
-    if any(body.start <= left and right <= body.end for left, right in positions for body in chunk.body_segments):
-        return "body"
-    if positions and all(any(part.span.start <= left and right <= part.span.end for part in chunk.context_segments)
-                         for left, right in positions):
-        return "context"
-    return "unverified"
-
-
-def _request(task: TaskSpec, chunk: DocumentChunk, generation: GenerationOptions,
-             output_protocol: OutputProtocol = "flat-v1") -> ExtractionRequest:
-    return ExtractionRequest(chunk_id=chunk.chunk_id, output_protocol=output_protocol,
-                             messages=build_messages(task, chunk, output_protocol=output_protocol),
-                             output_schema=build_output_schema(task, output_protocol=output_protocol),
-                             generation=generation.model_copy(deep=True))
-
-
-def _check_task_records(raw: _RawResponse, task: TaskSpec, *, trace: RunTrace | None,
-                        chunk_id: str, format_attempt: int = 1, output_protocol: OutputProtocol = "flat-v1",
-                        artifact_stem: str | None = None) -> None:
-    errors = []
-    for index, record in enumerate(raw.records):
-        if not task.statement_protocol and "value_role" in record.model_fields_set:
-            errors.append(issue(("records", index, "value_role"), "statement_contract",
-                                "a source observation", record.value_role, "value_role requires source observations."))
-        if not task.subject_layout and "property_scope" in record.model_fields_set:
-            errors.append(issue(("records", index, "property_scope"), "statement_contract",
-                                "concrete subject rows", record.property_scope, "property_scope requires concrete subject rows."))
-        if not task.statement_protocol and "source_property" in record.model_fields_set:
-            errors.append(issue(("records", index, "source_property"), "statement_contract",
-                                "source-v1", record.source_property, "source_property requires source-v1."))
-        for key, missing in (("statement_basis", "unknown"), ("reported_use", "unspecified")):
-            if task.statement_protocol and key not in record.model_fields_set:
-                # A provider omitting a classification has given no opinion. Keep the reading.
-                setattr(record, key, missing)
-            elif ((task.statement_protocol and getattr(record, key) is None)
-                  or (not task.statement_protocol and key in record.model_fields_set)):
-                errors.append(issue(("records", index, key), "statement_contract",
-                                    "a source-v1 classification", getattr(record, key),
-                                    f"{key} must follow the selected observation protocol."))
-        if not task.statement_protocol and legacy_relation_mismatch(record.row_relation):
-            errors.append(issue(("records", index, "row_relation"), "row_relation_contract",
-                                "a cited legacy relation", None,
-                                "The original evidence-v1 contract requires citations and has no target_basis."))
-        if task.statement_protocol and task.row_relation_protocol and "name_handling" not in record.model_fields_set:
-            record.name_handling = "uncertain"
-        if task.row_relation_protocol and record.name_handling is None:
-            errors.append(issue(("records", index, "name_handling"), "missing_name_handling",
-                                "a declared name handling option", None,
-                                "Choose name handling for the observation under evidence-v1."))
-        if (bool(task.row_relation_protocol) != ("row_relation" in record.model_fields_set)
-                and not (task.statement_protocol and task.row_relation_protocol)):
-            errors.append(issue(("records", index, "row_relation"), "row_relation_contract",
-                                "a row_relation key only in evidence-v1", record.row_relation,
-                                "row_relation must follow the selected extraction protocol."))
-        if record.record_type not in task.record_types:
-            errors.append(issue(("records", index, "record_type"), "undeclared_record_type",
-                                "declared record type", record.record_type, "Model returned an undeclared record type."))
-            continue
-        spec = task.record_types[record.record_type]
-        if (record.measurements.keys() - spec.measurement_groups.keys()
-                or ("measurements" in record.model_fields_set and not spec.measurement_groups)):
-            errors.append(issue(("records", index, "measurements"), "undeclared_measurement",
-                                "declared measurement groups", record.measurements,
-                                "Model returned an undeclared measurement group."))
-        for name, field in record.fields.items():
-            container = "values" if output_protocol == "flat-v1" else "fields"
-            location = ("records", index, container, name)
-            if name not in spec.fields:
-                errors.append(issue(("records", index, container, "<undeclared>"), "undeclared_field", "declared field", field.model_dump(),
-                                    "Model returned an undeclared field."))
-            elif not (_value_has_type(field.value, spec.fields[name].type)
-                      or task.typed_value(record.record_type, name) and type(field.value) in (int, float)):
-                errors.append(issue(location if output_protocol == "flat-v1" else (*location, "value"), "incorrect_field_type",
-                                    spec.fields[name].type + " or null", field.value,
-                                    "Model returned a value with an incorrect task field type."))
-    if errors:
-        diagnostic = details("task_schema", errors)
-        raise _response_error(errors[0]["message"], diagnostic, trace=trace, chunk_id=chunk_id,
-                              format_attempt=format_attempt, artifact_stem=artifact_stem)
-
-
-def _value_has_type(value: Scalar, field_type: str) -> bool:
-    if value is None:
-        return True
-    accepted = {
-        "string": (str,), "integer": (int,),
-        "number": (int, float), "boolean": (bool,),
-    }
-    # bool is an int subclass in Python; task fields treat them separately.
-    return type(value) in accepted[field_type]
 
 
 def _format_feedback(diagnostic: dict[str, Any], task: TaskSpec,
@@ -413,11 +146,8 @@ def _validated_response(
 ):
     """Regenerate only locally rejected output, keeping each attempt auditable."""
     output_protocol = output_protocol_for_backend(backend)
-    request = _request(task, chunk, generation, output_protocol)
+    request = _chunk_request(task, chunk, generation, output_protocol, table_input)
     if table_input is not None:
-        from .table_routes import build_route_request
-        request = build_route_request("A", task.model_dump(mode="json"), table_input, chunk_id=chunk.chunk_id)
-        request = request.model_copy(update={"generation": generation})
         format_retries = 0  # Table records are isolated, never regenerated or rewritten.
     first_attempt = 1
     if session is not None and table_input is None:
@@ -427,8 +157,6 @@ def _validated_response(
             if trace is not None:
                 trace.event("format_retry", "resumed", chunk_id=chunk.chunk_id, format_attempt=first_attempt)
     responses = []
-    allowed_keys = {name for record in task.record_types.values() for name in (*record.fields, *record.measurement_groups)}
-    allowed_keys.update({"values", "quotes", "measurements", "context_quote", "value_text", "unit_text", "unit_quote"})
     for format_attempt in range(first_attempt, max(first_attempt, format_retries + 1) + 1):
         if session is not None:
             session.reserve(chunk.chunk_id, format_attempt=format_attempt)
@@ -436,35 +164,18 @@ def _validated_response(
             if callable(artifact_factory):
                 request = request.model_copy(update={"artifact_id": artifact_factory(chunk.chunk_id, format_attempt)})
         stem = request.artifact_stem
-        if trace is not None:
-            trace.event("model_request", "started", chunk_id=chunk.chunk_id, format_attempt=format_attempt)
-            prepare = getattr(backend, "prepare_payload", None)
-            request_kind = "http_json_body" if callable(prepare) else "extraction_request"
-            payload = prepare(request) if callable(prepare) else request.model_dump(mode="json")
-            request_path = f"requests/{stem}.request.json"
-            trace.write_json(request_path, payload)
-            trace.describe_artifact(request_path, request_kind)
-            trace.event("model_request", "prepared", chunk_id=chunk.chunk_id, format_attempt=format_attempt,
-                        kind=request_kind, artifact=request_path)
-            trace.write_text(f"prompts/{stem}.system.txt", request.messages[0]["content"])
-            trace.write_json(f"prompts/{stem}.task.json", task.model_dump(mode="json"))
-            trace.write_text(f"prompts/{stem}.source.txt", chunk.text)
-            for suffix, role in (("system.txt", "system_prompt"), ("task.json", "task_specification"),
-                                 ("source.txt", "source_chunk")):
-                trace.describe_artifact(f"prompts/{stem}.{suffix}", role)
+        outgoing = prepare_call(trace, task, chunk, backend, request)
         # HTTP, envelope, refusal and truncation failures do not trigger a format retry.
         try:
-            response = yield backend, request
+            response = yield backend, outgoing
         except BackendError as exc:
-            if call_counts is not None:
-                call_counts["attempts"] += exc.attempts
-                metadata = getattr(exc, "response_metadata", None)
-                if metadata is not None:
-                    call_counts["responses"] += 1
-                    for name, count in (metadata.get("usage") or {}).items():
-                        call_counts["usage"][name] = call_counts["usage"].get(name, 0) + count
+            record_request_error(exc, backend, trace, request, call_counts)
             if session is not None:
                 session.backend_failed(exc)
+            if (isinstance(exc, InvalidResponseError) and exc.code == "truncated_response"
+                    and table_input is None and exc.truncated_artifact == f"responses/{stem}.txt"):
+                from .truncated_prose import inspect_prefix
+                inspect_prefix(trace, session, task, chunk, stem, output_protocol)
             if trace is not None and format_attempt > 1:
                 failed_stage = trace.stage
                 trace.event("format_retry", "failed", chunk_id=chunk.chunk_id,
@@ -472,64 +183,15 @@ def _validated_response(
                 trace.stage = failed_stage
             raise
         responses.append(response)
-        if call_counts is not None:
-            call_counts["attempts"] += response.attempts
-            call_counts["responses"] += 1
-            for name, count in response.usage.items():
-                call_counts["usage"][name] = call_counts["usage"].get(name, 0) + count
         if session is not None:
             session.observe(response)
-        if trace is not None:
-            trace.write_text(f"responses/{stem}.txt", response.text)
-            trace.write_json(f"responses/{stem}.meta.json", {
-                "model": response.model, "attempts": response.attempts,
-                "usage": response.usage, "elapsed_seconds": response.elapsed_seconds,
-                "format_attempt": format_attempt,
-                "finish_reason": response.finish_reason, "request_id": response.request_id,
-                "reported_model": response.reported_model,
-            })
-            trace.describe_artifact(f"responses/{stem}.meta.json", "response_metadata")
-            trace.describe_artifact(f"responses/{stem}.txt", "model_output_text")
-            compliance_path = f"schema/{stem}.compliance.json"
-            if trace.directory is None or not (trace.directory / compliance_path).exists():
-                trace.write_json(compliance_path, assess_schema_compliance(
-                    response.text, request.output_schema, getattr(backend, "structured_output", "off")))
-                trace.describe_artifact(compliance_path, "requested_schema_compliance")
-            trace.event("model_response", "completed", chunk_id=chunk.chunk_id,
-                        format_attempt=format_attempt, attempts=response.attempts,
-                        usage=response.usage, elapsed_seconds=response.elapsed_seconds)
-            trace.event("validation", "started", chunk_id=chunk.chunk_id, format_attempt=format_attempt)
-        # Custom adapters can return normalized finish metadata themselves.
-        # Never parse a partial completion, even if its prefix is valid JSON.
-        if response.finish_reason not in (None, "stop"):
-            if trace is not None:
-                trace.stage = "model_response"
-            raise InvalidResponseError("The model completion did not finish normally.",
-                                       attempts=response.attempts,
-                                       response_metadata={"finish_reason": response.finish_reason},
-                                       code="truncated_response" if response.finish_reason == "length" else "invalid_response")
+        record_response(response, backend, trace, request, call_counts)
+        if response.finish_reason == "length" and table_input is None:
+            from .truncated_prose import inspect_prefix
+            inspect_prefix(trace, session, task, chunk, stem, output_protocol)
+        check_completion(response, trace)
         try:
-            if table_input is not None:
-                raw = _parse_table_response(response.text, task=task, trace=trace, chunk_id=chunk.chunk_id, artifact_stem=stem)
-                from .table_windows import filter_window_records
-                raw = filter_window_records(raw, table_input, task)
-                if trace is not None:
-                    trace.write_json(f"tables/{chunk.chunk_id}/parsed.json", raw)
-                    table_status = ("partial_format_error" if raw["records"] else "format_error") if raw["rejections"] else "passed"
-                    trace.event("validation", table_status,
-                                chunk_id=chunk.chunk_id, record_count=len(raw["records"]),
-                                rejected_count=len(raw["rejections"]))
-                if session is not None:
-                    session.complete(chunk.chunk_id, response)
-                return raw, responses
-            raw = _parse_response(response.text, trace=trace, chunk_id=chunk.chunk_id,
-                                  format_attempt=format_attempt, allowed_keys=allowed_keys, output_protocol=output_protocol,
-                                  artifact_stem=stem, row_relation_protocol=task.row_relation_protocol)
-            if trace is not None:
-                trace.event("validation", "json_parsed", chunk_id=chunk.chunk_id,
-                            format_attempt=format_attempt, record_count=len(raw.records))
-            _check_task_records(raw, task, trace=trace, chunk_id=chunk.chunk_id,
-                                format_attempt=format_attempt, output_protocol=output_protocol, artifact_stem=stem)
+            raw = parse_chunk_response(response, request, task, chunk, trace, table_input)
         except InvalidResponseError as exc:
             if table_input is not None:
                 raise
@@ -552,32 +214,10 @@ def _validated_response(
                 trace.event("format_retry", "retry", chunk_id=chunk.chunk_id,
                             format_attempt=request.format_attempt, details=exc.validation_artifact)
             continue
-        if trace is not None:
-            trace.write_json(f"normalized/{stem}.json", {
-                "output_protocol": output_protocol, "kind": "decoded_internal_records",
-                "response": raw.model_dump(mode="json", exclude_unset=True),
-            })
-            trace.describe_artifact(f"normalized/{stem}.json", "decoded_internal_records")
-            trace.event("validation", "passed", chunk_id=chunk.chunk_id, format_attempt=format_attempt)
-            if format_attempt > 1:
-                trace.event("format_retry", "succeeded", chunk_id=chunk.chunk_id, format_attempt=format_attempt)
         if session is not None:
             session.complete(chunk.chunk_id, response)
         return raw, responses
     raise AssertionError("Unreachable format retry state")  # pragma: no cover
-
-
-def _parse_table_response(text: str, *, task, trace=None, chunk_id=None, artifact_stem=None) -> dict:
-    from .table_routes import parse_route_response_partial
-    try:
-        return parse_route_response_partial("A", text, row_relations=task.row_relation_protocol,
-                                            source_statements=bool(task.statement_protocol), subject_layout=task.subject_layout)
-    except ValueError as exc:
-        artifact = f"validation/{artifact_stem or chunk_id}.errors.json" if trace is not None else None
-        if trace is not None:
-            trace.write_json(artifact, {"phase": "table_parse", "message": str(exc)})
-        raise InvalidResponseError("Table response is not a complete valid JSON envelope; no records were salvaged.",
-                                   validation_artifact=artifact) from exc
 
 
 def _validate_cached_responses(task: TaskSpec, session: ExecutionSession, table_inputs: dict | None = None) -> dict:
@@ -634,7 +274,7 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
                           trace: RunTrace | None, format_retries: int, generation: GenerationOptions,
                           session: ExecutionSession | None, table_inputs: dict,
                           coverage_checks: dict, chunk_failures: list, call_counts: dict | None,
-                          resume_analysis: bool = False):
+                          resume_analysis: bool = False, keep_completed: bool = False):
     from .backends import ReplayBackend
     from .document_routing import fallback_table_id
     positional_replay = isinstance(backend, ReplayBackend)
@@ -661,21 +301,41 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
             return (chunk, raw, responses), ()
 
         yield from dispatch_chunks(by_id, read_plain, record_failure, positional_replay=positional_replay,
-                                   isolate_inline=fallback_table_id)
+                                   isolate_inline=fallback_table_id, keep_completed=keep_completed)
         return
     # Validate ALL reused content before making any new call, even when an
     # earlier pending leaf precedes a damaged cached leaf in document order.
     checked = _validate_cached_responses(task, session, table_inputs)
+    replacement = session.transport_retry
     session.event("started", **session.summary())
+
+    def split_leaf(key):
+        children = session.subdivide(key)
+        if key in table_inputs:
+            from .document_routing import table_input_for_chunk
+            for child in children:
+                table_inputs[child] = table_input_for_chunk(session.text, session.chunks[child], session.structure)
+                if trace is not None:
+                    trace.write_json(f"tables/{child}/input.json", table_inputs[child])
+        return children
+
+    if replacement and replacement.split:
+        split_leaf(replacement.chunk_id)
 
     def read_leaf(key):
         chunk = session.chunks[key]
         node = session.state.nodes[key]
-        if node.parallel_unconfirmed:
+        selected = replacement is not None and replacement.allows(key)
+        if node.parallel_unconfirmed and not selected:
             record_failure(key, BackendError("A previous submission has no confirmed outcome.",
                                              attempts=0, code="outcome_unknown"))
             return None, ()
-        if (fallback_table_id(key) and node.status == "failed" and node.calls and not node.parallel_not_sent
+        if replacement is not None and not selected and key not in checked:
+            if node.status != "quarantined":
+                record_failure(key, BackendError("Unrelated work retained during targeted transport recovery.",
+                                                 attempts=0, code=node.error_code or "not_selected"))
+            return None, ()
+        if (not selected and fallback_table_id(key) and node.status == "failed" and node.calls and not node.parallel_not_sent
                 and node.error_code not in {"truncated_response", "call_budget_exhausted"}):
             record_failure(key, BackendError("Retaining the previous review-only table failure.",
                                              attempts=0, code=node.error_code))
@@ -698,7 +358,7 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
                     trace.stage = "model_response"
                 raise InvalidResponseError("Resume the saved truncated chunk by subdivision when possible.",
                                            attempts=0, code="truncated_response")
-            if (key in table_inputs and session.state.nodes[key].calls and not session.table_retry_allowed(key)
+            if (not selected and key in table_inputs and session.state.nodes[key].calls and not session.table_retry_allowed(key)
                     and not session.state.nodes[key].parallel_not_sent):
                 raise InvalidResponseError("This table already has a failed or interrupted reservation. Inspect its saved response; resume will not resend it.",
                                            attempts=0, code="table_call_already_reserved")
@@ -706,7 +366,7 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
                 raw, responses = yield from _validated_automatic_response(task, chunk, backend, trace, session,
                                                                          table_input=table_inputs.get(key))
             else:
-                raw, responses = yield from _validated_response(task, chunk, backend, trace, format_retries,
+                raw, responses = yield from _validated_response(task, chunk, backend, trace, 0 if selected else format_retries,
                                                                generation, session, table_input=table_inputs.get(key))
         except Exception as exc:
             failed_stage = trace.stage if trace is not None else None
@@ -722,16 +382,9 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
                     return None, children
                 if node.status == "quarantined":
                     return None, ()
-            if isinstance(exc, BackendError) and exc.code == "truncated_response":
-                children = session.subdivide(key)
+            if (not selected or replacement.split) and isinstance(exc, BackendError) and exc.code == "truncated_response":
+                children = split_leaf(key)
                 if children:
-                    if key in table_inputs:
-                        from .document_routing import table_input_for_chunk
-                        for child_id in children:
-                            table_inputs[child_id] = table_input_for_chunk(
-                                session.text, session.chunks[child_id], session.structure)
-                            if trace is not None:
-                                trace.write_json(f"tables/{child_id}/input.json", table_inputs[child_id])
                     return None, children
                 if trace is not None:
                     trace.stage = failed_stage
@@ -749,10 +402,10 @@ def _responses_for_chunks(task: TaskSpec, chunks: list[DocumentChunk], backend: 
     gap_keys = session.resumed_prose_gaps
     for group in ([key for key in keys if key not in gap_keys], [key for key in keys if key in gap_keys]):
         yield from dispatch_chunks(group, read_leaf, record_failure, positional_replay=positional_replay,
-                                   isolate_inline=fallback_table_id)
+                                   isolate_inline=fallback_table_id, keep_completed=keep_completed)
     if table_inputs and task.input_materials and coverage_checks is not None:
         yield from _reread_table_gaps(task, session, checked, table_inputs, backend, trace, generation,
-                                      coverage_checks, resume_analysis, record_failure)
+                                      coverage_checks, resume_analysis or replacement is not None, record_failure)
     session.save()
     session.event("finished", **session.summary())
 
@@ -945,33 +598,9 @@ def configure_observation_task(task, *, row_subject=None, dataset_row_subject=No
         previous = _checkpoint_path(resume_from).parent.parent / "task.json"
         if previous.is_file():
             saved = load_task(previous)
-    if observation_protocol is None and row_relation_evidence is None:
-        if task.statement_protocol and (task.row_subject or dataset_row_subject):
-            return task.model_copy(update={"row_subject": task.row_subject or dataset_row_subject,
-                                           "row_relation_protocol": ("explanation-v1" if task.statement_protocol == "source-v2"
-                                                                     else "evidence-v1")})
-        if task.statement_protocol or task.row_relation_protocol:
-            return task
-        if resume_from:
-            if saved is not None:
-                if saved.statement_protocol and not task.row_subject and dataset_row_subject:
-                    task = task.model_copy(update={"row_subject": dataset_row_subject})
-                return task.model_copy(update={"statement_protocol": saved.statement_protocol, "subject_layout": saved.subject_layout,
-                                               "row_relation_protocol": saved.row_relation_protocol})
-            return task
-    modern = observation_protocol in ("source-v1", "source-v2") or (
-        observation_protocol is None and row_relation_evidence is None and not replay)
-    if modern and not task.row_subject and dataset_row_subject:
-        task = task.model_copy(update={"row_subject": dataset_row_subject})
-    relations = bool(row_relation_evidence) or (modern and task.row_subject is not None)
-    statement_protocol = (observation_protocol or "source-v2") if modern else None
-    relation_protocol = "explanation-v1" if statement_protocol == "source-v2" else "evidence-v1"
-    layout = "concrete-v1" if statement_protocol == "source-v2" else None
-    if saved is not None and saved.statement_protocol == statement_protocol and task.subject_layout is None:
-        layout = saved.subject_layout
-    return task.model_copy(update={"statement_protocol": statement_protocol,
-                                   "subject_layout": layout,
-                                   "row_relation_protocol": relation_protocol if relations else None})
+    return observation_protocol_task(
+        task, dataset_row_subject=dataset_row_subject, observation_protocol=observation_protocol,
+        row_relation_evidence=row_relation_evidence, replay=replay, resuming=bool(resume_from), saved=saved)
 
 
 @parallel_inputs
@@ -1016,12 +645,15 @@ def extract(
     context: ContextOptions | None = None,
     table_mode: str = "auto",
     retry_tables: bool = False,
+    retry_unknown_chunk: str | None = None,
+    split_unknown_table: str | None = None,
     retry_prose_syntax: bool = False,
     table_subject: str | None = None,
     row_relation_evidence: bool | None = None,
     observation_protocol: str | None = None,
     prepare_field_types: bool | None = None,
     max_analysis_calls: int = 12,
+    recovery_call_limit: int | None = None,
     analysis_max_steps: int = 4,
     analysis_input_budget: int = 48000,
     analysis_resume_from: str | Path | None = None,
@@ -1072,6 +704,11 @@ def extract(
     binds unchanged observations to source-supported objects. Describe what one
     table row represents. Its separate cumulative ``max_analysis_calls`` budget
     includes decisions and model-requested search/read steps; no hidden HTTP retries.
+    On a fresh run, an explicit ``recovery_call_limit`` pools the initial
+    extraction and analysis allocations and any additional reread allowance.
+    Truncation splits and format regenerations can displace unread primary
+    work into the pool. The combined limit must cover
+    both initial allocations and preserves up to one full verification job.
     ``analysis_max_steps`` limits each verification job. ``analysis_input_budget``
     bounds serialized model-request UTF-8 bytes, not tokens; source passages are
     read on demand instead of repeatedly sending the whole document.
@@ -1084,6 +721,10 @@ def extract(
     ``result.analysis`` and saved analysis tables are model proposals, not expert
     acceptance. Simple tasks are required. Original extraction JSON and checkpoint
     formats are unchanged; historical analysis checkpoints keep their old policy.
+    On resume, retry_unknown_chunk authorizes at most one potentially duplicate
+    charge for the named lost response. Other uncached work remains pending.
+    Alternatively, split_unknown_table authorizes smaller table requests
+    within the explicit remaining limit, without resending the parent.
     The resulting frozen observations are also assembled offline in
     ``result.dataset``. ``dataset_options`` may specify identity_fields, subject_label_field,
     row_subject and field_policies. An output directory includes both CSV views
@@ -1092,6 +733,12 @@ def extract(
     if recover_format_from is not None and resume_from is not None:
         raise ConfigurationError("Choose either recover_format_from or resume_from.")
     prior = resume_from or recover_format_from
+    targeted = retry_unknown_chunk is not None or split_unknown_table is not None
+    if targeted and backend_identity is not None:
+        raise ConfigurationError("Transport replacement requires automatic endpoint identity, without backend_identity.")
+    if targeted and (resume_from is None or retry_tables or retry_prose_syntax or retry_analysis_jobs
+                     or recovery_call_limit is not None or (retry_unknown_chunk is not None and split_unknown_table is not None)):
+        raise ConfigurationError("A targeted transport replacement requires resume_from without other retries.")
     if prior is not None and trace is not None and trace.directory is not None:
         check_resume_paths(prior, [trace.directory])
     console = None
@@ -1178,6 +825,13 @@ def extract(
             if not isinstance(execution, ExecutionOptions):
                 raise ConfigurationError("execution must be an ExecutionOptions instance.")
             execution = ExecutionOptions.model_validate(execution.model_dump())
+        recovery_allowance = 0
+        if recovery_call_limit is not None:
+            if prior is not None or table_subject is None or execution is None or execution.max_model_calls is None:
+                raise ConfigurationError("recovery_call_limit requires a fresh run with table_subject and explicit max_model_calls.")
+            if type(recovery_call_limit) is not int or recovery_call_limit < execution.max_model_calls + max_analysis_calls:
+                raise ConfigurationError("recovery_call_limit must cover both initial generation budgets.")
+            recovery_allowance = recovery_call_limit - execution.max_model_calls - min(max_analysis_calls, analysis_max_steps)
         if prior is not None and output_dir is None and (trace is None or trace.directory is None):
             raise ConfigurationError("Resuming extraction needs a new output_dir or persistent RunTrace directory.")
         if type(format_retries) is not int or format_retries not in (0, 1):
@@ -1237,6 +891,7 @@ def extract(
                 analysis_resume_from=analysis_resume_from, backend_identity=backend_identity,
                 max_steps=analysis_max_steps, input_budget=analysis_input_budget,
                 format_retries=format_retries, retry_failed_jobs=retry_analysis_jobs,
+                replay_only=targeted,
             ) is not None
         if preparation_receipt is not None and trace is not None:
             trace.write_json("field-preparation.json", preparation_receipt, atomic=True)
@@ -1252,10 +907,14 @@ def extract(
             trace=trace, format_retries=format_retries, generation=options,
             execution=execution, resume_from=resume_from, backend_identity=backend_identity, context=context,
             table_mode=table_mode, retry_tables=retry_tables, retry_prose_syntax=retry_prose_syntax, execution_summary=execution_summary,
+            recovery_allowance=recovery_allowance, retry_unknown_chunk=retry_unknown_chunk,
+            split_unknown_table=split_unknown_table,
             resume_analysis=resume_analysis, recover_format_from=recover_format_from,
+            keep_completed=table_subject is not None,
         )
-        can_verify = (not result.prose_gaps and not result.chunk_failures or
-                      only_table_fallback_failures(result.format_status, result.chunk_failures, result.prose_gaps))
+        can_verify = (not result.prose_gaps and not result.chunk_failures
+                      or only_table_fallback_failures(result.format_status, result.chunk_failures, result.prose_gaps)
+                      or bool(result.candidates) or any(t.candidates for t in result.table_results))
         if table_subject is not None and can_verify:
             from .analysis import build_analysis
 
@@ -1268,6 +927,13 @@ def extract(
                 prior = _checkpoint_path(resume_from).parent.parent / "analysis/checkpoint.json"
                 if prior.is_file():
                     prior_analysis = prior
+            recovery = None
+            if recovery_call_limit is not None:
+                prepared = preparation_receipt["calls_reserved"] if preparation_receipt else 0
+                charged = execution_summary["calls_reserved"]
+                recovery = {"combined_limit": recovery_call_limit, "preparation_reserved": prepared,
+                            "extraction_borrowed": max(0, charged - execution.max_model_calls)}
+                max_analysis_calls = min(max_analysis_calls, recovery_call_limit - prepared - charged)
             result.analysis = build_analysis(
                 text.text if isinstance(text, Document) else text, result,
                 table_subject=table_subject, backend=backend, generation=options,
@@ -1275,6 +941,8 @@ def extract(
                 label_field=(dataset_options or {}).get("subject_label_field"),
                 backend_identity=backend_identity,
                 extraction_reserved=execution_summary.get("calls_reserved"),
+                **({"recovery": recovery} if recovery is not None else {}),
+                **({"replay_only": True} if targeted else {}),
                 max_steps=analysis_max_steps, input_budget=analysis_input_budget,
                 format_retries=format_retries, retry_failed_jobs=retry_analysis_jobs,
             )
@@ -1320,7 +988,7 @@ def check_analysis_resume(text, task, *, backend, generation, table_subject, max
                           resume_from=None, analysis_resume_from=None,
                           backend_identity=None, extraction_reserved=None,
                           max_steps=4, input_budget=48000, format_retries=0, retry_failed_jobs=None,
-                          label_field=None):
+                          label_field=None, replay_only=False):
     """Check the analysis cache alongside an already validated extraction resume."""
     from .analysis import build_analysis
     from .execution import _checkpoint_path
@@ -1343,7 +1011,7 @@ def check_analysis_resume(text, task, *, backend, generation, table_subject, max
         raise ConfigurationError("Analysis resume task differs from the extraction snapshot.")
     return build_analysis(text, saved, table_subject=table_subject, backend=backend,
                           generation=generation, max_calls=max_calls, resume_from=prior,
-                          backend_identity=backend_identity, check_only=True,
+                          backend_identity=backend_identity, check_only=True, replay_only=replay_only,
                           label_field=label_field,
                           extraction_reserved=extraction_reserved,
                           max_steps=max_steps, input_budget=input_budget,
@@ -1370,58 +1038,21 @@ def _extract(
     retry_tables: bool = False,
     retry_prose_syntax: bool = False,
     resume_analysis: bool = False,
+    keep_completed: bool = False,
     execution_summary: dict | None = None,
+    recovery_allowance: int = 0,
+    retry_unknown_chunk: str | None = None,
+    split_unknown_table: str | None = None,
 ) -> ExtractionResult:
-    started = time.perf_counter()
-    output_protocol = output_protocol_for_backend(backend)
-    if trace is not None:
-        trace.write_json("output-protocol.json", {"output_protocol": output_protocol,
-                         "legacy_offline_replay": output_protocol == "native-v1"})
-    mode = getattr(backend, "mode", "replay" if backend.name == "replay" else "live")
-    if mode not in ("live", "replay"):
-        raise ConfigurationError("Backend mode must be 'live' or 'replay'.")
-    if trace is not None:
-        trace.event("document", "started")
-    if isinstance(text, Document):
-        document = Document.model_validate(text.model_dump())
-        if source_name is not None and source_name != document.source_name:
-            raise ValueError("source_name must agree with the supplied Document")
-        source_name = document.source_name
-        text = document.text
-    elif isinstance(text, str):
-        document = Document.from_text(
-            text, source_name=source_name,
-            representation="text/markdown" if source_name and source_name.lower().endswith(".md") else "text/plain",
-        )
-    else:
-        raise TypeError("text must be a string or Document")
+    run = ExtractionRun(text, task, backend, trace, source_name=source_name, table_mode=table_mode)
+    text, source_name, spec = run.document.text, run.document.source_name, run.task
     context = context or ContextOptions()
-    from .structure import build_structure
-    from .document_routing import fallback_table_id, table_fallbacks
-    structure = document.structure or build_structure(text)
-    fallback_metadata = table_fallbacks(structure, table_mode)
-    if trace is not None and fallback_metadata:
-        trace.record_table_fallbacks(fallback_metadata)
-    fallback_tables = {item["table_id"]: dict(item, candidates=[]) for item in fallback_metadata}
-    chunk_structure = structure if document.structure is not None or context.mode != "none" else None
-    routed_tables = table_mode == "auto" and bool(structure.tables)
-    if routed_tables:
-        chunk_structure = structure
+    chunk_structure = run.structure if run.document.structure or context.mode != "none" or run.routed_tables else None
     if trace is not None:
-        trace.write_json("document.json", document.model_dump(mode="json"))
-        trace.event("document", "completed", character_count=len(text), document_id=document.document_id)
-        trace.event("configuration", "task_validation_started")
-    try:
-        spec = task if isinstance(task, TaskSpec) else TaskSpec.model_validate(task)
-    except (ValidationError, TypeError) as exc:
-        raise TaskValidationError("Task does not match the task specification contract") from exc
-    if trace is not None:
-        trace.write_json("task.json", spec.model_dump(mode="json"))
-        trace.event("configuration", "task_ready", **task_summary(spec))
         trace.event("chunking", "started", max_chunk_chars=max_chunk_chars, table_rows_per_chunk=table_rows_per_chunk)
     session = None
     automatic = isinstance(backend, AutomaticBackend)
-    if execution is None and (automatic or routed_tables or spec.statement_protocol == "source-v2" and format_retries):
+    if execution is None and (automatic or run.routed_tables or spec.statement_protocol == "source-v2" and format_retries):
         execution = ExecutionOptions()
     if execution is not None:
         prepare = prepare_execution
@@ -1439,53 +1070,24 @@ def _extract(
                                     table_mode=table_mode, retry_tables=retry_tables,
                                     **({"retry_prose_syntax": True} if retry_prose_syntax else {}),
                                     **({"recover_format_from": recover_format_from} if recover_format_from is not None else {}))
+        session.recovery_allowance = recovery_allowance
         chunks = [session.chunks[key] for key in session.state.roots]
     else:
         chunks = chunk_document(text, max_chars=max_chunk_chars, table_rows_per_chunk=table_rows_per_chunk,
                                 context=context, structure=chunk_structure)
-    table_inputs = {}
-    if routed_tables:
-        from .document_routing import table_input_for_chunk
-        table_chunks = session.chunks.values() if session is not None else chunks
-        table_inputs = {chunk.chunk_id: value for chunk in table_chunks
-                        if (value := table_input_for_chunk(text, chunk, structure)) is not None}
-        if trace is not None:
-            trace.write_json("table-routing.json", {"mode": table_mode, "route": "A",
-                             "table_chunks": list(table_inputs), "processing_policy": "observe_only"})
-            for key, value in table_inputs.items():
-                trace.write_json(f"tables/{key}/input.json", value)
-    coverage = coverage_report(text, chunks, max_chars=max_chunk_chars)
-    if trace is not None:
-        trace.write_json("structure.json", structure.model_dump(mode="json"))
-        trace.write_json("coverage.json", {"stage": "initial", **coverage})
-        trace.write_json("context-policy.json", context.model_dump(mode="json"))
-        trace.write_json("chunk_plan.json", {"chunks": [
-            {"chunk_id": chunk.chunk_id, "character_count": len(chunk.text),
-             "character_target_exceeded": len(chunk.text) > max_chunk_chars,
-             "body_segments": [s.model_dump() for s in chunk.body_segments],
-             "context_segments": [s.model_dump() for s in chunk.context_segments],
-             "segments": [segment.model_dump() for segment in chunk.segments]}
-            for chunk in chunks
-        ]})
-        trace.event("chunking", "completed", chunk_count=len(session.leaves()) if session else len(chunks),
-                    oversized_chunks=sum(len(chunk.text) > max_chunk_chars for chunk in chunks))
-    source_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    candidates: list[Candidate] = []
-    table_results: list[TableExtractionResult] = []
-    review: list[ReviewItem] = []
-    # Deduplicate only when all reported values have an exact original span.
-    # Unlocated/ambiguous candidates retain their chunk and occurrence identity.
-    dedup: dict[str, Candidate] = {}
-    response_count = 0
-    request_attempts = 0
-    usage: dict[str, int] = {}
-    model: str | None = None
+    run.route_tables(session.chunks.values() if session is not None else chunks)
+    table_inputs = run.table_inputs
+    if retry_unknown_chunk is not None or split_unknown_table is not None:
+        from .transport_recovery import plan_retry
+        session.transport_retry = plan_retry(session, retry_unknown_chunk or split_unknown_table, backend,
+                                             generation, table_inputs, split=split_unknown_table is not None)
+    run.validate_plan(chunks, context, max_chunk_chars, leaf_count=len(session.leaves()) if session else None)
     coverage_checks = {}
-    chunk_failures = []
-    call_counts = {"attempts": 0, "responses": 0, "usage": {}} if session is None else None
-    processed = _responses_for_chunks(spec, chunks, backend, trace, format_retries, generation, session,
-                                      table_inputs=table_inputs, coverage_checks=coverage_checks,
-                                      chunk_failures=chunk_failures, call_counts=call_counts, resume_analysis=resume_analysis)
+    chunk_failures = run.chunk_failures
+    processed = _responses_for_chunks(
+        spec, chunks, backend, trace, format_retries, generation, session, table_inputs=table_inputs,
+        coverage_checks=coverage_checks, chunk_failures=chunk_failures, call_counts=None if session else run.counts,
+        resume_analysis=resume_analysis, keep_completed=keep_completed)
     if current_run() is not None or session is not None and session.processing_order() != session.leaves():
         # Retries are requested last. Keep candidate IDs and deduplication in source
         # order, including on the next resume when every response may be cached.
@@ -1495,215 +1097,13 @@ def _extract(
         processed = sorted(completed, key=lambda item: order.get(item[0].chunk_id, len(order)))
         chunk_failures.sort(key=lambda item: order.get(item["chunk_id"], len(order)))
     for chunk, raw, responses in processed:
-        response_count += len(responses)
-        for response in responses:
-            request_attempts += response.attempts
-            model = response.model or model
-            for name, count in response.usage.items():
-                usage[name] = usage.get(name, 0) + count
-        if chunk.chunk_id in table_inputs:
-            from .table_routes import evaluate_route
-            table_input = table_inputs[chunk.chunk_id]
-            evaluation = evaluate_route("A", raw, table_input, spec.model_dump(mode="json"))
-            table_result = TableExtractionResult(
-                table_id=table_input["table_id"], chunk_id=chunk.chunk_id, status=evaluation["status"],
-                candidates=evaluation["candidates"], evidence=evaluation["evidence"], issues=evaluation["issues"],
-                rejections=raw["rejections"], parsed=raw, response=responses[-1],
-            )
-            table_results.append(table_result)
-            if trace is not None:
-                trace.write_json(f"tables/{chunk.chunk_id}/results.json", table_result.model_dump(mode="json"))
-                trace.event("table", "completed", chunk_id=chunk.chunk_id, status=table_result.status,
-                            candidate_count=len(table_result.candidates), rejected_count=len(table_result.rejections))
-            continue
-        fallback = fallback_tables.get(fallback_table_id(chunk.chunk_id))
-        for ordinal, record in enumerate(raw.records):
-            if trace is not None:
-                trace.event("validation", "record_started", chunk_id=chunk.chunk_id, ordinal=ordinal)
-            record_spec = spec.record_types[record.record_type]
-            fields: dict[str, FieldValue] = {}
-            checks = [CheckResult(code="schema_passed", passed=True)]
-            pending: list[tuple[str, str | None, str, str]] = []
-            for name, raw_field in record.fields.items():
-                if trace is not None:
-                    trace.event("validation", "field_started", chunk_id=chunk.chunk_id, ordinal=ordinal, field=name)
-                evidence = _ground_quote(text, chunk, raw_field.quote, normalize=True, structure=structure)
-                if trace is not None:
-                    trace.event("grounding", "field_checked", chunk_id=chunk.chunk_id, ordinal=ordinal,
-                                field=name, status=evidence.status, matches=len(evidence.matches))
-                fields[name] = FieldValue(value=raw_field.value, evidence=evidence)
-                if not is_missing(raw_field.value):
-                    checks.append(CheckResult(code="evidence_matched", passed=evidence.status == "matched", field=name))
-                if not is_missing(raw_field.value) and evidence.status != "matched":
-                    pending.append((
-                        f"evidence_{evidence.status}", name,
-                        "Evidence could not be located uniquely in this chunk's original source segments.", "review",
-                    ))
-            expected = {
-                name for name, field in record_spec.fields.items() if field.required
-            } | set(record_spec.identity_fields) | set(record_spec.condition_fields)
-            expected.update(name for name, field in record_spec.fields.items() if rule_matches(field.required_when, fields))
-            field_status = {}
-            for name, field_spec in record_spec.fields.items():
-                empty = name not in fields or is_missing(fields[name].value)
-                inapplicable = rule_matches(field_spec.not_applicable_when, fields)
-                if not empty:
-                    field_status[name] = "reported"
-                elif name in expected:
-                    field_status[name] = "required_missing"
-                    checks.append(CheckResult(code="required_field_present", passed=False, field=name))
-                    pending.append(("missing_required_field", name, "A required identity, condition, or task field is missing.", "review"))
-                elif inapplicable:
-                    field_status[name] = "not_applicable"
-                else:
-                    field_status[name] = "not_reported"
-                    pending.append(("missing_value", name, "The model did not report this optional field; this does not establish absence in the source.", "info"))
-            measurements = {}
-            for name, measurement_spec in record_spec.measurement_groups.items():
-                if name not in record.measurements:
-                    pending.append(("measurement_missing", measurement_spec.value_field,
-                                    "The configured measurement group was not supplied; no token positions were inferred.", "review"))
-                    continue
-                measurement = check_measurement(text, chunk, record.measurements[name], measurement_spec, fields,
-                                                schema_version="0.4", normalize=True, structure=structure)
-                measurements[name] = measurement
-                for code in measurement.issues:
-                    pending.append((code, measurement_spec.value_field,
-                                    f"Measurement group {name} failed a mechanical check; inspect its context and token evidence.", "review"))
-            if not any(not is_missing(field.value) for field in fields.values()):
-                pending.append(("empty_record", None, "The record contains no extracted fields.", "review"))
-            if spec.statement_protocol == "source-v2":
-                from .value_location import conflicting_coded_owner
-                rival = conflicting_coded_owner(text, fields, chunk)
-                if rival:
-                    checks.append(CheckResult(code="value_owner_conflict", field="entity", passed=False))
-                    pending.append(("value_owner_conflict", "entity",
-                                    f"The cited value statement names {rival} as a competing owner; verify direct ownership.", "review"))
-            body_anchor = True
-            if chunk.context_policy is not None and chunk.context_policy.mode != "none":
-                if spec.statement_protocol == "source-v2":
-                    location = _value_body_location(text, fields.get("value"), chunk)
-                    body_anchor = location == "body"
-                    if location == "context":
-                        checks.append(CheckResult(code="value_only_in_context", field="value", passed=False))
-                    if not body_anchor:
-                        message = ("The cited value occurs only in auxiliary source ranges." if location == "context"
-                                   else "The cited value could not be located in the owned body.")
-                        pending.append(("value_only_in_context" if location == "context" else "value_body_location_unverified",
-                                        "value", message, "review"))
-                else:
-                    eligible = set(fields) - set(record_spec.identity_fields) - set(record_spec.condition_fields)
-                    eligible = eligible or set(fields)
-                    body_anchor = any(
-                        not is_missing(fields[name].value) and any(
-                            body.start <= span.start and span.end <= body.end
-                            for span in [*fields[name].evidence.matches, *(item.span for item in fields[name].evidence.source_matches)]
-                            for body in chunk.body_segments)
-                        for name in eligible)
-                if measurements:
-                    body_anchor = body_anchor and all(any(
-                        body.start <= span.start and span.end <= body.end
-                        for span in measurement.value.matches for body in chunk.body_segments)
-                        for measurement in measurements.values())
-                checks.append(CheckResult(code="body_evidence", passed=body_anchor))
-                if not body_anchor and spec.statement_protocol != "source-v2":
-                    pending.append(("context_only_candidate", None,
-                                    "No observation evidence anchors this candidate in the owned body; auxiliary context is not an extraction target.", "review"))
-            stable_fields = {
-                name: value.model_dump() for name, value in sorted(fields.items())
-            }
-            identity: dict[str, Any] = {
-                "source": source_hash, "record_type": record.record_type, "fields": stable_fields,
-            }
-            if measurements:
-                identity["measurements"] = {name: group.model_dump() for name, group in sorted(measurements.items())}
-            can_dedup = can_ground_fields(fields)
-            if not can_dedup:
-                identity.update(chunk_id=chunk.chunk_id, ordinal=ordinal)
-            if can_dedup:
-                identifier = grounded_candidate_id(source_hash, record.record_type, fields, measurements)
-            else:
-                encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False, allow_nan=False)
-                identifier = "candidate-" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
-            shown = chunk.segments
-            if record._open_relation and chunk.context_policy and chunk.context_policy.mode != "none":
-                shown = [*chunk.body_segments, *(item.span for item in chunk.context_segments)]
-            receipts = locate_relation(record._open_relation or record.row_relation, (
-                (None, segment.start, text[segment.start:segment.end]) for segment in shown))
-            if fallback is None and can_dedup and identifier in dedup:
-                prior = dedup[identifier]
-                if prior.statement_basis != record.statement_basis:
-                    prior.statement_basis = "unknown"
-                if prior.reported_use != record.reported_use:
-                    prior.reported_use = "unspecified"
-                if prior.source_property != record.source_property:
-                    prior.source_property = None
-                if record.value_role is not None and prior.value_role != record.value_role:
-                    prior.value_role = "unknown" if prior.value_role is not None else record.value_role
-                if record.property_scope is not None and prior.property_scope != record.property_scope:
-                    prior.property_scope = "unknown" if prior.property_scope is not None else record.property_scope
-                prior.row_relations.extend(r for r in receipts if r not in prior.row_relations)
-                prior.row_relation_issues.extend(r for r in record._relation_issues if r not in prior.row_relation_issues)
-                if prior.name_handling != record.name_handling and record.name_handling is not None:
-                    prior.name_handling = "uncertain" if prior.name_handling else record.name_handling
-                for item in chunk.context_segments:
-                    passage = ContextPassage(role=item.role, span=item.span, quote=text[item.span.start:item.span.end])
-                    if passage not in prior.source_context:
-                        prior.source_context.append(passage)
-                if body_anchor and any(check.code == "body_evidence" and not check.passed for check in prior.checks):
-                    prior.checks = [check for check in prior.checks if check.code not in {"body_evidence", "value_only_in_context"}]
-                    prior.checks.append(CheckResult(code="body_evidence", passed=True))
-                    cleared = {"context_only_candidate", "value_only_in_context", "value_body_location_unverified"}
-                    review[:] = [item for item in review if not (item.candidate_id == identifier and item.code in cleared)]
-                    prior.needs_review = any(item.candidate_id == identifier and item.severity == "review" for item in review)
-                if chunk.chunk_id not in prior.chunk_ids:
-                    prior.chunk_ids.append(chunk.chunk_id)
-                if trace is not None:
-                    trace.event("deduplication", "merged", chunk_id=chunk.chunk_id, candidate_id=identifier)
-                continue
-            candidate = Candidate(
-                candidate_id=identifier, record_type=record.record_type, fields=fields,
-                name_handling=record.name_handling if task.row_subject else None,
-                row_relations=receipts, row_relation_issues=record._relation_issues,
-                statement_basis=record.statement_basis, reported_use=record.reported_use, source_property=record.source_property,
-                value_role=record.value_role, property_scope=record.property_scope,
-                chunk_ids=[chunk.chunk_id], checks=checks, needs_review=any(item[3] == "review" for item in pending),
-                field_status=field_status, measurements=measurements,
-                source_context=[ContextPassage(role=item.role, span=item.span, quote=text[item.span.start:item.span.end])
-                                for item in chunk.context_segments],
-            )
-            if fallback is not None:
-                candidate.needs_review = True
-                candidate.checks.append(CheckResult(code="valid_table_grid", passed=False))
-                fallback["candidates"].append(candidate.model_dump(mode="json"))
-                continue
-            candidates.append(candidate)
-            if can_dedup:
-                dedup[identifier] = candidate
-            review.extend(ReviewItem(candidate_id=identifier, code=code, field=field, message=message, severity=severity)
-                          for code, field, message, severity in pending)
-            if trace is not None:
-                trace.event("deduplication", "retained", chunk_id=chunk.chunk_id,
-                            candidate_id=identifier, needs_review=candidate.needs_review, review_count=sum(item[3] == "review" for item in pending))
-        if trace is not None:
-            chunk_candidates = [candidate for candidate in candidates if chunk.chunk_id in candidate.chunk_ids]
-            chunk_ids = {candidate.candidate_id for candidate in chunk_candidates}
-            chunk_reviews = [item for item in review if item.candidate_id in chunk_ids]
-            trace.write_json(f"candidates/{chunk.chunk_id}.json", {
-                "candidates": [candidate.model_dump(mode="json") for candidate in chunk_candidates],
-                "review": [item.model_dump(mode="json") for item in chunk_reviews],
-            })
-            trace.event("chunk", "completed", chunk_id=chunk.chunk_id,
-                        candidate_count=len(chunk_candidates), review_count=sum(item.severity == "review" for item in chunk_reviews),
-                        info_count=sum(item.severity == "info" for item in chunk_reviews))
-    for table_result in table_results:
+        for earlier in responses[:-1]:
+            run.model = earlier.model or run.model
+        run.add(chunk, raw, responses[-1])
+    for table_result in run.table_results:
         if table_result.chunk_id in coverage_checks:
             table_result.evidence["coverage_reread"] = coverage_checks[table_result.chunk_id]
-    if trace is not None:
-        trace.event("extraction", "completed", candidate_count=len(candidates) + sum(len(t.candidates) for t in table_results),
-                    table_count=len(table_results),
-                    review_count=sum(item.severity == "review" for item in review),
-                    info_count=sum(item.severity == "info" for item in review))
+    chunk_count = len(chunks) - len(chunk_failures)
     prose_gaps = session.summary().get("prose_gaps", []) if session is not None else []
     if session is not None:
         final_chunks = [session.chunks[key] for key in session.leaves()]
@@ -1718,38 +1118,10 @@ def _extract(
                 if chunk_failures:
                     final_coverage["chunk_failures"] = chunk_failures
             trace.write_json("coverage.json", {"stage": "final", **final_coverage})
-        response_count = session.state.response_count
-        request_attempts = session.state.request_attempts
-        usage = session.state.usage
-        model = session.state.model or model
-    provenance = session.provenance_dump() if automatic else {}
-    table_errors = any(table.rejections for table in table_results)
-    format_status = ("partial_format_error" if candidates or any(table.candidates for table in table_results)
-                     else "format_error") if table_errors else "complete"
-    if prose_gaps and not table_errors:
-        format_status = "partial_format_error" if session.cached else "format_error"
-    if chunk_failures:
-        format_status = "partial_execution" if response_count else "failed_execution"
-        if session is not None and not session.cached:
-            format_status = "failed_execution"
-    if call_counts is not None:
-        request_attempts = call_counts["attempts"]
-        response_count = call_counts["responses"]
-        usage = call_counts["usage"]
+        chunk_count = len(session.cached)
+        run.counts.update(attempts=session.state.request_attempts, responses=session.state.response_count,
+                          usage=session.state.usage)
+        run.model = session.state.model or run.model
     if execution_summary is not None:
-        execution_summary["calls_reserved"] = session.state.calls_used if session is not None else request_attempts
-    return ExtractionResult(
-        schema_version="0.6" if table_results else "0.5" if automatic else "0.4", task=spec,
-        source=SourceInfo(name=source_name, sha256=source_hash, character_count=len(text), document_id=document.document_id),
-        pdf_source=structure.pdf_source,
-        candidates=candidates, review=review, links=link_candidates(candidates, spec),
-        table_results=table_results, table_fallbacks=list(fallback_tables.values()), format_status=format_status,
-        prose_gaps=prose_gaps, chunk_failures=chunk_failures,
-        run=RunInfo(
-            backend=backend.name, mode=mode, output_protocol=output_protocol,
-            chunk_count=(len(session.cached) if session else len(chunks) - len(chunk_failures)), response_count=response_count,
-            candidate_count=len(candidates) + sum(len(table.candidates) for table in table_results), request_attempts=request_attempts,
-            model=None if automatic else model, usage=usage, elapsed_seconds=time.perf_counter() - started,
-            **provenance,
-        ),
-    )
+        execution_summary["calls_reserved"] = session.state.calls_used if session is not None else run.counts["attempts"]
+    return run.finish(chunk_count, prose_gaps=prose_gaps, provenance=session.provenance_dump() if automatic else None)

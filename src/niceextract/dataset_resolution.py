@@ -7,15 +7,17 @@ import re
 from .chunking import _protected_positions, _sentence_ends
 from .dataset_field_fit import checked_field_fit, reference_only_setting
 from .dataset_identity import competing_targets, literal_name as _literal, partition_lookups, record_names, source_bound_name
-from .dataset_measurement_use import table_measurement_uses
+from .dataset_measurement_use import method_context, table_captions, table_measurement_uses
 from .dataset_resolution_table import TablePaths, incompatible_owner_axis, reconcile_table_unit
 from .dataset_source_roles import apply_source_roles
 from .dataset_statistics import value_contexts, value_statistic
+from .dataset_table_notes import unread_note_markers, unread_notes_for_path
 from .execution import digest
 from .normalization import normalized_view
 from .scoped_names import ScopedNames
 from .structure import build_structure
-from .verification_sources import eligible_region
+from .verification_sources import evidence_exclusions, eligible_region
+from .value_location import locate_value
 
 
 _UNCERTAIN = re.compile(
@@ -57,10 +59,11 @@ def _spans(source, observation, field="value"):
 class _Document:
     def __init__(self, source, result, analysis, identity_fields):
         self.source = source
-        self.table_fallbacks = result.get("table_fallbacks", ())
+        self.table_fallbacks = evidence_exclusions(result)
         self.analysis = analysis
         structure = build_structure(source)
-        self.cell_uses = table_measurement_uses(source, structure, self.table_fallbacks)
+        self.table_captions = table_captions(source, structure, self.table_fallbacks)
+        self.cell_uses = table_measurement_uses(source, structure, captions_by_start=self.table_captions)
         self.source_hash = structure.text_sha256
         self.headings = [h.span.start for h in structure.headings]
         protected, blocked = _protected_positions(source)
@@ -138,6 +141,8 @@ class _Document:
         return lookup
 
     def _table_paths(self, result, tables):
+        gaps = result.get("unread_ranges")
+        marked = {key: unread_note_markers(self.source, table, gaps) for key, table in tables.tables.items()} if gaps else {}
         pointers = {}
         for i, table in enumerate(result.get("table_results", [])):
             for j, raw in enumerate(table.get("candidates", [])):
@@ -172,6 +177,9 @@ class _Document:
                 path = tables.path(o, raw, table_id, identity_cells[table_id],
                                    self.entries(o, "binding_evidence_ids"))
                 paths[o["observation_id"]] = path
+            if marked.get(table_id) and (unread := unread_notes_for_path(path, marked[table_id])):
+                path["unread_note_spans"] = unread
+                continue
             obj = self.objects.get(o.get("subject_id"))
             if "owner" in path and obj and o.get("binding_status") == "supported" and not o.get("blockers"):
                 owner = path["owner"]
@@ -487,6 +495,51 @@ def _selection_evidence(doc, item, spans, path):
     return []
 
 
+def _abbreviation_evidence(doc):
+    """Require the task to name the abbreviation and another checked reading to spell it out."""
+    meanings = defaultdict(dict)
+    for obs in doc.observations:
+        field = obs["record_type"]
+        prop = obs.get("source_property")
+        if obs.get("target_match") != "supported" or obs.get("blockers") or not prop:
+            continue
+        words = re.fullmatch(r"[a-z]+(?:[ -][a-z]+){2,7}", prop, re.I)
+        if not words:
+            continue
+        abbreviation = "".join(w[0].upper() for w in re.split(r"[ -]", prop))
+        definition = doc.analysis["task"]["fields"].get(field, "")
+        labels = [clause for clause in re.split(r"[.;；。\n]", definition) if
+                  re.search(r"(?<![A-Za-z])" + abbreviation + r"(?![A-Za-z])", clause)]
+        if not labels or any(re.search(r"\b(?:exclude\w*|except|not|without)\b|排除|不含|不要|不收", clause, re.I)
+                             for clause in labels):
+            continue
+        for ref in _spans(doc.source, obs):
+            if (prop.casefold() in ref["quote"].casefold() and
+                    eligible_region(ref["start"], ref["end"], len(doc.source), doc.table_fallbacks)):
+                meanings[abbreviation][field, prop.casefold()] = ref
+    by_field = defaultdict(list)
+    for abbreviation, uses in meanings.items():
+        if len(uses) == 1:
+            ((field, _), ref), = uses.items()
+            by_field[field].append((abbreviation, ref))
+    return by_field
+
+
+def _abbreviated_reading(source, item, spans, aliases):
+    for abbreviation, definition in aliases:
+        for span in spans:
+            reading = locate_value(source, item.get("value"), span["start"], span["end"])
+            if not reading:
+                continue
+            prefix = re.split(r"[。；;!?！？\n]|(?<!\d)\.(?=\s)", source[span["start"]:reading["start"]])[-1]
+            if (_UNCERTAIN.search(prefix) or not re.search(r"(?<![A-Za-z])" + abbreviation
+                    + r"\s*(?:(?:of|was|is|at|为|=|:)\s*)?[$(]?\s*$", prefix)):
+                continue
+            return _decision("supported", key=item["record_type"], label=abbreviation, basis="source_field_label",
+                             reason="task_abbreviation_at_value", evidence=_unique([definition, span]))
+    return None
+
+
 def _fit(doc, item, direct, spans, path, purpose, same_task):
     field = item["record_type"]
     definition = doc.analysis.get("task", {}).get("fields", {}).get(field)
@@ -547,6 +600,7 @@ def resolve_observations(source: str, result: dict, analysis: dict, *, identity_
     identity_definitions = [analysis["task"]["fields"].get(field, "") for field in identity_fields]
     same_task = (row_subject or "").strip() == (analysis.get("table_subject") or "").strip()
     lookup_names = partition_lookups(doc, _spans) if same_task else {}
+    aliases = _abbreviation_evidence(doc) if same_task else {}
     resolved = {}
     for item in doc.observations:
         spans = _spans(source, item)
@@ -672,11 +726,17 @@ def resolve_observations(source: str, result: dict, analysis: dict, *, identity_
             fit = _decision("supported", key=item["record_type"], label=definition,
                             reason="explicit_task_label", basis="source_field_label", evidence=spans)
         fit = checked_field_fit(definition, item, fit, fit_evidence)
+        if path is None and fit["reason"] == "field_definition_unresolved":
+            fit = _abbreviated_reading(source, item, spans, aliases.get(item["record_type"], ())) or fit
         entry = {"direct": direct, "target": target, "fit": fit, "candidates": candidates, "related": related,
                  "purpose": purpose, "statistic": item.get("statistic"), "measurement_use": measurement_use,
                  "statistic_kind": kind, "statistic_parts": parts}
         if use_evidence:
             entry["measurement_use_evidence"] = use_evidence
+        if path and item.get("reported_use") in {"measured", "indirect", "unspecified"}:
+            captions = doc.table_captions.get(path.get("table_start"), [])
+            if method := method_context(captions, item["reported_use"]):
+                entry["measurement_method_caption"] = method
         if lookup:
             entry["partition_lookup"] = lookup
         if path:

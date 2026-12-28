@@ -127,6 +127,81 @@ def test_discovery_keeps_raw_table_cells_on_their_original_route():
     assert [s["quote"].strip() for pack in packs for s in pack["sentences"]] == ["B mass was 21 kg."]
 
 
+def test_adaptive_reading_stops_at_a_proven_cell_and_keeps_other_findings(tmp_path):
+    source, run = frozen(tmp_path, "Alpha mass was 7 kg.")
+    reader = Reader()
+    result = run_extraction_passes(source, run, output_dir=tmp_path / "adaptive", passes=4, backend=reader)
+    assert result["attempts_used"] == 1
+    data = json.loads((tmp_path / "adaptive/final/dataset/dataset.json").read_bytes())
+    assert list(statement_packs(data, source.read_text(), discovery=True, adaptive=True)) == []
+    more = source.read_text() + " Beta mass decreased."
+    pack, = statement_packs(data, more, discovery=True, adaptive=True)
+    assert [s["quote"].strip() for s in pack["sentences"]] == ["Beta mass decreased."]
+    assert list(statement_packs(data, source.read_text(), discovery=True))
+
+
+def test_adaptive_reading_may_start_with_no_calls_and_old_mode_resumes(tmp_path):
+    source, run = frozen(tmp_path, "This paragraph describes the archive.")
+    reader = Reader()
+    result = run_extraction_passes(source, run, output_dir=tmp_path / "adaptive", backend=reader)
+    assert result["attempts_used"] == 0 and not reader.packets
+    options = dict(output_dir=tmp_path / "explicit", backend=reader)
+    full = run_extraction_passes(source, run, mode="discovery", **options)
+    assert full["attempts_used"] == 1
+    assert run_extraction_passes(source, run, **options) == full and len(reader.packets) == 1
+
+
+def test_targeted_answer_resolves_only_the_original_field_at_the_same_occurrence(tmp_path):
+    from copy import deepcopy
+    from niceextract.dataset_reading_review import apply_reading_review
+    source, run = frozen(tmp_path, "Alpha mass was 7 kg. Beta mass was 7 kg.")
+    reader = Reader()
+    run_extraction_passes(source, run, output_dir=tmp_path / "adaptive", backend=reader)
+    data = json.loads((tmp_path / "adaptive/final/dataset/dataset.json").read_bytes())
+    obs = next(o for o in data["observations"] if o["entity"] == "Alpha")
+    obs["fit"] = {"status": "unknown", "reason": "field_definition_unresolved"}
+    obs.pop("source_property")
+    data["rows"], data["lineage"]["rows"] = [], []
+    text = source.read_text()
+    pack, = statement_packs(data, text, discovery=True, adaptive=True)
+    answer = {"findings": [{"field": "mass", "entity": "Alpha", "source_property": "mass", "value": "7",
+                            "unit": "kg", "sentence": 1}]}
+    decision, = checked_statements(text, pack, json.dumps(answer))
+    assert decision["observation_id"] == obs["observation_id"]
+    report = {"source_sha256": data["source_sha256"], "reviewed_by": "reader", "readings": [decision]}
+    second = deepcopy(report)
+    second["readings"][0].update(start=text.index("Beta"), end=len(text), quote="Beta mass was 7 kg.")
+    apply_reading_review(text, [obs], second, data["field_definitions"], {})
+    assert obs["fit"]["status"] == "unknown"
+    apply_reading_review(text, [obs], report, data["field_definitions"], {})
+    assert (obs["fit"]["status"], obs["fit"]["prior_decision"]["status"]) == ("supported", "unknown")
+
+
+def test_incompatible_answers_for_one_candidate_leave_unrelated_findings_deliverable():
+    from hashlib import sha256
+    from niceextract.extraction_passes import _review_sidecar
+    from niceextract.dataset_reading_review import apply_reading_review
+    source = "A mass was 7 kg in argon and in air. B mass was 8 kg."
+    one, two = source.split(". ")
+    pack = {"kind":"source_findings", "fields":{"mass":"Mass"}, "sentences":[
+        {"sentence":1, "start":0, "end":len(one)+1, "quote":one+".", "already_extracted":[],
+         "unresolved":[{"observation_id":"o1","field":"mass","entity":"A","value":"7","unit":"kg"}]},
+        {"sentence":2, "start":len(one)+2, "end":len(source), "quote":two, "already_extracted":[]}]}
+    base = {"field":"mass","source_property":"mass","unit":"kg"}
+    answer = {"findings":[{**base,"entity":"A","value":"7","sentence":1,"conditions":term}
+                          for term in ("in argon","in air")] +
+                         [{**base,"entity":"B","value":"8","sentence":2}]}
+    # Split the answers across packet receipts as can happen with broad or overlapping original citations.
+    decisions = checked_statements(source,pack,json.dumps(answer))
+    report = {"source_sha256":sha256(source.encode()).hexdigest(), "decisions":[
+        {**entry,"job_id":str(i),"provider_id":"synthetic"} for i,entry in enumerate(decisions)]}
+    sidecar = _review_sidecar(report)
+    assert report["conflicting_reading_ids"] == ["o1"]
+    details = []
+    apply_reading_review(source,details,sidecar,pack["fields"],{})
+    assert [(o["entity"],o["value"]) for o in details] == [("B","8")]
+
+
 @pytest.mark.parametrize("filename", ["pass-config.json", "passes.json"])
 def test_interrupted_metadata_publish_can_resume_without_rebilling(tmp_path, monkeypatch, filename):
     from niceextract import extraction_passes

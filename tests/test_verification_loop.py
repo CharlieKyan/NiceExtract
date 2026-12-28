@@ -171,13 +171,13 @@ def test_ambiguity_without_trace_retains_raw_proposal_and_alternatives():
     assert package["objects"] == [] and package["evidence_contexts"] == []
 
 
-def test_ambiguity_mixed_with_hard_error_stops_without_review_or_followup_call(tmp_path):
+def test_ambiguity_mixed_with_hard_error_does_not_block_a_separate_job(tmp_path):
     backend = AmbiguousGroupBackend(hard_error=True)
     package = run(AMBIGUOUS_SOURCE, frozen_extraction(AMBIGUOUS_SOURCE, count=7), backend,
                   trace=RunTrace(tmp_path), max_calls=2)
     assert package["status"] == "failed" and not package["review_only"]
     assert package["review_groups"] == [] and package["objects"] == []
-    assert len(backend.requests) == 1 and package["jobs"][1]["status"] == "pending"
+    assert len(backend.requests) == 2 and package["jobs"][1]["status"] == "failed"
 
 
 @pytest.mark.parametrize("damage", ["cache", "diagnostic", "coordinates", "summary"])
@@ -451,7 +451,8 @@ def test_reference_bindings_are_diagnosed_without_retry_or_partial_application(t
             references = [item["reference_observation_id"] for item in payload["extraction_hints"]]
             assert len(targets) == 6 and len(references) == 12
             assert all("observation_id" not in item for item in payload["extraction_hints"])
-            self.references = references
+            if not hasattr(self, "references"):
+                self.references = references
             binding = {"subject_id": None, "status": "unknown", "evidence": [], "reason": "Unresolved.",
                        "target_match": "unknown", "property_name": None, "statistic": None}
             return BackendResponse(model="synthetic-verifier", text=json.dumps(action("decide",
@@ -462,8 +463,8 @@ def test_reference_bindings_are_diagnosed_without_retry_or_partial_application(t
     before = original.model_dump(mode="json")
     package = run(result=original, backend=backend, max_calls=48,
                   trace=RunTrace(tmp_path / "first", on_event=events.append))
-    assert len(backend.requests) == 1 and package["budget"]["reserved"] == 1
-    assert [job["status"] for job in package["jobs"]] == ["failed", "pending", "pending"]
+    assert len(backend.requests) == package["budget"]["reserved"] == 3
+    assert [job["status"] for job in package["jobs"]] == ["failed", "failed", "failed"]
     assert package["objects"] == package["relations"] == []
     assert original.model_dump(mode="json") == before
     step = package["jobs"][0]["steps"][0]
@@ -479,8 +480,8 @@ def test_reference_bindings_are_diagnosed_without_retry_or_partial_application(t
     # Ordinary resume does not reopen a failed decision, even with more budget.
     checked = run(result=original, backend=LookupBackend(), max_calls=48, check_only=True,
                   resume_from=tmp_path / "first/analysis/checkpoint.json")
-    assert checked["jobs"][0]["status"] == "failed" and checked["budget"]["reserved"] == 1
-    assert checked["pending_jobs"] == 2
+    assert checked["jobs"][0]["status"] == "failed" and checked["budget"]["reserved"] == 3
+    assert checked["pending_jobs"] == 0
 
 
 def test_internal_validation_error_is_classified_and_stops_without_retry(monkeypatch, tmp_path):
@@ -504,8 +505,8 @@ def test_invalid_target_state_fails_preflight_without_becoming_context_limit(mon
 
     original = verification._input_observations
 
-    def duplicate_batch(*args):
-        observations, quarantine = original(*args)
+    def duplicate_batch(*args, **kwargs):
+        observations, quarantine = original(*args, **kwargs)
         return [observations[0], deepcopy(observations[0])], quarantine
 
     monkeypatch.setattr(verification, "_input_observations", duplicate_batch)

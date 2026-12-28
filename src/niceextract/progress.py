@@ -66,7 +66,11 @@ class ConsoleProgress:
         prefix = f"[{self.current}/{self.total}]"
         if stage == "analysis":
             if kind == "started":
-                self._write(f"Document analysis: separate generation budget {event.get('limit', '?')}; model proposals, no expert acceptance")
+                if event.get("recovery"):
+                    self._write(f"Document analysis: up to {event['limit']} calls after extraction; "
+                                f"shared limit {event['recovery']['combined_limit']}; model proposals, no expert acceptance")
+                else:
+                    self._write(f"Document analysis: separate generation budget {event.get('limit', '?')}; model proposals, no expert acceptance")
                 if event.get("max_steps") is not None:
                     self._write(f"Verification: at most {event['max_steps']} model steps per job; local source search/read as needed")
                 if event.get("format_retries") is not None:
@@ -270,6 +274,13 @@ class ConsoleProgress:
             self._wait_for_model(f"[{self.current}/{self.total}]")
             budget = f"; calls {self._calls_reserved}/{self._call_limit}" if self._managed_execution else ""
             self._write(f"[{self.current}/{self.total}] requesting model; format attempt {event['format_attempt']}{budget}")
+        elif stage == "model_response" and kind == "truncated_prose":
+            self._waiting_since = None
+            cycle = event["repetition"]
+            repeated = f"; repeated cycle of {cycle['period']} records" if cycle else ""
+            self._write(f"Truncated {event['chunk_id']}: {event['complete_records']} complete items, "
+                        f"{event['distinct_records']} distinct{repeated}; {event['review_count']} for review only "
+                        f"({event['artifact']})")
         elif stage == "model_response" and kind == "completed":
             self._waiting_since = None
             usage = event.get("usage", {})

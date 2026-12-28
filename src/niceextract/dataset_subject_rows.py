@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from bisect import bisect_right
 
+from .verification_sources import evidence_exclusions
 from .dataset_annotations import finalize_annotations
 from .dataset_citation import _sentence_spans
 from .dataset_statistics import set_statistic_columns
@@ -292,7 +293,7 @@ def organize_subject_rows(data, identities, *, fixed_fields=(), source=None):
     label_field = data.get("subject_label_field")
     if label_field:
         identity_fields.add(label_field)
-    sentences = list(_sentence_spans(source, data.get("table_fallbacks", ()))) if source else []
+    sentences = list(_sentence_spans(source, evidence_exclusions(data))) if source else []
     starts = [s["start"] for s in sentences]
     for group, obs_map in groups.items():
         facts = _collapse(obs_map.values(), fixed, label_field)

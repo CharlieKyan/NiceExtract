@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/gh/CharlieKyan/NiceExtract@v0.1.0a5/docs/assets/niceextract-logo.png" alt="NiceExtract：将科研论文整理成可核查的数据集。" width="560">
+  <img src="https://cdn.jsdelivr.net/gh/CharlieKyan/NiceExtract@v0.1.0/docs/assets/niceextract-logo.png" alt="NiceExtract：将科研论文整理成可核查的数据集。" width="560">
 </p>
 
 # NiceExtract
@@ -12,24 +12,48 @@ NiceExtract 是一个用语言模型从论文正文和表格中提取观测记�
 
 ## 快速开始
 
-激活一个使用 Python 3.11 或更高版本的新虚拟环境。在想保存结果的文件夹中运行下面两条命令，从 [PyPI](https://pypi.org/project/niceextract/) 安装 NiceExtract 并运行两个内置示例。示例可离线运行，无需 API 密钥。
+在 Python 3.11 或更高版本的虚拟环境中，从 [GitHub 正式版 0.1.0](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0) 下载 wheel，在下载目录运行以下命令。演示使用合成材料离线回放，无需密钥。
 
 ```sh
-pip install niceextract
+python -m pip install ./niceextract-0.1.0-py3-none-any.whl
+niceextract --version
 niceextract demo --output result.json
 ```
 
-打开当前文件夹中的 `result.json`。演示用科研片段和采购需求两份合成材料回放预设回答。科研示例里，样品 A 在 25 °C 和 50 °C 下的压力都是 12 bar，结果中的两条候选各自保留了对应温度和原句。[示例原文](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/src/niceextract/examples/ccus.txt) · [科研示例 JSON](https://github.com/CharlieKyan/NiceExtract/blob/v0.1.0a1/examples/ccus-result.json)
+## 单篇论文优先使用质量模式
 
-要使用科研主表预览版，可以从 [GitHub 预发布页](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a5) 下载 wheel。PyPI 列出这个版本后，也可以运行 `python -m pip install "niceextract==0.1.0a5"`。配置好模型后，将 Markdown 论文放进 `papers`，用已有的 `task.json` 运行下面这条命令。在末尾加 `--check`，可以离线查看每篇的任务和调用上限。
+`quality` 先读正文和表格，再独立复查全文，核对字段含义、共用条件、对象归属和测量场次。把 `Fan A is rated at 30 W. At low speed, Fan A drew 12 W.` 保存为 UTF-8 的 `paper.md`，将以下内容保存为 `task.json`。任务要求提取实测功率，因此要查的是低速下的 12 W，额定的 30 W 应排除。
+
+```json
+{
+  "prompt_description": "Report measured power for each device and setting. Preserve units. Exclude rated power.",
+  "field_list": {"power": "Power measured during operation"}
+}
+```
+
+```sh
+niceextract quality --input paper.md --task task.json --output draft.json --check
+```
+
+先用 `--check` 本地核对输入。它仅统计首次阅读的请求数，复核次数随内容变化。实际运行前，请确认允许将论文、任务和相关候选发给模型服务商。将示例中的 `MODEL` 和地址换成支持 JSON 输出的模型及其 HTTPS 地址，在环境变量 `MODEL_API_KEY` 中设置密钥。多轮复核会增加时间和费用，示例中的 100 是覆盖首读与复核的调用上限，触及上限可能导致任务失败。
+
+```sh
+niceextract quality --input paper.md --task task.json --output draft.json --model-id MODEL --base-url https://provider.example/v1 --api-key-env MODEL_API_KEY --max-calls 100
+```
+
+请使用新的输出文件名。打开 `draft.json`，按 `value_span`、`evidence` 和条件回查原文。每行是一条待核对的观测，未填列保留为空。正常完成时状态为 `needs_review`，部分完成时会保存 `partial` 并返回退出码 3。两种结果都需要复核。
+
+Python 用户可直接调用 [`niceextract.extract_quality`](docs/observation-review.md)。原有 `extract` 批量 CSV、[联合抽取](docs/joint-extraction.md)和 [`extract_table`](docs/core-runtime.md) 保留独立入口。只有字段清单时可先做[任务确认](docs/task-chat.md)。
+
+## 批量整理为 CSV
+
+配置模型后，对多篇论文使用原有批量命令。加 `--check` 可先离线检查任务。
 
 ```sh
 niceextract extract --input papers --task task.json --passes 2 --table-name "实验读数"
 ```
 
 打开终端显示的批次目录中的 `index.html`，按论文标题点开最终 CSV。页面会标出部分主表。首轮结果和证据可供对照。[科研主表与补读](docs/dataset-assembly.md)
-
-如果已经下载了 wheel，可以在安装包所在目录运行 `python -m pip install ./niceextract-0.1.0a5-py3-none-any.whl`。发布页也提供源码分发包和 SHA-256 校验清单。[发布附件](https://github.com/CharlieKyan/NiceExtract/releases/tag/v0.1.0a5)
 
 ## 为什么选择 NiceExtract？
 

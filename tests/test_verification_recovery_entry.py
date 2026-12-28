@@ -16,4 +16,7 @@ def test_bounded_verification_recovery_public_entry(tmp_path, entry):
         result = runner.accept(tmp_path / entry, entry)
     assert result["passed"] and result["reused_jobs"] == 1
     assert result["recovery_new_calls"] == 2 and result["recovered_analysis_calls"] == 4
+    assert result["late_recovery_new_calls"] == 1
+    assert result["automatic_correction_after_first_round"]
+    assert result["completed_resume_new_calls"] == result["exhausted_resume_new_calls"] == 0
     assert result["history_unchanged"] and result["original_values_and_evidence_preserved"]

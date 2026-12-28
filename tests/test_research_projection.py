@@ -56,6 +56,80 @@ def test_ambiguous_parent_yields_a_single_reading_with_source_bearing_and_candid
     assert obs["formal_status"] == "pending"
 
 
+def test_substring_and_unrelated_parent_mention_do_not_reassign_a_reading():
+    from niceextract.dataset_research import _parent
+
+    first = "Coated plate P reached 60 °C."
+    second = "The untreated plate P was stored separately."
+    source = first + " " + second
+    refs = [{"start": source.index(q), "end": source.index(q) + len(q), "quote": q} for q in (first, second)]
+    obs = {"target": {"label": "plate P", "status": "supported", "reason": "sample_of",
+                      "relation_evidence": refs}, "field": "temperature"}
+    assert _parent(obs, "Coated plate P", source, refs[:1]) == ("Coated plate P", None, [], refs[:1])
+
+
+@pytest.mark.parametrize('variant', ['Panel M-7', 'Panel M(2)', 'Panel M [Lot 7]', 'Panel M - 7', 'Panel M /7',
+                                     'Panel M 7', 'Panel M Blue', 'Panel M bearing', "Panel M's replacement", "Panel M's competitor"])
+def test_variant_name_and_condition_stay_on_the_variant_in_main_table_and_query(variant):
+    from niceextract import query_dataset
+
+    first = "Panel M was tested in air."
+    second = f"{variant} used helium at 80 K."
+    source = f"{first} {second}"
+    records = [record("name", "Panel M", "Panel M", None, first),
+               record("name", variant, variant, None, second),
+               record("gas", variant, "helium", None, second, "80 K")]
+    raw = view(records, source, fields={"name": "Panel name", "gas": "Reported gas"}, row_subject=None)
+    data = project(raw, source)
+    assert data["rows"] == [{"name": variant, "gas": "helium"}]
+    found, = query_dataset(data, variant, field="gas", self_only=True)
+    assert (found["value"], found["conditions"]) == ("helium", "80 K")
+    assert not query_dataset(data, "Panel M", field="gas", self_only=True)
+
+
+@pytest.mark.parametrize('variant', ['Panel M-7', 'Panel M /7', 'Panel M(2)', 'Panel M [Lot 7]'])
+def test_short_model_label_cannot_stand_for_an_unlisted_variant(variant):
+    first = "Panel M was tested in air."
+    second = f"{variant} used helium at 80 K."
+    source = f"{first} {second}"
+    records = [record("name", "Panel M", "Panel M", None, first),
+               record("gas", "Panel M", "helium", None, second, "80 K")]
+    data = project(view(records, source, fields={"name": "Panel name", "gas": "Reported gas"}, row_subject=None), source)
+    assert not any(row.get('gas') == 'helium' and row['name'] == 'Panel M' for row in data['rows'])
+
+
+def test_filing_a_numeric_reading_requires_applicability_and_distinct_names():
+    from niceextract.dataset_research import _parent
+
+    source = "Panel/P2 was installed at P23. Disc D was machined from block B."
+    first, second = source.split(". ", 1)
+    def parent(direct, label, text, application):
+        start = source.index(text)
+        ref = {"start": start, "end": start + len(text), "quote": text}
+        obs = {"field": "rate", "numeric_value": {"value": "30"}, "target": {
+            "label": label, "status": "supported", "reason": "sample_of", "field_applicability": application,
+            "relation_evidence": [ref]}}
+        return _parent(obs, direct, source, [ref])[0]
+
+    assert parent("Panel/P2", "P2", first, "included") == "Panel/P2"
+    assert parent("Disc D", "block B", second, "unknown") == "Disc D"
+    assert parent("Disc D", "block B", second, "included") == "block B"
+
+
+@pytest.mark.parametrize(("sentence", "value", "expected"), [
+    ("Unit B voltage was approximately 17 V.", "17", {"qualifier": "approximately"}),
+    ("Unit B voltage was less than 17 V.", "17", {"bound_operator": "<"}),
+    ("About 5 V was supplied; Unit B voltage reached 17 V.", "17", {}),
+])
+def test_export_keeps_the_qualifier_of_this_value(sentence, value, expected):
+    from niceextract.dataset_io import dataset_annotation
+
+    item = record("voltage", "Unit B", value, "V", sentence)
+    dataset = view([item], sentence, fields={"name": "Unit", "voltage": "Voltage"}, row_subject=None)
+    exported = dataset_annotation(project(dataset, sentence))["records"][0]["fields"]["voltage"][0]
+    assert {k: exported[k] for k in ("qualifier", "bound_operator") if k in exported} == expected
+
+
 def test_explicit_measurements_only_moves_model_input_to_its_owners_note():
     src = "Unit A voltage was set to 8 V."
     item = {**record("voltage", "Unit A", "8", "V", src), "reported_use": "model_input"}

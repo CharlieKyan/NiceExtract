@@ -1,13 +1,19 @@
-"""Strict JSON decoding with duplicate and non-finite number locations."""
+"""Strict JSON decoding and stable JSON fingerprints."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections import Counter
 from typing import Any
 
 from .validation import actual_type, details, issue
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                    allow_nan=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 class JSONValidationError(ValueError):

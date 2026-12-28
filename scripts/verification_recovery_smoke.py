@@ -152,7 +152,7 @@ class Entry:
             'api_key_env = "NICEEXTRACT_TEST_API_KEY"\nmax_attempts = 1\n'
             '[profiles.synthetic.generation]\nmax_output_tokens = 2048\n', encoding="utf-8")
 
-    def invoke(self, name, *, retries=0, resume=None, selected=None, invalid=False):
+    def invoke(self, name, *, limit=4, retries=0, resume=None, selected=None, invalid=False):
         output = self.root / name
         captured = io.StringIO()
         with redirect_stdout(captured), redirect_stderr(captured):
@@ -164,7 +164,7 @@ class Entry:
                     result = extract(SOURCE, TASK, backend=backend, output_dir=output, progress="quiet",
                         generation=GenerationOptions(max_output_tokens=2048), format_retries=retries,
                         execution=ExecutionOptions(adaptive_chunking=False, max_model_calls=1), max_chunk_chars=6000,
-                        table_subject=SUBJECT, max_analysis_calls=4, resume_from=resume,
+                        table_subject=SUBJECT, max_analysis_calls=limit, resume_from=resume,
                         retry_analysis_jobs=selected)
                 except ConfigurationError:
                     assert invalid, "Unexpected configuration failure in valid recovery."
@@ -183,7 +183,7 @@ class Entry:
                 args = ["extract", "--input", str(self.source), "--task", str(self.task),
                     "--config", str(self.config), "--profile", "synthetic", "--progress", "quiet",
                     "--chunking", "fixed", "--max-model-calls", "1", "--max-chunk-chars", "6000",
-                    "--table-subject", SUBJECT, "--max-analysis-calls", "4",
+                    "--table-subject", SUBJECT, "--max-analysis-calls", str(limit),
                     "--format-retries", str(retries), "--output-dir", str(output)]
                 if resume is not None:
                     args += ["--resume", str(resume)]
@@ -202,7 +202,9 @@ class Entry:
 def accept(root, entry):
     runner = Entry(root, entry)
     service = runner.service
-    first = runner.invoke("f")
+    # Two reservations leave the third group unfinished, matching the old
+    # checkpoint shape independently of how newly received failures are scheduled.
+    first = runner.invoke("f", limit=2)
     assert len(service.calls) == 3
     state = checkpoint(first)
     assert [job["status"] for job in state["jobs"]] == ["completed", "failed", "pending"]
@@ -228,9 +230,15 @@ def accept(root, entry):
     assert analysis["status"] == "complete" and len(analysis["observations"]) == 13
     assert all(item["binding_status"] == "supported" for item in analysis["observations"])
     assert [item["value"] for item in analysis["observations"]] == [str(n) for n in range(1, 14)]
-    assert checkpoint(recovered)["jobs"][0]["steps"] == checkpoint(first)["jobs"][0]["steps"]
+    old_step, = checkpoint(first)["jobs"][0]["steps"]
+    reused_step, = state["jobs"][0]["steps"]
+    assert all(reused_step[k] == v for k, v in old_step.items())
+    assert [[s["sequence"] for s in j["steps"]] for j in state["jobs"]] == [[1], [2, 3], [4]]
     for evidence in analysis["evidence"]:
         assert SOURCE[evidence["start"]:evidence["end"]] == evidence["quote"]
+    # The caller explicitly selected the second group on resume.
+    third_payload = json.loads(service.calls[5]["body"]["messages"][-1]["content"])
+    assert [item["value"] for item in third_payload["observations"]] == ["13"]
     retry_request = service.calls[4]["body"]
     feedback = retry_request["messages"][0]["content"]
     assert "objects" in feedback and "duplicate" in feedback.lower()
@@ -243,20 +251,32 @@ def accept(root, entry):
     runner.invoke("c", retries=1, resume=recovered)
     assert len(service.calls) == 6 and hashes(recovered) == complete_hashes
 
-    # Going backwards after a later job was sent would change its saved context.
-    runner.invoke("l", retries=1, resume=ordinary, selected=["verify-0002"], invalid=True)
-    assert len(service.calls) == 6
+    # A late explicit correction of a non-final group uses one remaining
+    # reservation and preserves the two decisions already archived.
+    late = runner.invoke("l", retries=1, resume=ordinary, selected=["verify-0002"])
+    assert len(service.calls) == 7 and checkpoint(late)["calls_used"] == 4
+    assert read(late / "analysis/analysis.json")["observations"] == analysis["observations"]
+    assert checkpoint(late)["jobs"][2]["steps"] == checkpoint(ordinary)["jobs"][2]["steps"]
     service.mode = "duplicate"
     failed = runner.invoke("b", retries=1, resume=first, selected=["verify-0002"])
-    assert len(service.calls) == 7 and checkpoint(failed)["calls_used"] == 3
-    assert checkpoint(failed)["jobs"][1]["status"] == "failed"
+    assert len(service.calls) == 9 and checkpoint(failed)["calls_used"] == 4
+    assert [j["status"] for j in checkpoint(failed)["jobs"]] == ["completed", "failed", "completed"]
     failed_hashes = hashes(failed)
     runner.invoke("x", retries=1, resume=failed, selected=["verify-0002"], invalid=True)
-    assert len(service.calls) == 7 and hashes(failed) == failed_hashes and hashes(first) == frozen
+    assert len(service.calls) == 9 and hashes(failed) == failed_hashes and hashes(first) == frozen
+
+    # A fresh automatic correction, in contrast to an explicit selection on
+    # resume, gives every independent group a first answer under the same limit.
+    service.mode, service.bad_sent = "once", False
+    automatic = runner.invoke("a", retries=1)
+    state = checkpoint(automatic)
+    assert len(service.calls) == 14 and state["calls_used"] == 4
+    assert [[s["sequence"] for s in j["steps"]] for j in state["jobs"]] == [[1], [2, 4], [3]]
+    assert all(j["status"] == "completed" for j in state["jobs"])
     return {"passed": True, "mock_http_calls": len(service.calls), "reused_jobs": 1,
         "recovery_new_calls": 2, "historical_analysis_calls": 2, "recovered_analysis_calls": 4,
-        "ordinary_resume_only_pending": True, "completed_resume_new_calls": 0,
-        "exhausted_resume_new_calls": 0, "non_tail_rejected": True, "history_unchanged": True,
+        "ordinary_resume_only_pending": True, "completed_resume_new_calls": 0, "automatic_correction_after_first_round": True,
+        "exhausted_resume_new_calls": 0, "late_recovery_new_calls": 1, "history_unchanged": True,
         "original_values_and_evidence_preserved": True, "fixture": "Synthetic 0.4 checkpoint fields"}
 
 

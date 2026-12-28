@@ -493,7 +493,7 @@ class AmbiguityService(Service):
             assert numbers in ((1, 2, 3, 4, 5, 6), (7, 8, 9, 10, 11, 12))
             # Only independent valid objects may become later context.
             expected_known = set()
-            if numbers[0] == 7 and not self.lookup_only:
+            if numbers[0] == 7 and not self.lookup_only and not self.invalid_after_ambiguity:
                 expected_known = ({"A01", "A02", "A03"} if self.partial_kind == "binding"
                                   else {f"A{n:02d}" for n in range(2, 7)})
             assert {item["name"] for item in payload["known_objects"]} == expected_known

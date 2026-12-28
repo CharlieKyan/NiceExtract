@@ -1,0 +1,30 @@
+[
+  {
+    "records": [
+      {
+        "record_type": "功率",
+        "values": {"entity": "晨星号", "value": "18", "unit": "W", "conditions": "低速档"},
+        "quotes": {
+          "entity": "晨星号在低速档测得功率 18 W。",
+          "value": "晨星号在低速档测得功率 18 W。",
+          "unit": "晨星号在低速档测得功率 18 W。",
+          "conditions": "晨星号在低速档测得功率 18 W。"
+        }
+      },
+      {
+        "record_type": "转速",
+        "values": {"entity": "晨星号", "value": "720", "unit": "rpm", "conditions": "高速档"},
+        "quotes": {
+          "entity": "晨星号在高速档测得转速 720 rpm。",
+          "value": "晨星号在高速档测得转速 720 rpm。",
+          "unit": "晨星号在高速档测得转速 720 rpm。",
+          "conditions": "晨星号在高速档测得转速 720 rpm。"
+        }
+      }
+    ]
+  },
+  {"claims": [], "disputes": []},
+  {"claims": []},
+  {"claims": []},
+  {"claims": []}
+]

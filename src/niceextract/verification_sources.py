@@ -53,6 +53,89 @@ def eligible_region(start, end, length, tables):
     return left, length
 
 
+def _merged_ranges(spans):
+    merged = []
+    for start, end in sorted((s["start"], s["end"]) for s in spans):
+        if merged and start <= merged[-1]["end"]:
+            merged[-1]["end"] = max(end, merged[-1]["end"])
+        else:
+            merged.append({"start": start, "end": end})
+    return merged
+
+
+def unread_ranges(prose_gaps, failures, *, source=None):
+    """Exclude unread bodies and prose statements interrupted by an unread body."""
+    if not prose_gaps and not failures:
+        return []
+    gaps = [s for gap in (*prose_gaps, *failures) for s in gap["body_segments"]]
+    unfinished = [*prose_gaps, *(f for f in failures if f["kind"] == "prose")]
+    if not source or not unfinished:
+        return _merged_ranges(gaps)
+
+    # A chunk can end in the middle of a claim. Its unseen continuation may
+    # qualify the owner or value. Reuse the chunker's original sentence rules,
+    # respecting paragraph, heading and table edges on either side.
+    structure = build_structure(source)
+    edges = {0, len(source)}
+    edges.update(m.end() for m in re.finditer(r"\r?\n[ \t]*\r?\n", source))
+    for obj in [*structure.headings, *structure.tables]:
+        edges.update((obj.span.start, obj.span.end))
+    covered, blocked = _protected_positions(source)
+    boundaries = [0]
+    for end in sorted(edges - {0}):
+        boundaries.extend(_sentence_ends(source, boundaries[-1], end, covered, blocked))
+    for gap in unfinished:
+        for span in gap["body_segments"]:
+            start, end = span["start"], span["end"]
+            left = bisect_right(boundaries, start) - 1
+            right = bisect_left(boundaries, end)
+            if source[start:min(end, boundaries[left + 1])].strip():
+                start = boundaries[left]
+            if source[max(span["start"], boundaries[right - 1]):end].strip():
+                end = boundaries[right]
+            gaps.append({"start": start, "end": end})
+    return _merged_ranges(gaps)
+
+
+def evidence_exclusions(data, *, source=None):
+    """Readable ranges are shared by verification, projections and later rereads."""
+    tables = data.get("table_fallbacks", ())
+    if "unread_ranges" in data:
+        gaps = data["unread_ranges"]
+    else:
+        if not data.get("prose_gaps") and not data.get("chunk_failures"):
+            return tables
+        gaps = unread_ranges(data.get("prose_gaps", ()), data.get("chunk_failures", ()), source=source)
+    if not tables:
+        return gaps
+    if not gaps or all(any(t["start"] <= g["start"] and g["end"] <= t["end"] for t in tables) for g in gaps):
+        return tables
+    return _merged_ranges([*tables, *gaps])
+
+
+def touches_unread(value, gaps):
+    """Inspect actual evidence coordinates, including a linked note's full cited claim."""
+    if isinstance(value, dict):
+        for a, b in (("start", "end"), ("note_start", "note_end")):
+            start, end = value.get(a), value.get(b)
+            if type(start) is int and type(end) is int and any(start < g["end"] and g["start"] < end for g in gaps):
+                return True
+        return any(touches_unread(child, gaps) for child in value.values() if isinstance(child, (list, dict)))
+    return isinstance(value, list) and any(touches_unread(child, gaps) for child in value)
+
+
+def reading_uses_unread(obs, gaps):
+    """Test evidence used to deliver this reading, excluding unrelated context and alternatives."""
+    table = obs.get("table_context") or {}
+    proof_fields = ("source_evidence", "citation_evidence", "direct", "target", "fit",
+                    "measurement_use_evidence", "measurement_method_caption", "measurement_method_local",
+                    "filing_subjects", "row_relations", "research_use_evidence")
+    table_fields = ("owner", "headers", "value", "condition_context", "unread_note_spans")
+    return (any(touches_unread(obs.get(key), gaps) for key in proof_fields)
+            or any(touches_unread(table.get(key), gaps) for key in table_fields)
+            or touches_unread((obs.get("reading_review") or {}).get("evidence"), gaps))
+
+
 class SourceIndex:
     """Deterministic passages and local search, with no network or model use."""
 

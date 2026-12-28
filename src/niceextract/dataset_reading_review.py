@@ -104,6 +104,19 @@ def apply_reading_review(source, details, review, fields, policies):
                     obs["field"], obs["value"], obs.get("unit"), obs.get("entity")) != (
                     entry.field, entry.value, entry.unit, entry.entity):
                 raise ValueError("Rereading must identify the original unmodified fact.")
+            if (entry.source_property and entry.field_applicability == "included"
+                    and obs.get("fit", {}).get("reason") == "field_definition_unresolved"
+                    and not obs.get("fit_blockers") and not obs.get("blockers") and not obs.get("field_excluded")):
+                from .dataset_statement_review import supported_statement
+                from .dataset_subject_identity import verified_value_occurrences
+                hits = verified_value_occurrences(source, obs)
+                if (len(hits) != 1 or not entry.start <= hits[0][0] < hits[0][1] <= entry.end or
+                        not supported_statement(entry.field, fields[entry.field], entry.entity, str(entry.value),
+                                                entry.source_property, entry.quote, entry.conditions, details)):
+                    continue
+                obs["source_property"] = entry.source_property
+                obs["fit"] = {**obs["fit"], "status": "supported", "reason": "reread_field",
+                              "basis": "source_reread", "prior_decision": obs["fit"], "evidence": [evidence]}
         if oid in seen:
             raise ValueError("Duplicate rereading of the same observation.")
         seen.add(oid)

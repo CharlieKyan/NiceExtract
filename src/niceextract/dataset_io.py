@@ -14,10 +14,12 @@ from .errors import ConfigurationError
 from .evidence import is_missing
 from .measurement_syntax import _range_match
 from .storage import _reject_constant, _unique_object
+from .dataset_table_notes import displayed_conditions
 
 
 _USE_LABELS = {"model_input": "模型设定值", "model_output": "模拟结果", "process_setting": "工艺设定值",
-               "derived_setting": "计算设定值", "measured": "实测值",
+               "derived_setting": "计算设定值", "measured": "实测值", "indirect": "间接求得",
+               "table_reported": "原表报告值", "design_target": "设计目标",
                "classification_threshold": "分类阈值", "sensitivity_input_range": "敏感性分析范围",
                "boundary_condition": "边界条件"}
 _FORMAL_ROUTES = {"direct_source": "原文直接对应", "source_link": "通过原文关系连接",
@@ -111,18 +113,17 @@ def assemble_from_files(source_path: str | Path, run_dir: str | Path, *, output_
     if result_path is None and contract_path.is_file():
         contract = _read_row_contract(contract_path)
         options = {**contract["options"], **options}
-    failures = result.get("chunk_failures", [])
-    # A failed review-only reread can coexist with completed verification of the
-    # ordinary evidence. Raw-only runs may have no saved verification at all.
-    fallback_only = (failures and result.get("format_status") == "partial_execution"
-                     and all(f.get("kind") == "table_fallback" for f in failures) and archived.is_file())
+    from .verification_sources import evidence_exclusions
+    # Older incomplete runs may have no verification. A saved check of the
+    # completed observations is valid even when other source ranges were missed.
+    incomplete = result.get("chunk_failures") or result.get("prose_gaps")
     expect_analysis = contract is None or contract["analysis_requested"] or archived.is_file()
-    if not raw_only and (analysis_path is not None or expect_analysis and not result.get("prose_gaps") and (not failures or fallback_only)):
+    if not raw_only and (analysis_path is not None or expect_analysis and (archived.is_file() or not incomplete)):
         analysis = _read_json_object(archived)
         if analysis_path is None and result_path is None:
             from .verification_replay import revalidate_archived_relations
             analysis = revalidate_archived_relations(source, analysis, run_dir / "diagnostics" / "analysis",
-                                                     table_fallbacks=result.get("table_fallbacks", ()))
+                                                     table_fallbacks=evidence_exclusions(result, source=source))
     manifest = run_dir / "diagnostics" / "manifest.json"
     if not raw_only and analysis_path is None and result_path is None and manifest.is_file():
         version = _read_json_object(manifest).get("package_version", "")
@@ -259,13 +260,17 @@ def _main_rows(data, status_column):
                 statistic = obs.get("statistic")
                 if not statistic and _range_match(str(obs["value"]), str(obs.get("unit") or "")):
                     statistic = "范围"
-                reading = "、".join(dict.fromkeys(str(c) for c in (statistic, obs.get("conditions"))
+                reading = "、".join(dict.fromkeys(str(c) for c in (statistic, displayed_conditions(obs))
                                                   if c))
                 use = _USE_LABELS.get(obs.get("measurement_use")) or _USE_LABELS.get(obs.get("purpose"))
                 if not use and obs.get("measurement_use") not in (None, "unspecified"):
                     use = obs["measurement_use"]
                 if use and use not in reading:
                     reading = "、".join(filter(None, (reading, use)))
+                if method := obs.get("measurement_method_caption"):
+                    reading = "、".join(filter(None, (reading, "表题原文 " + " / ".join(ref["quote"] for ref in method))))
+                if local := obs.get("measurement_method_local"):
+                    reading = "、".join(filter(None, (reading, "该值原注 " + " / ".join(ref["quote"] for ref in local))))
                 if reading:
                     qualifiers.append((obs["field"] + " " if len(members) > 1 else "") + reading)
             context[columns["statistic"]] = "｜".join(dict.fromkeys(qualifiers))
@@ -307,6 +312,11 @@ def _annotation_items(value, readings, entity, *, series, research=False):
         else:
             statistic = STATISTIC_LABELS.get(statistic, statistic)
         item = {"value": obs["value"] if series else value}
+        parts = obs.get("statistic_parts") or {}
+        if parts.get("qualifier"):
+            item["qualifier"] = parts["qualifier"]
+        if parts.get("bound_operator"):
+            item["bound_operator"] = parts["bound_operator"]
         if research:
             item["observation_id"] = obs["observation_id"]
             if obs.get("source_property"):
@@ -315,7 +325,8 @@ def _annotation_items(value, readings, entity, *, series, research=False):
                 item["condition_note"] = "条件尚未定位，请核对原句"
             if subject.get("basis") == "inferred" or obs.get("statement_basis") == "inferred":
                 item["attribution"] = "推断"
-            refs = [*obs.get("citation_evidence", []), *subject.get("evidence", []), *obs.get("research_use_evidence", [])]
+            refs = [*obs.get("citation_evidence", []), *subject.get("evidence", []), *obs.get("research_use_evidence", []),
+                    *obs.get("field_equivalence_evidence", [])]
             item["evidence"] = []
             for ref in refs:
                 if isinstance(ref, dict) and ref.get("quote") and ref not in item["evidence"]:
@@ -324,8 +335,19 @@ def _annotation_items(value, readings, entity, *, series, research=False):
                     and not any(re.search(r"实测|测得|测量|观测记录|\bmeasur(?:ed|ement)\b", ref["quote"], re.I)
                                 for ref in item["evidence"])):
                 use = "原文报告值，测量方式待核"
+            if (not use and obs.get("numeric_value")
+                    and not obs.get("measurement_method_local") and not obs.get("measurement_method_caption")):
+                use = "原文报告值，用途未核明"
+        local = obs.get("measurement_method_local", [])
+        if local:
+            item["method_local"] = " / ".join(ref["quote"] for ref in local)
+        method = obs.get("measurement_method_caption", [])
+        if method:
+            item["method_context"] = " / ".join(ref["quote"] for ref in method)
+        if research:
+            item["evidence"].extend(ref for ref in [*method, *local] if ref not in item["evidence"])
         for key, detail in (("unit", obs.get("numeric_unit") or obs.get("unit")),
-                            ("conditions", obs.get("conditions")), ("statistic", statistic),
+                            ("conditions", displayed_conditions(obs)), ("statistic", statistic),
                             ("direct_entity", direct if is_child else None),
                             ("direct_scope", subject.get("direct_scope") if is_child
                              and subject.get("direct_scope") != subject.get("scope") else None),
@@ -368,6 +390,11 @@ def dataset_annotation(data: dict, *, document: str | None = None) -> dict:
         proof = proofs[index] if index < len(proofs) else {}
         entity = row.get(label) if label else proof.get("subject_label")
         record = {"entity": entity}
+        if proof.get("record_level"):
+            record["record_level"] = proof["record_level"]
+            if proof.get("occasion"):
+                record["occasion"] = proof["occasion"]
+                record["occasion_label"] = proof.get("occasion_label")
         scope = proof.get("scope")
         if (isinstance(entity, str) and entity == proof.get("subject_label")
                 and isinstance(scope, str) and scope in scopes.get(entity, ())):
@@ -386,6 +413,9 @@ def dataset_annotation(data: dict, *, document: str | None = None) -> dict:
                 continue
             readings = [by_id[oid] for oid in proof.get("cells", {}).get(field, ())
                         if oid in by_id and by_id[oid].get("field") == field]
+            if proof.get("research_subjects"):
+                readings = [{**obs, "research_subject": proof["research_subjects"][obs["observation_id"]]}
+                            if obs["observation_id"] in proof["research_subjects"] else obs for obs in readings]
             # Older main tables can combine a range and mean in one cell.
             # Only expand a series that the existing table actually published.
             series = len(readings) > 1 and statistic_series(readings) == value
@@ -412,7 +442,8 @@ def _research_csv(data, view, path):
 
     columns = list(data["schema"])
     extra = []
-    for name in ("读数说明", "出处位置"):
+    levels = data.get("research_projection", {}).get("record_levels", False)
+    for name in ("读数说明", "出处位置", *(("记录层级", "实验出处", "用途") if levels else ())):
         while name in columns:
             name += "_"
         columns.append(name)
@@ -431,6 +462,12 @@ def _research_csv(data, view, path):
         for field, items in record["fields"].items():
             for item in items:
                 qualifiers = [str(item[k]) for k in ("statistic", "conditions", "condition_note", "use") if item.get(k)]
+                if item.get("qualifier") or item.get("bound_operator"):
+                    qualifiers.append("原文限定 " + " ".join(str(item[k]) for k in ("qualifier", "bound_operator") if item.get(k)))
+                if item.get("method_context"):
+                    qualifiers.append("表题原文 " + item["method_context"])
+                if item.get("method_local"):
+                    qualifiers.append("该值原注 " + item["method_local"])
                 unit = item.get("unit")
                 if unit and not str(item["value"]).rstrip().endswith(str(unit)):
                     qualifiers.insert(0, str(unit))
@@ -446,8 +483,14 @@ def _research_csv(data, view, path):
             value = " ".join(str(note[k]) for k in ("value", "unit") if note.get(k) is not None)
             details.append(f"{field} {value}，{note['text']}")
             add_locations(field, note.get("evidence", []))
-        rows.append({**row, extra[0]: "｜".join(dict.fromkeys(details)),
-                     extra[1]: "｜".join(dict.fromkeys(locations))})
+        exported = {**row, extra[0]: "｜".join(dict.fromkeys(details)),
+                    extra[1]: "｜".join(dict.fromkeys(locations))}
+        if levels:
+            exported[extra[2]] = {"subject": "对象", "experiment": "实验", "group": "组"}.get(record.get("record_level"))
+            exported[extra[3]] = record.get("occasion_label") or record.get("occasion")
+            exported[extra[4]] = "｜".join(dict.fromkeys(item["use"] for values in record["fields"].values()
+                                                       for item in values if item.get("use")))
+        rows.append(exported)
     _csv_file(path, columns, rows)
 
 

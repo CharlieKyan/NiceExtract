@@ -50,22 +50,24 @@ def run_inline(job, *, isolate_adapter_errors=False):
         return done.value
 
 
-def dispatch_chunks(keys, start, record_failure, *, positional_replay, isolate_inline):
+def dispatch_chunks(keys, start, record_failure, *, positional_replay, isolate_inline, keep_completed=False):
     """Each job yields (backend, request) and returns (completed value, children)."""
     ready = deque(keys)
     run = current_run()
     if run is None:
+        completed = False
         while ready:
             key = ready.popleft()
             try:
                 value, children = run_inline(start(key), isolate_adapter_errors=bool(isolate_inline(key)))
             except BackendError as exc:
-                if not isolate_inline(key):
+                if not isolate_inline(key) and not (keep_completed and completed and exc.code == "call_budget_exhausted"):
                     raise
                 record_failure(key, exc)
                 continue
             ready.extendleft(reversed(children))
             if value is not None:
+                completed = True
                 yield value
         return
 

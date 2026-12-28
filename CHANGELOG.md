@@ -1,5 +1,91 @@
 # Changelog
 
+## 0.1.0
+
+- Add the `niceextract quality` command and `niceextract.extract_quality` for one Markdown document. The quality profile includes independent rereading, evidence recovery, field interpretation, participation and measurement checks.
+- Check first-read plans offline with `--check` and limit live reading and review together with `--max-calls`. Output retains original evidence positions and pending review status.
+- Keep the batch CSV and basic table entry points available. Use the new entry point explicitly to select quality-first extraction.
+
+## 0.1.0a6.dev14
+
+- Retain original direct statements through grounding and deduplication. Validate split notes and pair table labels with actual readings.
+- Add opt-in observation review and independent Markdown rereading to `compare-evidence`. Changes remain research projections. Production delivery stays unchanged.
+
+## 0.1.0a6.dev13
+
+- Build on dev11. The separate dev12 multi-view experiment is not included.
+- Scope table evidence to local panels, retain direct-read context and handle mixed claims and exceptions more conservatively in joint extraction. Old audits cannot supply missing local context.
+- Add opt-in `compare-evidence` and `compare_evidence` for paired research projections over previously cited evidence. The default is offline. The optional model can propose links and question table assignments. No comparison grants automatic acceptance.
+
+## 0.1.0a6.dev11
+
+- Add optional data-row batches to separate table reading, with a column checklist, retained header claims and retries limited to failed batches. `review_table_doubts` checks shared evidence once per group without assigning rows.
+- Locate uniquely supported condition spellings inside original quotes. Keep nearby, split and ambiguous matches as leads only. This changes condition checks for description review, including rechecked older claims.
+- Add opt-in targeted follow-up on a trusted description review. Keep independent opinions, errors, original assertions and separate decisions for claims sharing a passage. No change to normal dataset delivery.
+
+## 0.1.0a6.dev10
+
+- Compare three Markdown reading strategies under explicit separate or inline table processing. Preserve native defaults and keep table-only evidence out of chapter prose answers.
+- Add opt-in numeric follow-up from a matching direct run. Report skipped work separately from failures and completed reads.
+- Add `review-descriptions` and `review_descriptions` to capture qualitative claims without a forced field, check exact evidence, and request independent semantic review. Keep suggestions and incomplete runs visible outside the dataset.
+
+## 0.1.0a6.dev9
+
+- Add versioned field clarification through `task-chat` and `prepare_task_chat`. Offline by default, with optional model questions and explicit confirmation.
+- Add opt-in `first-read`, `first_read` and `compare_views` for original routing, whole chapters and shared chapter context with separate output assignments. Keep primary failures, unresolved mentions and table coordinates visible. The existing extraction and delivery defaults are unchanged.
+- Compare direct reading, facts, objects with conditions and qualitative statements independently. No new dependencies or claim of final recall.
+
+## 0.1.0a6.dev8
+
+- Opt in with `joint.tables` to share a cited object and experiment catalogue, extract multiple views together and review incomplete readings under per-document limits. Observation-first projects retain their existing behavior.
+- `prepare-task --joint` drafts editable rules without opening articles. `regrade-dataset` compares delivery on archived results offline.
+- Research and strict exports, reasons, pending details, coverage and a separate legacy projection use the same readings. A program grade is distinct from a human decision. See the [guide and synthetic example](docs/joint-extraction.md).
+
+## 0.1.0a6.dev7
+
+- Bounded verification now separates an interrupted connection from a lost model reply. With `--retry-unsent`, a temporary connection setup failure no longer stops independent groups. Three consecutive transport failures pause further work for that document, including rereads. Access, billing and certificate failures stop new requests immediately.
+- Use `--resume` with `--retry-unsent` to recover proven unsent verification and reread reservations. Checkpoint replay preserves uncertain requests, including the last reservation before a crash. Prior probe failures with sufficient evidence can be recognized in dev6 archives.
+- The reread ledger preserves prior attempts and can transfer an unused reservation to a changed question on the same document and provider. Resume checks the previous ledger before dispatch. See the [execution guide](docs/EXECUTION.md#核对和补读中断时怎样续跑).
+
+## 0.1.0a6.dev6
+
+- `--retry-unsent` opts into one reconnect for an observed transient TCP/TLS setup failure before sending the model request. A probe and its generation share that opportunity. Serial runs using this option persist pending reservations before dispatch.
+- Lost HTTP response bodies remain held on ordinary resume. With a matching named HTTP backend, use `--check` to preview an explicit one-chunk replacement or a split table replacement. The original request may have been billed. A local reservation prevents repeated use of the same recovery in the same run location.
+- On fresh runs using `--share-recovery-budget`, previously reserved format regenerations can also displace primary work. Unread first attempts may now draw on spare capacity within the configured total.
+- See [transport recovery](docs/EXECUTION.md#连接中断时怎样恢复) for the limits and the difference between connection retries and additional model charges.
+
+## 0.1.0a6.dev5
+
+- Fresh research runs can opt into `--share-recovery-budget`. Confirmed truncation splits can use spare generation calls within the existing per-document total. Verification retains a minimum allocation. Optional rereads use the remaining allowance. The default keeps independent stage limits.
+- Persistent diagnostics now index distinct, complete prose items with locatable quotes after an output cutoff. A repeating sequence is reported in the progress log. These items remain separate from successful responses, coverage, and delivered cells.
+- Explicitly stated model settings retain their use label even when the named object is not a registered table subject. The label does not grant permission to create a row.
+- See the [execution guide](docs/EXECUTION.md) for project configuration, budget accounting and resumption.
+
+## 0.1.0a6.dev4
+
+- Research rows preserve identifiers with variant suffixes. Filing under a parent requires a supported relationship.
+- A description can be displayed under its literal subject when a proposed longer name lacks support. Source conditions and qualifiers remain local to the statement.
+- Explicit requirements that one quantity represent another now need a source link. A table label requested specifically for a measurement stays pending when the corresponding reading is unresolved.
+- An extracted procedure with independent evidence of its role can carry an experimental setting in the main table.
+
+## 0.1.0a6.dev3
+
+- Research tables can display a reported experimental setting with its source even when the paper identifies no individual sample. Explicitly shared settings can appear against each supported participant.
+- A table binding may cite a different geometric relationship for each of its sources. Local note markers and parenthesized typeset quantities keep their original source positions. Explicitly aligned prose lists can supply individual research readings.
+- A broad numeric field can show a design target and a measurement separately. An explicit measurement restriction can apply across the task.
+- Optional second-pass reading now selects unresolved observations and uncovered passages within the configured budget. Set `--pass-mode discovery` to use the previous discovery policy. Saved runs retain their recorded mode on resume.
+
+## 0.1.0a6.dev2
+
+- A malformed verification reply can be retried within the original call and byte limits. Independent groups can finish when one group needs a correction.
+- Verification can use evidence from completed portions of a partial extraction. Missing ranges stay visible in the run and constrain which readings can enter the table.
+- An interrupted verification can reuse a reply that was saved against its original request. An uncertain send continues to count against the budget.
+
+## 0.1.0a6.dev1
+
+- Research tables can retain readings whose units and conditions span a column heading and its numbered note. Original selections, unresolved conflicts and the source positions of recovered evidence remain available for review.
+- A reading can carry its table's original description of how the values were obtained. Numeric observations preserve supported bounds and approximations in the research CSV. Filing a reading under a different object requires evidence that the field applies to that object.
+
 ## 0.1.0a5
 
 - Collect source-linked measurements into research tables with their conditions, original subjects and qualifications. Use the per-row evidence to review a reading.

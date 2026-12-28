@@ -15,7 +15,7 @@ from .dataset_subject_identity import _field_refs, _span
 from .dataset_supplement_packs import _value_anchors
 from .execution import digest
 from .value_location import locate_value
-from .verification_sources import eligible_region
+from .verification_sources import evidence_exclusions, eligible_region
 
 
 PROTOCOL = "jev-evidence-questions-v2.3"
@@ -164,7 +164,7 @@ def _packet(data, source, obs, axis, refs, anchors, options, *, other=None, depe
     guards = []
     if not anchors:
         guards.append("missing_value_span")
-    if any(not eligible_region(s["start"], s["end"], len(source), data.get("table_fallbacks", []))
+    if any(not eligible_region(s["start"], s["end"], len(source), evidence_exclusions(data))
            for s in labelled):
         guards.append("damaged_table_evidence")
     if len(options) > 6:
@@ -412,12 +412,12 @@ def prepare_questions(dataset, source, *, subject_label_field, context_fields=()
         raise ValueError("Unknown observation IDs.")
     if not selected:
         return []
-    sentences = list(_sentence_spans(source, data.get("table_fallbacks", [])))
+    sentences = list(_sentence_spans(source, evidence_exclusions(data)))
     index = _index(data, sentences)
     starts = [s["start"] for s in sentences]
     proofs = {}
     for oid, original in list(by_id.items()):
-        explicit, offered, context = owner_case(source, original, index[0], sentences, starts, data.get("table_fallbacks", []))
+        explicit, offered, context = owner_case(source, original, index[0], sentences, starts, evidence_exclusions(data))
         by_id[oid] = {**original, "_explicit_owner": explicit, "_offered_owners": offered,
                       "_excluded_row_axis": incompatible_owner_axis(original.get("table_context"), data.get("row_subject") or "",
                                                                    [data["field_definitions"][subject_label_field]]),

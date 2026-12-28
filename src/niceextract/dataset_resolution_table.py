@@ -3,6 +3,7 @@
 from collections import defaultdict
 import re
 from .dataset_supplement_packs import _valid, _value_anchors
+from .dataset_table_notes import attached_note_labels, has_note_reference, linked_conditions, shared_note_sections
 from .table_notation import numeric_cell
 from .value_location import locate_value
 
@@ -32,12 +33,17 @@ def valid_measurement_cell(source, observation):
 
 
 def reconcile_table_unit(item, path):
-    """Preserve the original warning when a checked local pair resolves its unit reference."""
-    ref = (path or {}).get("reconciled_unit_ref")
-    if not ref:
+    """Preserve original warnings when their exact source and relationship are recovered."""
+    path = path or {}
+    ref = path.get("reconciled_unit_ref")
+    contexts = {(s["ref"], s["quote"]) for s in path.get("condition_context", [])}
+    contexts.update((s["ref"], s["quote"]) for s in path.get("condition_headers", []))
+    if not ref and not contexts:
         return item
     resolved = [b for b in item.get("blockers", []) if b.get("code") == "relation_geometry_mismatch"
-                and b.get("field") == "unit" and (b.get("source") or {}).get("ref") == ref]
+                and ((b.get("field") == "unit" and ref and (b.get("source") or {}).get("ref") == ref)
+                     or (b.get("field") == "conditions" and
+                         ((b.get("source") or {}).get("ref"), (b.get("source") or {}).get("quote")) in contexts))]
     if not resolved:
         return item
     return {**item, "archived_blockers": item.get("archived_blockers", item["blockers"]),
@@ -125,12 +131,39 @@ class TablePaths:
         self.tables = {table.table_id: table for table in structure.tables}
         self.cells = {cell.cell_id: cell for table in structure.tables for cell in table.cells}
         self.by_table = defaultdict(list)
+        self.note_sections = {}
+        self.attached_notes = {t.table_id: attached_note_labels(source, t) for t in structure.tables if t.footnotes}
         for table in structure.tables:
             self.by_table[table.table_id].extend(table.cells)
 
     def quote(self, cell):
         return {"start": cell.span.start, "end": cell.span.end,
                 "quote": self.source[cell.span.start:cell.span.end], "ref": cell.cell_id}
+
+    def _shared_notes(self, table, owner, axis):
+        if axis not in {"row", "column"}:
+            return {}
+        cross = "column" if axis == "row" else "row"
+        key = (table.table_id, axis, getattr(owner, cross))
+        if key not in self.note_sections:
+            labels = (self.quote(c)["quote"] for c in table.cells if getattr(c, cross) == key[2]
+                      and getattr(c, axis) > 0)
+            self.note_sections[key] = shared_note_sections(self.source, table, labels)
+        return self.note_sections[key]
+
+    def _metric_heading(self, cell, value, table, axis, role):
+        """Check the metric axis and the physical title band, including merged titles."""
+        if axis == "row":
+            cross, span, title_span, titles = "column", "colspan", "rowspan", table.header_rows
+        elif axis == "column":
+            cross, span, title_span, titles = "row", "rowspan", "colspan", table.row_header_columns
+        else:
+            return False
+        pos = getattr(cell, axis)
+        title = self.cells[role["ref"]] if role else None
+        return (_covers(cell, value, cross, span) and pos < getattr(value, axis)
+                and (pos == 0 or pos in titles
+                     or title and getattr(title, axis) <= pos < getattr(title, axis) + getattr(title, title_span)))
 
     def owner_role(self, table, owner, axis):
         """Find the title of the owner axis, keeping its original scope and cell citation."""
@@ -254,7 +287,8 @@ class TablePaths:
                   or (_covers(c, value, "row", "rowspan") and c.column < value.column))
                  and not numeric_cell(self.quote(c)["quote"])]
         raw = {"headers": [self.quote(c) for c in paths], "context": context, "value": self.quote(value)}
-        if table.footnotes:
+        declared_notes = self.attached_notes.get(table_id, ())
+        if declared_notes is None:
             return {**raw, "gap": "footnote_scope_requires_review"}
         if record.get("scope") not in {"individual", "group"}:
             return {**raw, "gap": "distribution_scope_requires_review"}
@@ -330,9 +364,12 @@ class TablePaths:
                 return {**raw, "gap": "collective_scope_unconfirmed"}
         # Explicit field-specific label/unit/condition selections must apply to the value's
         # axis and must not point across a competing side-by-side parameter block.
-        cited_headers, qualifier_gap = [], None
+        cited_headers, qualifier_gap, external = [], None, []
         for field in ("unit", "conditions"):
             citations = fields.get(field, [])
+            if field == "conditions":
+                external = [c for c in citations if c.get("kind") not in (None, "cell")]
+                citations = [c for c in citations if c not in external]
             checked = self.selected(citations, table)
             if len(citations) != len(checked):
                 qualifier_gap = "qualifier_scope_unconfirmed"
@@ -363,6 +400,29 @@ class TablePaths:
                 if any(_covers(cell, h, "row", "rowspan") and cell.column < h.column for h in metric_headers + cited_headers):
                     cited_headers.append(cell)
         headers = {c.cell_id: self.quote(c) for c in metric_headers + cited_headers}
+        note_evidence = {}
+        if external:
+            titles = {ref: h for ref, h in headers.items()
+                      if self._metric_heading(self.cells[ref], value, table, axis, role)}
+            # A marker printed on the reading qualifies that one physical cell,
+            # even if its row or column shares the same metric and unit.
+            marked_cells = {**titles, value.cell_id: self.quote(value)}
+            linked = linked_conditions(self.source, table, marked_cells.values(), external, self._shared_notes(table, owner, axis))
+            in_table = [s for s in fields.get("conditions", []) if s.get("kind") in (None, "cell")]
+            if not linked or any(s.get("ref") not in marked_cells for s in in_table):
+                qualifier_gap = "qualifier_scope_unconfirmed"
+            elif not qualifier_gap:
+                note_evidence = {"condition_context": linked[0], "note_marker_offsets": linked[1]}
+                # The single relation in an archived binding may describe its
+                # note rather than its header. Only reconcile selections that
+                # also passed the physical header checks for this very value.
+                if (record.get("fields", {}).get("conditions") or {}).get("relation") == "context":
+                    note_evidence["condition_headers"] = [
+                        {"ref": s["ref"], "quote": s["selected_quote"]} for s in in_table]
+        verified_marks = note_evidence.get("note_marker_offsets", {})
+        if any(has_note_reference(part["quote"], declared_notes) and part["ref"] not in verified_marks
+               for part in [*headers.values(), owner_quote, raw["value"]]):
+            qualifier_gap = qualifier_gap or "note_scope_unconfirmed"
         if combined:
             headers[owner.cell_id] = owner_quote
         row_group = owner.cell_id
@@ -376,6 +436,6 @@ class TablePaths:
         relation = {"row_relation_cells": relation_cells} if relation_cells and not qualifier_gap else {}
         if combined:
             relation["combined_parameter"] = combined
-        return {**raw, **unit_receipt, **relation, "headers": list(headers.values()), "owner": owner_quote, "axis": axis,
+        return {**raw, **unit_receipt, **note_evidence, **relation, "headers": list(headers.values()), "owner": owner_quote, "axis": axis,
                 "owner_role": role, "table_start": table.span.start,
                 "scope": record["scope"], "record_group": row_group, "qualifier_gap": qualifier_gap}

@@ -4,6 +4,7 @@ import re
 
 from pydantic import Field
 
+from .verification_sources import evidence_exclusions
 from .dataset_citation import _sentence_spans
 from .dataset_discovery import finding_clauses, quantity_fits
 from .dataset_field_fit import _requested_property
@@ -109,30 +110,101 @@ _CUE = re.compile(r"高于|低于|大于|小于|高出|相比|较.{0,6}[高低]|
                   r"return\w* to|consist\w* of|respectively|compris\w*)\b", re.I)
 
 
-def statement_packs(dataset, source, *, discovery=False):
+def _discovery_terms(fields, observations):
+    """Use the same field names and original property vocabulary as finding admission."""
+    names = {field.casefold() for field in fields}
+    for definition in fields.values():
+        head = re.split(r"[,，;；。.!?！？\n]", definition, maxsplit=1)[0].casefold()
+        names.add(_requested_property(definition).casefold())
+        names.update(re.findall(r"[^\W\d_]+", head))
+        for word in re.findall(r"[\u3400-\u9fff]+", head):
+            names.update(word[i:i+2] for i in range(len(word)-1))
+    for obs in observations:
+        if obs["field"] in fields and obs.get("source_property"):
+            names.add(obs["source_property"].casefold())
+    alternatives = []
+    for name in sorted(names):
+        if not name:
+            continue
+        pattern = re.escape(name)
+        if name.isascii() and name[0].isalnum():
+            pattern = r"(?<![a-z0-9])" + pattern
+        if name.isascii() and name[-1].isalnum():
+            pattern += r"(?![a-z0-9])"
+        alternatives.append(pattern)
+    return re.compile("|".join(alternatives), re.I)
+
+
+def _complete_statement(quote, covered):
+    """Skip a fully delivered simple assertion. A remaining qualifier, clause or value is a lead."""
+    remainder = quote.casefold()
+    terms = {str(obs[k]).casefold() for obs in covered for k in ("entity", "value", "unit", "source_property")
+             if obs.get(k) is not None}
+    if not covered or not all(obs.get("source_property") for obs in covered):
+        return False
+    for term in sorted(terms, key=len, reverse=True):
+        if term:
+            pattern = re.escape(term)
+            if term.isascii() and term[0].isalnum():
+                pattern = r"(?<![a-z0-9])" + pattern
+            if term.isascii() and term[-1].isalnum():
+                pattern += r"(?![a-z0-9])"
+            remainder = re.sub(pattern, " ", remainder)
+    remainder = re.sub(r"\b(?:the|is|was|were|are|of)\b|的|为|是", " ", remainder)
+    return not re.search(r"[\w±<>≥≤+-]", remainder)
+
+
+def statement_packs(dataset, source, *, discovery=False, adaptive=False):
     fields = {k: v for k, v in dataset["field_definitions"].items() if k not in dataset["identity_fields"]}
     if not fields:
         return
-    blocked = list(dataset.get("table_fallbacks", ()))
+    blocked = list(evidence_exclusions(dataset))
     blocked.extend({"start": t.span.start, "end": t.span.end} for t in build_structure(source).tables)
     blocked.sort(key=lambda item: item["start"])
-    archived = [(anchor, [obs["field"], obs.get("entity"), obs["value"]]) for obs in dataset["observations"]
+    archived = [(anchor, obs) for obs in dataset["observations"]
                 if obs["field"] in fields for anchor in _value_anchors(source, obs)]
+    terms = _discovery_terms(fields, dataset["observations"]) if adaptive else None
+    if adaptive:
+        # A note-only or unresolved row is not a delivered reading of this cell.
+        delivered = {(field, oid) for row, proof in zip(dataset.get("rows", ()), dataset.get("lineage", {}).get("rows", ()))
+                     for field, ids in proof["cells"].items() if field in fields and row.get(field) not in ("", None)
+                     for oid in ids}
     sentences, length = [], 0
     for span in _sentence_spans(source, blocked):
         quote = span["quote"]
         if len(quote) > 3000 or not (discovery or _CUE.search(quote)):
             continue
-        if sentences and length + len(quote) > 5500:
-            yield {"kind": "source_findings" if discovery else "qualitative_statements",
-                   "fields": fields, "sentences": sentences}
+        if length + len(quote) > 5500:
+            if sentences:
+                yield {"kind": "source_findings" if discovery else "qualitative_statements",
+                       "fields": fields, "sentences": sentences}
             sentences, length = [], 0
-        known = []
-        for anchor, fact in archived:
-            if anchor["start"] < span["end"] and span["start"] < anchor["end"] and fact not in known:
-                known.append(fact)
-        sentences.append({**span, "sentence": len(sentences) + 1, "already_extracted": known})
         length += len(quote)
+        known, covered, unresolved = [], [], []
+        for anchor, obs in archived:
+            if not (anchor["start"] < span["end"] and span["start"] < anchor["end"]):
+                continue
+            fact = [obs["field"], obs.get("entity"), obs["value"]]
+            if adaptive and (obs["field"], obs["observation_id"]) not in delivered and not obs.get("field_excluded"):
+                if obs not in unresolved:
+                    unresolved.append(obs)
+                continue
+            covered.append(obs)
+            if fact not in known:
+                known.append(fact)
+        if adaptive and (not terms.search(quote) or not unresolved and _complete_statement(quote, covered)):
+            continue
+        sentences.append({**span, "sentence": len(sentences) + 1, "already_extracted": known})
+        if adaptive and unresolved:
+            # Let the reviewer test the uncertain reading against its source. Existing values
+            # and target candidates are clues; checked_statements verifies the returned finding.
+            candidates = [
+                {"observation_id": o["observation_id"], "field": o["field"], "entity": o.get("entity"),
+                 "value": o["value"], "unit": o.get("unit")}
+                for o in unresolved if (o.get("fit") or {}).get("reason") == "field_definition_unresolved"
+                and not (o.get("fit_blockers") or o.get("blockers") or o.get("filing_suppressed"))]
+            if candidates:
+                sentences[-1]["unresolved"] = candidates
     if sentences:
         yield {"kind": "source_findings" if discovery else "qualitative_statements",
                "fields": fields, "sentences": sentences}
@@ -168,6 +240,10 @@ def checked_statements(source, pack, text):
             if not quantity_fits(finding, clauses[0]):
                 continue
         item = finding.model_dump(exclude={"sentence"})
+        matches = [o for o in span.get("unresolved", ()) if
+                   all(o[key] == item[key] for key in ("field", "entity", "value", "unit"))]
+        if len(matches) == 1:
+            item.update(observation_id=matches[0]["observation_id"], field_applicability="included")
         # Keep an author's qualifying lead-in at its original spelling when
         # the model paraphrases a condition or rewrites an OCR/LaTeX unit.
         if finding.conditions and finding.conditions not in clauses[0]:

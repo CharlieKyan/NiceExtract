@@ -27,7 +27,7 @@ _OPTIONS = {
     "temperature", "max_output_tokens", "timeout", "read_timeout", "tls_mode", "structured_output",
     "max_concurrency", "observation_protocol", "max_chunk_chars", "max_split_depth", "chunking",
     "context", "neighbor_chars", "tables", "analysis_max_steps", "analysis_input_budget", "pass_mode", "pass_read_timeout",
-    "pdf_backend", "pdf_method", "ocr_language", "progress",
+    "pdf_backend", "pdf_method", "ocr_language", "progress", "share_recovery_budget", "retry_unsent",
 } | _LIMITS
 
 
@@ -81,6 +81,12 @@ def _load(project, trace):
     options = data.get("options", {})
     _keys(options, _OPTIONS, "options")
     options = {"max_concurrency": 2, **options}
+    for flag in ("share_recovery_budget", "retry_unsent"):
+        enabled = options.pop(flag, False)
+        if type(enabled) is not bool:
+            raise ConfigurationError(f"{flag} must be a boolean.")
+        if enabled:
+            shared.append("--" + flag.replace("_", "-"))
     trace.add_env_secrets(os.environ, options.get("api_key_env"))
     if "env_file" in files:
         trace.add_env_secrets(load_env_file(files["env_file"]), options.get("api_key_env"))
@@ -148,9 +154,15 @@ def run_project(path, *, passes, check, run_command, trace=None):
         if extraction_posts is None:
             extraction_posts = budgets["extraction"] * plan["max_attempts"]
         bound = extraction_posts + budgets["analysis"] * plan["max_attempts"] + budgets["additional_passes"]
+        if "recovery_budget" in plan:
+            bound = plan["recovery_budget"]["combined_generation_limit"]
         rows.append({"id": name, "input": str(source), "article_title": title, "output_dir": str(destination),
                      "chunk_count": plan["chunk_count"], "generation_limits": budgets,
                      "model_post_limit": bound})
+        if "recovery_budget" in plan:
+            rows[-1]["recovery_budget"] = plan["recovery_budget"]
+        if plan.get("retry_unsent"):
+            rows[-1]["retry_unsent"] = True
         commands.append([*argv, "--output-dir", str(destination)])
     summary = {"mode": "local_check" if check else "project", "output_dir": str(batch),
                "model_post_limit": sum(r["model_post_limit"] for r in rows), "documents": rows}
